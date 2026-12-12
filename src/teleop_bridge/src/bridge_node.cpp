@@ -1,0 +1,281 @@
+// bridge_node.cpp —— UDP <-> ROS 2 桥接节点（只做翻译，不做控制计算）
+//
+//   UDP 命令包 (:50001)  ──>  /teleop/target_pose  (geometry_msgs/PoseStamped)  ──> 阻抗控制器
+//   /teleop/ee_pose + /teleop/ee_twist (+ 可选 /teleop/ee_wrench)  ──>  1 kHz 状态包 ──> Leader:50002
+//
+// 看门狗：超过 watchdog_ms 收不到命令包，就不再发布目标（控制器保持最后目标，机械臂停在原地），
+//         状态包里置 kStatusWatchdog。
+// 线程：UDP 接收线程、1 kHz 发送线程（RateLoop，比 ROS wall timer 抖动小）、ROS executor（订阅回调）
+#include <atomic>
+#include <chrono>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
+#include <geometry_msgs/msg/wrench_stamped.hpp>
+#include <rclcpp/rclcpp.hpp>
+
+#include "teleop_common/async_logger.hpp"
+#include "teleop_common/log_rows.hpp"
+#include "teleop_common/net_stats.hpp"
+#include "teleop_common/protocol.hpp"
+#include "teleop_common/session_logs.hpp"
+#include "teleop_common/time_utils.hpp"
+#include "teleop_common/udp.hpp"
+
+using namespace std::chrono_literals;
+
+namespace teleop {
+
+class BridgeNode : public rclcpp::Node {
+ public:
+  BridgeNode() : Node("teleop_bridge") {
+    cmd_port_ = declare_parameter<int>("cmd_port", 50001);
+    state_port_ = declare_parameter<int>("state_port", 50002);
+    leader_ip_ = declare_parameter<std::string>("leader_ip", "");  // 空 = 从第一个命令包学习
+    send_rate_hz_ = declare_parameter<double>("send_rate_hz", 1000.0);
+    watchdog_s_ = declare_parameter<double>("watchdog_ms", 100.0) / 1e3;
+    // 发送循环每周期最后 spin_us 微秒忙等。忙等持续占用一个核约 10%，虚拟机里会和 Gazebo 抢 CPU，默认关闭
+    spin_us_ = static_cast<int>(declare_parameter<int>("spin_us", 0));
+    frame_id_ = declare_parameter<std::string>("base_frame", "base");
+    const auto target_topic = declare_parameter<std::string>("target_topic", "/teleop/target_pose");
+    const auto pose_topic = declare_parameter<std::string>("ee_pose_topic", "/teleop/ee_pose");
+    const auto twist_topic = declare_parameter<std::string>("ee_twist_topic", "/teleop/ee_twist");
+    const auto wrench_topic = declare_parameter<std::string>("ee_wrench_topic", "");  // 阶段 3 再接
+    const bool log = declare_parameter<bool>("log", true);
+    const auto log_dir = declare_parameter<std::string>("log_dir", "logs");
+    auto tag = declare_parameter<std::string>("tag", "");
+
+    // 目标位姿：可靠传输、只保留最新
+    target_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(target_topic, rclcpp::QoS(1).reliable());
+
+    auto qos = rclcpp::SensorDataQoS().keep_last(1);
+    pose_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+        pose_topic, qos, [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr m) {
+          std::lock_guard<std::mutex> lk(robot_mtx_);
+          const auto& p = m->pose.position;
+          const auto& q = m->pose.orientation;
+          p_[0] = p.x; p_[1] = p.y; p_[2] = p.z;
+          q_[0] = q.x; q_[1] = q.y; q_[2] = q.z; q_[3] = q.w;
+          have_pose_ = true;
+        });
+    twist_sub_ = create_subscription<geometry_msgs::msg::TwistStamped>(
+        twist_topic, qos, [this](geometry_msgs::msg::TwistStamped::ConstSharedPtr m) {
+          std::lock_guard<std::mutex> lk(robot_mtx_);
+          v_[0] = m->twist.linear.x; v_[1] = m->twist.linear.y; v_[2] = m->twist.linear.z;
+        });
+    if (!wrench_topic.empty()) {
+      wrench_sub_ = create_subscription<geometry_msgs::msg::WrenchStamped>(
+          wrench_topic, qos, [this](geometry_msgs::msg::WrenchStamped::ConstSharedPtr m) {
+            std::lock_guard<std::mutex> lk(robot_mtx_);
+            f_[0] = m->wrench.force.x; f_[1] = m->wrench.force.y; f_[2] = m->wrench.force.z;
+          });
+    }
+
+    rx_ = std::make_unique<UdpEndpoint>("0.0.0.0", static_cast<uint16_t>(cmd_port_), "", 0);
+    tx_ = std::make_unique<UdpEndpoint>("0.0.0.0", 0, leader_ip_, static_cast<uint16_t>(state_port_));
+
+    // 日志：<log_dir>/<tag>/session_<时间>/follower_{net,track}.csv，每个 Leader 会话（每次实验）一组
+    if (log) {
+      if (tag.empty()) {
+        char b[32];
+        std::time_t now = std::time(nullptr);
+        std::strftime(b, sizeof(b), "bridge_%Y%m%d_%H%M%S", std::localtime(&now));
+        tag = b;
+      }
+      auto dir = std::filesystem::path(log_dir) / tag;
+      std::filesystem::create_directories(dir);
+      sessions_ = std::make_unique<SessionDirs>(dir.string());
+      net_log_ = std::make_unique<SessionLogger<NetLogRow>>(sessions_.get(), "follower_net.csv");
+      trk_log_ = std::make_unique<SessionLogger<FollowerLogRow>>(sessions_.get(), "follower_track.csv");
+      RCLCPP_INFO(get_logger(), "logging to %s/session_*", dir.string().c_str());
+    }
+
+    running_ = true;
+    rx_thread_ = std::thread([this] { rxLoop(); });
+    tx_thread_ = std::thread([this] { txLoop(); });
+    stats_timer_ = create_wall_timer(1s, [this] { printStats(); });
+
+    RCLCPP_INFO(get_logger(), "UDP cmd :%d -> %s | state -> %s:%d @ %.0f Hz | watchdog %.0f ms",
+                cmd_port_, target_topic.c_str(), leader_ip_.empty() ? "<learned>" : leader_ip_.c_str(),
+                state_port_, send_rate_hz_, watchdog_s_ * 1e3);
+  }
+
+  ~BridgeNode() override {
+    running_ = false;
+    if (rx_thread_.joinable()) rx_thread_.join();
+    if (tx_thread_.joinable()) tx_thread_.join();
+    if (net_log_) net_log_->close();
+    if (trk_log_) trk_log_->close();
+  }
+
+ private:
+  // ---------------- UDP -> ROS 2 ----------------
+  void rxLoop() {
+    char buf[512];
+    while (running_ && rclcpp::ok()) {
+      int n = rx_->receive(buf, sizeof(buf), 100);
+      if (n <= 0) continue;
+      const uint64_t t_rx = wallNs();
+      CommandPacket cp;
+      if (!parsePacket(buf, static_cast<size_t>(n), PacketType::Command, cp)) {
+        ++bad_packets_;
+        continue;
+      }
+      bool acc;
+      {
+        std::lock_guard<std::mutex> lk(cmd_mtx_);
+        const bool first = !tracker_.have();
+        acc = tracker_.accept(cp.h.seq, monoNs());
+        if (first || tracker_.newSession()) {
+          if (sessions_) sessions_->newSession();
+          new_session_ = true;
+        }
+        ++rx_window_;
+        if (acc) {
+          cmd_ = cp;
+          have_cmd_ = true;
+          cmd_rx_mono_ = monoNs();
+        }
+      }
+      if (new_session_.exchange(false)) RCLCPP_INFO(get_logger(), "new leader session (seq %u)", cp.h.seq);
+      if (acc && !tx_->hasRemote()) {
+        tx_->setRemote(rx_->lastSender(), static_cast<uint16_t>(state_port_));
+        RCLCPP_INFO(get_logger(), "leader detected at %s", rx_->lastSender().c_str());
+      }
+      if (net_log_) net_log_->push(NetLogRow::make(t_rx, cp.h, acc, static_cast<size_t>(n)));
+      if (acc && !(cp.flags & kCmdFlagNoTarget)) publishTarget(cp);
+    }
+  }
+
+  void publishTarget(const CommandPacket& cp) {
+    geometry_msgs::msg::PoseStamped msg;
+    msg.header.stamp = now();
+    msg.header.frame_id = frame_id_;
+    msg.pose.position.x = cp.p_target[0];
+    msg.pose.position.y = cp.p_target[1];
+    msg.pose.position.z = cp.p_target[2];
+    msg.pose.orientation.x = cp.q_target[0];
+    msg.pose.orientation.y = cp.q_target[1];
+    msg.pose.orientation.z = cp.q_target[2];
+    msg.pose.orientation.w = cp.q_target[3];
+    target_pub_->publish(msg);
+  }
+
+  // ---------------- ROS 2 -> UDP（1 kHz） ----------------
+  void txLoop() {
+    RateLoop loop(send_rate_hz_, spin_us_);
+    uint32_t seq = 0;
+    while (running_ && rclcpp::ok()) {
+      StatePacket sp{};
+      CommandPacket cp{};
+      bool have_cmd;
+      uint64_t cmd_rx;
+      {
+        std::lock_guard<std::mutex> lk(cmd_mtx_);
+        have_cmd = have_cmd_;
+        cp = cmd_;
+        cmd_rx = cmd_rx_mono_;
+      }
+      uint32_t status = kStatusOk;
+      const uint64_t now_mono = monoNs();
+      if (have_cmd && ageSec(now_mono, cmd_rx) > watchdog_s_) status |= kStatusWatchdog;
+      bool have_pose;
+      {
+        std::lock_guard<std::mutex> lk(robot_mtx_);
+        have_pose = have_pose_;
+        std::copy(p_, p_ + 3, sp.p_actual);
+        std::copy(q_, q_ + 4, sp.q_actual);
+        std::copy(v_, v_ + 3, sp.v_actual);
+        std::copy(f_, f_ + 3, sp.f_ext);
+      }
+      if (!have_pose) status = (status & ~kStatusOk) | kStatusNoRobotState;
+      sp.status = status;
+      fillHeader(sp.h, PacketType::State, ++seq, wallNs(), have_cmd ? cp.h.seq : 0,
+                 have_cmd ? cp.h.t_send_ns : 0,
+                 have_cmd ? static_cast<uint32_t>(ageSec(monoNs(), cmd_rx) * 1e6) : 0);
+      // 没有机器人状态时不发：Leader 会一直停在 WAIT_STATE，不会用全 0 的位置当锚点
+      if (have_pose && tx_->hasRemote()) tx_->send(&sp, sizeof(sp));
+
+      if (trk_log_ && have_cmd && have_pose && !(cp.flags & kCmdFlagNoTarget)) {
+        FollowerLogRow r{};
+        r.t_ns = sp.h.t_send_ns;
+        r.cmd_seq = cp.h.seq;
+        r.clutch = cp.clutch;
+        std::copy(cp.p_target, cp.p_target + 3, r.p_target);
+        std::copy(sp.p_actual, sp.p_actual + 3, r.p_actual);
+        std::copy(sp.v_actual, sp.v_actual + 3, r.v_actual);
+        std::copy(sp.f_ext, sp.f_ext + 3, r.f_ext);
+        r.status = status;
+        trk_log_->push(r);
+      }
+      last_status_ = status;
+      loop.sleep();
+    }
+  }
+
+  void printStats() {
+    std::lock_guard<std::mutex> lk(cmd_mtx_);
+    const char* st = !have_cmd_ ? "NO_LEADER"
+                     : (last_status_ & kStatusWatchdog) ? "WATCHDOG"
+                     : (last_status_ & kStatusNoRobotState) ? "NO_ROBOT_STATE"
+                     : (cmd_.clutch ? "ENGAGED" : "RELEASED");
+    RCLCPP_INFO(get_logger(), "cmd rx %4llu Hz | loss %.2f%% ooo %llu bad %llu | %s",
+                (unsigned long long)rx_window_, 100.0 * tracker_.lossRate(),
+                (unsigned long long)tracker_.outOfOrder(), (unsigned long long)bad_packets_.load(), st);
+    rx_window_ = 0;
+  }
+
+  // 参数
+  int cmd_port_, state_port_;
+  std::string leader_ip_, frame_id_;
+  double send_rate_hz_, watchdog_s_;
+  int spin_us_ = 0;
+
+  // ROS
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr twist_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::WrenchStamped>::SharedPtr wrench_sub_;
+  rclcpp::TimerBase::SharedPtr stats_timer_;
+
+  // UDP
+  std::unique_ptr<UdpEndpoint> rx_, tx_;
+  std::thread rx_thread_, tx_thread_;
+  std::atomic<bool> running_{false};
+
+  // 最新命令（rx 线程写，tx 线程读）
+  std::mutex cmd_mtx_;
+  CommandPacket cmd_{};
+  bool have_cmd_ = false;
+  uint64_t cmd_rx_mono_ = 0;
+  SeqTracker tracker_;
+  uint64_t rx_window_ = 0;
+  std::atomic<uint64_t> bad_packets_{0};
+  std::atomic<uint32_t> last_status_{0};
+
+  // 最新机器人状态（订阅回调写，tx 线程读）
+  std::mutex robot_mtx_;
+  bool have_pose_ = false;
+  double p_[3] = {0, 0, 0}, q_[4] = {0, 0, 0, 1}, v_[3] = {0, 0, 0}, f_[3] = {0, 0, 0};
+
+  std::unique_ptr<SessionDirs> sessions_;
+  std::unique_ptr<SessionLogger<NetLogRow>> net_log_;
+  std::unique_ptr<SessionLogger<FollowerLogRow>> trk_log_;
+  std::atomic<bool> new_session_{false};
+};
+
+}  // namespace teleop
+
+int main(int argc, char** argv) {
+  rclcpp::init(argc, argv);
+  auto node = std::make_shared<teleop::BridgeNode>();
+  rclcpp::spin(node);
+  rclcpp::shutdown();
+  return 0;
+}

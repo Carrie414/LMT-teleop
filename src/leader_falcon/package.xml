@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>leader_falcon</name>
+  <version>0.2.0</version>
+  <description>LMT teleoperation Leader: Novint Falcon (DHD SDK), clutch + workspace mapping, P-P force feedback, safety. Pure C++, no ROS.</description>
+  <maintainer email="todo@tum.de">LMT team</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>cmake</buildtool_depend>
+  <depend>teleop_common</depend>
+
+  <export>
+    <build_type>cmake</build_type>
+  </export>
+</package>

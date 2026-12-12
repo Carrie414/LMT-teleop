@@ -1,0 +1,119 @@
+"""阶段 1/2 Follower 端一键启动：Gazebo fr3 + 笛卡尔阻抗控制器 + 桥接节点
+
+    ros2 launch teleop_bringup teleop_sim.launch.py
+    ros2 launch teleop_bringup teleop_sim.launch.py tag:=delay_050ms_run1 log_dir:=$HOME/teleop_logs
+
+流程：
+  1) 调用 franka_gazebo_bringup 的 gazebo_franka_arm_example_controller.launch.py 启动 Gazebo + fr3
+     （它需要一个初始控制器，默认 gravity_compensation_example_controller，机械臂停在 ready 位姿）
+  2) 等 switch_delay 秒，用 spawner 以 inactive 状态加载我们的 teleop_cartesian_impedance_controller
+  3) spawner 结束后，switch_controllers：停掉初始控制器、激活我们的控制器（激活瞬间保持当前位姿）
+  4) 启动 teleop_bridge（UDP <-> /teleop/*）
+
+如果你已经用别的方式启动了 Gazebo，传 start_gazebo:=false，只做 2)~4)。
+"""
+import os
+
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
+                            RegisterEventHandler, TimerAction)
+from launch.conditions import IfCondition
+from launch.event_handlers import OnProcessExit
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch_ros.actions import Node
+
+TELEOP_CONTROLLER = 'teleop_cartesian_impedance_controller'
+
+
+def generate_launch_description():
+    controllers_yaml = os.path.join(get_package_share_directory('teleop_controllers'), 'config',
+                                    'teleop_controllers.yaml')
+    bridge_yaml = os.path.join(get_package_share_directory('teleop_bridge'), 'config', 'bridge.yaml')
+
+    start_gazebo = LaunchConfiguration('start_gazebo')
+    initial_controller = LaunchConfiguration('initial_controller')
+    load_gripper = LaunchConfiguration('load_gripper')
+    switch_delay = LaunchConfiguration('switch_delay')
+    start_bridge = LaunchConfiguration('start_bridge')
+    controller_params = LaunchConfiguration('controller_params')
+    tag = LaunchConfiguration('tag')
+    log_dir = LaunchConfiguration('log_dir')
+
+    args = [
+        DeclareLaunchArgument('start_gazebo', default_value='true'),
+        # 用重力补偿控制器做初始控制器：零任务力矩 + 插件重力补偿，机械臂停在生成时的 ready 位姿
+        # （load_gripper:=false 时末端 = 法兰，实测 (0.307, 0, 0.590)、朝下，在工作空间盒内）。
+        # 不要用 joint_impedance_example_controller：它让关节 4、5 按余弦摆动，切换时机械臂正在动，
+        # 激活位姿每次不同，还可能落在工作空间盒外（控制器会拒绝激活）。
+        DeclareLaunchArgument('initial_controller', default_value='gravity_compensation_example_controller',
+                              description='controller started by the franka gazebo launch, replaced by ours'),
+        DeclareLaunchArgument('load_gripper', default_value='false'),
+        DeclareLaunchArgument('switch_delay', default_value='10.0',
+                              description='seconds to wait for Gazebo + controller_manager before switching'),
+        DeclareLaunchArgument('start_bridge', default_value='true'),
+        DeclareLaunchArgument('controller_params', default_value=controllers_yaml),
+        DeclareLaunchArgument('tag', default_value='', description='log sub-folder name (match the Leader tag)'),
+        DeclareLaunchArgument('log_dir', default_value='logs'),
+    ]
+
+    franka_gazebo = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(os.path.join(
+            get_package_share_directory('franka_gazebo_bringup'), 'launch',
+            'gazebo_franka_arm_example_controller.launch.py')),
+        launch_arguments={
+            'controller': initial_controller,
+            'load_gripper': load_gripper,
+        }.items(),
+        condition=IfCondition(start_gazebo),
+    )
+
+    spawn_teleop = ExecuteProcess(
+        cmd=['ros2', 'run', 'controller_manager', 'spawner', TELEOP_CONTROLLER,
+             '--controller-manager', '/controller_manager',
+             # 控制器类型写在 param-file 的 `type:` 里。Jazzy 的 spawner 已经没有 --controller-type 参数，
+             # 传了会直接报 "unrecognized arguments"，控制器加载不上，后面的 --strict 切换也会失败。
+             '--param-file', controller_params,
+             '--inactive'],
+        output='screen',
+    )
+
+    switch = ExecuteProcess(
+        cmd=['ros2', 'control', 'switch_controllers',
+             '--deactivate', initial_controller,
+             '--activate', TELEOP_CONTROLLER,
+             '--strict'],
+        output='screen',
+    )
+    # start_gazebo:=false 且没有初始控制器时，只激活我们的
+    switch_only_activate = ExecuteProcess(
+        cmd=['ros2', 'control', 'switch_controllers', '--activate', TELEOP_CONTROLLER],
+        output='screen',
+    )
+
+    def after_spawn():
+        return RegisterEventHandler(OnProcessExit(
+            target_action=spawn_teleop,
+            on_exit=[
+                TimerAction(period=0.5, actions=[switch],
+                            condition=IfCondition(PythonExpression(["'", initial_controller, "' != ''"]))),
+                TimerAction(period=0.5, actions=[switch_only_activate],
+                            condition=IfCondition(PythonExpression(["'", initial_controller, "' == ''"]))),
+            ]))
+
+    bridge = Node(
+        package='teleop_bridge',
+        executable='teleop_bridge',
+        name='teleop_bridge',
+        output='screen',
+        parameters=[bridge_yaml, {'tag': tag, 'log_dir': log_dir}],
+        condition=IfCondition(start_bridge),
+    )
+
+    return LaunchDescription(args + [
+        franka_gazebo,
+        TimerAction(period=switch_delay, actions=[spawn_teleop]),
+        after_spawn(),
+        TimerAction(period=switch_delay, actions=[bridge]),
+    ])

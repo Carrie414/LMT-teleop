@@ -1,0 +1,109 @@
+// teleop_common/protocol.hpp
+// Leader <-> Follower UDP 协议（Leader、桥接节点、mock follower、将来的 libfranka Follower 共用）
+//
+// 约定：
+//   * 固定长度二进制结构体，#pragma pack(1)，小端（x86 / ARM 树莓派都是小端）
+//   * Leader -> Follower 命令包 CommandPacket，默认端口 50001
+//   * Follower -> Leader 状态包 StatePacket，默认端口 50002
+//   * 时间戳 t_send_ns：发送方的 CLOCK_REALTIME（ns）。往返时延只用 Leader 自己的时钟算：
+//       RTT = t_rx(leader) - echo_t_ns - echo_delay_us*1000
+//     echo_delay_us 是对端从“收到被回显的包”到“发出这个包”之间的停留时间，扣掉后就是纯网络往返。
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+#include <cstring>
+#include <type_traits>
+
+namespace teleop {
+
+constexpr uint32_t kMagic = 0x4C4D5431;  // "LMT1"
+constexpr uint16_t kProtocolVersion = 1;
+
+enum class PacketType : uint8_t { Command = 1, State = 2 };
+
+enum class Mode : uint8_t { PP = 0, PF = 1 };
+
+// StatePacket::status 标志位
+enum StatusBits : uint32_t {
+  kStatusOk = 1u << 0,             // Follower 正常运行
+  kStatusWatchdog = 1u << 1,       // Follower 侧命令看门狗触发（保持最后目标）
+  kStatusTargetClipped = 1u << 2,  // 目标被裁剪到工作空间盒
+  kStatusRateLimited = 1u << 3,    // 目标被限速
+  kStatusNoRobotState = 1u << 4,   // 桥接节点还没收到机器人状态
+  kStatusSimulated = 1u << 5,      // 来自 mock follower（非 Gazebo / 真机）
+};
+
+// CommandPacket::flags 标志位
+enum CommandFlags : uint16_t {
+  kCmdFlagNoTarget = 1u << 0,  // 目标无效（Leader 还在等第一个状态包）：Follower 只回状态、不更新目标
+};
+
+#pragma pack(push, 1)
+
+struct PacketHeader {
+  uint32_t magic;        // kMagic
+  uint16_t version;      // kProtocolVersion
+  uint8_t type;          // PacketType
+  uint8_t reserved;
+  uint32_t seq;          // 每包 +1
+  uint64_t t_send_ns;    // 发送时间戳（发送方 CLOCK_REALTIME）
+  uint32_t echo_seq;     // 最近收到的对端包序号
+  uint64_t echo_t_ns;    // 该对端包的 t_send_ns（原样回显）
+  uint32_t echo_delay_us;// 本端从收到该对端包到发出本包的停留时间
+};
+
+struct CommandPacket {
+  PacketHeader h;
+  uint8_t mode;          // Mode：0 = P-P，1 = P-F
+  uint8_t clutch;        // 1 = 离合接合（跟随），0 = 松开
+  uint16_t flags;        // CommandFlags
+  double p_target[3];    // 机器人基座系末端目标位置 (m)
+  double q_target[4];    // 末端目标姿态四元数 (x, y, z, w)
+  double v_target[3];    // 目标速度 (m/s)，为阻尼 / TDPA 预留
+};
+
+struct StatePacket {
+  PacketHeader h;
+  double p_actual[3];    // 末端实际位置 (m)
+  double q_actual[4];    // 末端实际姿态 (x, y, z, w)
+  double v_actual[3];    // 末端实际线速度 (m/s)
+  double f_ext[3];       // 末端外力估计 (N)，阶段 1-2 预留
+  uint32_t status;       // StatusBits
+};
+
+#pragma pack(pop)
+
+static_assert(sizeof(PacketHeader) == 36, "PacketHeader size changed: bump kProtocolVersion");
+static_assert(sizeof(CommandPacket) == 36 + 4 + 80, "CommandPacket size changed: bump kProtocolVersion");
+static_assert(sizeof(StatePacket) == 36 + 104 + 4, "StatePacket size changed: bump kProtocolVersion");
+static_assert(std::is_trivially_copyable<CommandPacket>::value, "must be POD");
+static_assert(std::is_trivially_copyable<StatePacket>::value, "must be POD");
+
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#error "teleop protocol assumes a little-endian host"
+#endif
+
+inline void fillHeader(PacketHeader& h, PacketType type, uint32_t seq, uint64_t t_send_ns,
+                       uint32_t echo_seq, uint64_t echo_t_ns, uint32_t echo_delay_us) {
+  h.magic = kMagic;
+  h.version = kProtocolVersion;
+  h.type = static_cast<uint8_t>(type);
+  h.reserved = 0;
+  h.seq = seq;
+  h.t_send_ns = t_send_ns;
+  h.echo_seq = echo_seq;
+  h.echo_t_ns = echo_t_ns;
+  h.echo_delay_us = echo_delay_us;
+}
+
+// 校验并拷出一个包；长度、magic、版本、类型任一不符都返回 false
+template <typename P>
+inline bool parsePacket(const void* buf, size_t len, PacketType expected, P& out) {
+  if (len != sizeof(P)) return false;
+  std::memcpy(&out, buf, sizeof(P));
+  return out.h.magic == kMagic && out.h.version == kProtocolVersion &&
+         out.h.type == static_cast<uint8_t>(expected);
+}
+
+}  // namespace teleop

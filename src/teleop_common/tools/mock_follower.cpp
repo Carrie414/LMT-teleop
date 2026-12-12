@@ -1,0 +1,242 @@
+// mock_follower.cpp —— 不依赖 ROS / Gazebo 的模拟 Follower
+//
+// 用途：
+//   * 在 Gazebo 还没跑通时，先把 Leader 程序、协议、离合、P-P 力反馈调通
+//   * 阶段 2 时延实验里，单独测“网络 + Leader”部分（排除 Gazebo 实时因子和 ROS 调度的影响），作对照组
+//
+// 模型：末端是一个质量 m 的点，受笛卡尔阻抗 K(p_t - p) - D·v 驱动（和真控制器同一形式），
+//       可选一面虚拟墙（z < wall_z 时产生向上的接触力），用来体验 P-P 的“摸到东西”。
+//       目标处理与真控制器一致：工作空间盒裁剪 + 限速；看门狗超时保持最后目标。
+//
+// --emu_delay_ms=D：在 mock_follower 内部模拟单向 D ms 的网络延迟（两个方向各 D ms）。
+//       只用于单机预演和测试工具链；阶段 2 的正式数据要用 tc netem 在真实网络上做。
+//
+// 用法：mock_follower [--key=value ...]   主要参数见下方 getXxx 默认值
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <deque>
+#include <csignal>
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <thread>
+
+#include "teleop_common/async_logger.hpp"
+#include "teleop_common/config.hpp"
+#include "teleop_common/log_rows.hpp"
+#include "teleop_common/net_stats.hpp"
+#include "teleop_common/protocol.hpp"
+#include "teleop_common/session_logs.hpp"
+#include "teleop_common/time_utils.hpp"
+#include "teleop_common/udp.hpp"
+#include "teleop_common/vec.hpp"
+
+using namespace teleop;
+
+static std::atomic<bool> g_run{true};
+static void onSignal(int) { g_run = false; }
+
+struct PendingCmd {
+  uint64_t release_mono_ns;
+  CommandPacket cp;
+};
+
+struct LatestCmd {
+  std::mutex mtx;
+  std::deque<PendingCmd> pending;  // 模拟延迟：到 release 时刻才“到达”
+  bool have = false;
+  CommandPacket cp{};
+  uint64_t rx_mono_ns = 0;
+  SeqTracker tracker;
+  uint64_t rx_window = 0;
+};
+
+static double clampd(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+int main(int argc, char** argv) {
+  Config cfg;
+  try {
+    cfg.parseArgs(argc, argv);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[mock_follower] %s\n", e.what());
+    return 2;
+  }
+  const int cmd_port = cfg.getInt("cmd_port", 50001);
+  const int state_port = cfg.getInt("state_port", 50002);
+  const std::string leader_ip = cfg.getString("leader_ip", "");  // 空 = 从第一个命令包学习
+  const double rate_hz = cfg.getDouble("rate_hz", 1000.0);
+  const double K = cfg.getDouble("stiffness", 800.0);                    // N/m
+  const double D = cfg.getDouble("damping", 2.0 * std::sqrt(800.0 * 3.0));  // N·s/m（m=3 kg 临界阻尼）
+  const double mass = cfg.getDouble("mass", 3.0);                         // kg（末端等效质量）
+  const double vmax = cfg.getDouble("max_target_speed", 0.5);             // m/s 目标限速
+  const double watchdog_s = cfg.getDouble("watchdog_ms", 100.0) / 1e3;
+  const bool wall_on = cfg.getBool("wall", false);
+  const double wall_z = cfg.getDouble("wall_z", 0.40);
+  const double wall_k = cfg.getDouble("wall_k", 3000.0);
+  const double duration_s = cfg.getDouble("duration_s", 0.0);
+  const uint64_t emu_delay_ns = static_cast<uint64_t>(cfg.getDouble("emu_delay_ms", 0.0) * 1e6);
+  auto lo = cfg.getVector("workspace_min", {0.25, -0.40, 0.05});
+  auto hi = cfg.getVector("workspace_max", {0.75, 0.40, 0.80});
+  auto p0v = cfg.getVector("initial_position", {0.307, 0.0, 0.487});
+  Vec3 p = Vec3::from(p0v.data()), v;
+  double q_actual[4] = {1, 0, 0, 0};
+  Vec3 target = p;      // 限速后的有效目标
+  Vec3 raw_target = p;  // 收到的目标
+
+  std::signal(SIGINT, onSignal);
+  std::signal(SIGTERM, onSignal);
+
+  UdpEndpoint rx("0.0.0.0", static_cast<uint16_t>(cmd_port), "", 0);
+  UdpEndpoint tx("0.0.0.0", 0, leader_ip, static_cast<uint16_t>(state_port));
+  std::printf("[mock_follower] listening :%d, replying to %s:%d, K=%.0f D=%.1f m=%.1f wall=%s emu_delay=%.1f ms\n",
+              cmd_port, leader_ip.empty() ? "<learned>" : leader_ip.c_str(), state_port, K, D, mass,
+              wall_on ? "on" : "off", emu_delay_ns * 1e-6);
+
+  // 日志：<log_dir>/<tag>/session_<时间>/follower_{net,track}.csv，每个 Leader 会话一组
+  const bool log_on = cfg.getBool("log", true);
+  std::string tag = cfg.getString("tag", "");
+  if (tag.empty()) {
+    char b[32];
+    std::time_t now = std::time(nullptr);
+    std::strftime(b, sizeof(b), "mock_%Y%m%d_%H%M%S", std::localtime(&now));
+    tag = b;
+  }
+  const auto root = std::filesystem::path(cfg.getString("log_dir", "logs")) / tag;
+  SessionDirs sessions(root.string());
+  SessionLogger<NetLogRow> net_log(log_on ? &sessions : nullptr, "follower_net.csv");
+  SessionLogger<FollowerLogRow> trk_log(log_on ? &sessions : nullptr, "follower_track.csv");
+  if (log_on) {
+    std::filesystem::create_directories(root);
+    std::ofstream((root / "follower_config.txt").string()) << cfg.dump();
+    std::printf("[mock_follower] logging to %s/session_*\n", root.string().c_str());
+  }
+
+  LatestCmd latest;
+  std::thread rx_thread([&] {
+    char buf[512];
+    while (g_run) {
+      int n = rx.receive(buf, sizeof(buf), 100);
+      if (n <= 0) continue;
+      uint64_t t_rx = wallNs();
+      CommandPacket cp;
+      if (!parsePacket(buf, static_cast<size_t>(n), PacketType::Command, cp)) continue;
+      bool acc;
+      {
+        std::lock_guard<std::mutex> lk(latest.mtx);
+        const bool first = !latest.tracker.have();
+        acc = latest.tracker.accept(cp.h.seq, monoNs());
+        if (first || latest.tracker.newSession()) {
+          sessions.newSession();
+          std::printf("[mock_follower] new leader session\n");
+        }
+        ++latest.rx_window;
+        if (acc) latest.pending.push_back({monoNs() + emu_delay_ns, cp});
+      }
+      if (acc && !tx.hasRemote()) tx.setRemote(rx.lastSender(), static_cast<uint16_t>(state_port));
+      net_log.push(NetLogRow::make(t_rx, cp.h, acc, static_cast<size_t>(n)));
+    }
+  });
+
+  // 忙等会持续占用 CPU；虚拟机里和 Gazebo 抢 CPU，默认关闭（spin_us=0）
+  RateLoop loop(rate_hz, cfg.getInt("spin_us", 0));
+  const double dt = 1.0 / rate_hz;
+  uint32_t seq = 0;
+  std::deque<std::pair<uint64_t, StatePacket>> out_queue;  // 模拟延迟的发送队列
+  const uint64_t t0 = monoNs();
+  uint64_t last_print = t0;
+
+  while (g_run) {
+    const uint64_t now = monoNs();
+    if (duration_s > 0 && (now - t0) * 1e-9 >= duration_s) break;
+    uint32_t status = kStatusOk | kStatusSimulated;
+    CommandPacket cp{};
+    bool have;
+    uint64_t rx_mono;
+    {
+      std::lock_guard<std::mutex> lk(latest.mtx);
+      while (!latest.pending.empty() && latest.pending.front().release_mono_ns <= now) {
+        latest.cp = latest.pending.front().cp;
+        latest.rx_mono_ns = latest.pending.front().release_mono_ns;
+        latest.have = true;
+        latest.pending.pop_front();
+      }
+      have = latest.have;
+      cp = latest.cp;
+      rx_mono = latest.rx_mono_ns;
+    }
+    const bool fresh = have && ageSec(now, rx_mono) <= watchdog_s;
+    if (have && !fresh) status |= kStatusWatchdog;
+    if (fresh && !(cp.flags & kCmdFlagNoTarget)) raw_target = Vec3::from(cp.p_target);
+
+    // 工作空间裁剪
+    Vec3 clipped(clampd(raw_target.x, lo[0], hi[0]), clampd(raw_target.y, lo[1], hi[1]),
+                 clampd(raw_target.z, lo[2], hi[2]));
+    if ((clipped - raw_target).norm() > 1e-9) status |= kStatusTargetClipped;
+    // 限速
+    Vec3 step = clipped - target;
+    double maxstep = vmax * dt;
+    if (step.norm() > maxstep) {
+      step = step * (maxstep / step.norm());
+      status |= kStatusRateLimited;
+    }
+    target += step;
+
+    // 点质量 + 阻抗 + 虚拟墙（半隐式欧拉）
+    Vec3 f_contact;
+    if (wall_on && p.z < wall_z) f_contact.z = wall_k * (wall_z - p.z) - 20.0 * std::min(v.z, 0.0);
+    Vec3 acc = ((target - p) * K - v * D + f_contact) / mass;
+    v += acc * dt;
+    p += v * dt;
+
+    StatePacket sp{};
+    uint32_t echo_delay_us = have ? static_cast<uint32_t>(ageSec(monoNs(), rx_mono) * 1e6) : 0;
+    fillHeader(sp.h, PacketType::State, ++seq, wallNs(), have ? cp.h.seq : 0,
+               have ? cp.h.t_send_ns : 0, echo_delay_us);
+    p.to(sp.p_actual);
+    std::copy(q_actual, q_actual + 4, sp.q_actual);
+    v.to(sp.v_actual);
+    // 外力估计的符号约定与 Franka 一致：表示环境作用在末端上的力
+    f_contact.to(sp.f_ext);
+    sp.status = status;
+    out_queue.push_back({now + emu_delay_ns, sp});
+    while (!out_queue.empty() && out_queue.front().first <= monoNs()) {
+      if (tx.hasRemote()) tx.send(&out_queue.front().second, sizeof(StatePacket));
+      out_queue.pop_front();
+    }
+
+    if (have) {
+      FollowerLogRow r{};
+      r.t_ns = sp.h.t_send_ns;
+      r.cmd_seq = cp.h.seq;
+      r.clutch = cp.clutch;
+      raw_target.to(r.p_target);
+      p.to(r.p_actual);
+      v.to(r.v_actual);
+      f_contact.to(r.f_ext);
+      r.status = status;
+      trk_log.push(r);
+    }
+
+    if (now - last_print >= 1'000'000'000ULL) {
+      std::lock_guard<std::mutex> lk(latest.mtx);
+      std::printf("[mock_follower] rx=%4lluHz loss=%.2f%% %s p=(%.3f %.3f %.3f) err=%.4f m%s\n",
+                  (unsigned long long)latest.rx_window, 100.0 * latest.tracker.lossRate(),
+                  !have ? "NO_LEADER" : (fresh ? (cp.clutch ? "ENGAGED " : "RELEASED") : "WATCHDOG"),
+                  p.x, p.y, p.z, (raw_target - p).norm(), f_contact.z > 0 ? " CONTACT" : "");
+      std::fflush(stdout);
+      latest.rx_window = 0;
+      last_print = now;
+    }
+    loop.sleep();
+  }
+
+  g_run = false;
+  rx_thread.join();
+  net_log.close();
+  trk_log.close();
+  std::printf("[mock_follower] done.\n");
+  return 0;
+}

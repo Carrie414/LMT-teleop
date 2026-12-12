@@ -1,0 +1,7 @@
+<library path="teleop_controllers">
+  <class name="teleop_controllers/CartesianImpedanceTeleopController"
+         type="teleop_controllers::CartesianImpedanceTeleopController"
+         base_class_type="controller_interface::ControllerInterface">
+    <description>Cartesian impedance controller that tracks /teleop/target_pose (workspace clip + rate limit) and publishes the end-effector state.</description>
+  </class>
+</library>

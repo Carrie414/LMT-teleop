@@ -1,0 +1,11 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+set(TELEOP_UDP_BACKEND "@TELEOP_UDP_BACKEND@")
+if(TELEOP_UDP_BACKEND STREQUAL "ASIO")
+  find_dependency(Boost 1.66 COMPONENTS system)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/teleop_commonTargets.cmake")
+check_required_components(teleop_common)

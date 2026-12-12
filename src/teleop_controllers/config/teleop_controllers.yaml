@@ -1,0 +1,35 @@
+# 控制器参数。由 teleop_bringup 的 launch 通过 spawner --param-file 加载。
+teleop_cartesian_impedance_controller:
+  ros__parameters:
+    type: teleop_controllers/CartesianImpedanceTeleopController
+    arm_id: fr3
+    target_topic: /teleop/target_pose
+    ee_pose_topic: /teleop/ee_pose
+    ee_twist_topic: /teleop/ee_twist
+
+    # 阻抗参数（阶段 2 参数研究会扫这几个）
+    # 2026-11-26 调整（尚未在 Gazebo 里重新实测）：
+    #   上一组 K=150 / D=12 / K_rot=5 / D_rot=0.6 稳定，但欠阻尼（5 cm 阶跃超调 22.8%），
+    #   刚度太软（5 mm 目标少走 1.9 mm，姿态偏 2.7°）。
+    #   末端等效质量约 3-5 kg：阻尼比 ζ = D / (2√(K·m))。K=300、D=50 时 ζ ≈ 0.65-0.85（不超调或轻微超调）。
+    #   刚度加倍 -> 静差（摩擦/模型误差造成）约减半。
+    #   姿态误差已改为完整转角（以前是 sin(θ/2)，实际刚度只有一半），K_rot=10 的实际刚度是以前的 4 倍。
+    # 如果这组在 Gazebo 里振荡：先退回 K=150、D=35（只加阻尼），再退回上一组。
+    # 旧默认 K=800/30、D=2√K、k_null=5 在 Gazebo 里目标不动时也会 ±10 cm 振荡，不要直接用。
+    # 往上调时一次只改一个量。
+    translational_stiffness: 300.0    # K (N/m)
+    rotational_stiffness: 10.0        # (N·m/rad)
+    translational_damping: 50.0       # D (N·s/m)；<0 = 2√K（只对 1 kg 质量是临界阻尼，不推荐）
+    rotational_damping: 1.0           # 腕部惯量很小，旋转阻尼大了在 1 kHz 下容易振荡（旧默认 2√30≈11 就振荡）
+    nullspace_stiffness: 0.5          # 保持肘部姿态
+
+    # 安全
+    delta_tau_max: 1.0                # 每周期关节力矩变化上限 (N·m)
+    max_linear_velocity: 0.5          # 目标限速 (m/s)
+    max_angular_velocity: 1.0         # (rad/s)
+    # 工作空间盒（基座系，取 FR3 与 Panda 的共同可达范围，偏保守）
+    workspace_min: [0.25, -0.40, 0.05]
+    workspace_max: [0.75,  0.40, 0.80]
+
+    follow_target_orientation: true   # Leader 发的是固定姿态（第一个状态包里的实际姿态）
+    publish_decimation: 1             # 1 kHz 发布末端状态

@@ -1,0 +1,306 @@
+# LMT 数字孪生遥操作 —— 阶段 1 + 阶段 2 代码（阶段 2 整改版）
+
+> **版本说明（2026-11-30）**：本工作空间 = 整改后的阶段 1 源码（`改动后的stage1/teleop_ws-main`，含两轮修改和
+> 硬件看门狗 Expert Mode 修复，`src/` 逐字节一致）+ 按阶段 1 新逻辑整改过的阶段 2 部分
+> （`leader_stage2_lan.conf` 注释、`tools/experiments/*`、`tools/analysis/*`、本 README 第 1.3 / 3 节）。
+> 改了什么、为什么改，见 [doc/阶段2_整改说明.md](doc/阶段2_整改说明.md)。
+> 包名和旧工程完全相同：同一个终端里不要同时 source 两个工作空间的 `install/setup.bash`；
+> 扫档时用 `LEADER_BIN=<本工作空间>/build/leader/leader_falcon` 这样的绝对路径，避免调用到旧二进制。
+
+按《LMT 数字孪生遥操作项目：最终方案》实现到**阶段 2（时延分析）**为止：
+
+- **阶段 1 平台搭建**：Falcon Leader（离合 + 映射 + P-P 力反馈 + 安全）、UDP 协议、ROS 2 桥接节点、Gazebo fr3 笛卡尔阻抗控制器
+- **阶段 2 时延分析**：Leader 单独编译到 PC B、`tc netem` 延迟注入、扫档实验脚本、五项指标分析与作图
+
+```
+teleop_ws/
+├── src/
+│   ├── teleop_common/        纯 C++：协议、UDP、日志、配置 + 工具 mock_follower / udp_baseline
+│   ├── leader_falcon/        纯 C++：Leader 程序（DHD SDK / mock 设备）、10 N 限力测试
+│   ├── teleop_bridge/        ROS 2：UDP ↔ /teleop/* 桥接节点
+│   ├── teleop_controllers/   ROS 2：笛卡尔阻抗控制器插件（ros2_control）
+│   └── teleop_bringup/       ROS 2：一键启动 Gazebo + 控制器 + 桥接
+└── tools/
+    ├── netem/                延迟注入脚本
+    ├── experiments/          run_baseline.sh（通信基线）、run_delay_sweep.sh（时延扫档）
+    └── analysis/             analyze_run.py（单次运行）、sweep_summary.py（扫档汇总）
+```
+
+---
+
+## 0. 已验证 / 未验证
+
+| 部分 | 状态 |
+|---|---|
+| teleop_common、leader_falcon、mock_follower、udp_baseline | 在 Ubuntu 24.04 / g++ 13 上编译通过（POSIX 后端），单元测试全部通过 |
+| Leader ↔ mock_follower 全链路（1 kHz、离合、P-P、看门狗、多次重启） | 本机实测通过：0 丢包，RTT ≈ 0.06 ms |
+| 分析脚本、扫档脚本 | 整改前版本用 mock + 模拟延迟 0/25/100/200 ms 跑通（RTT ≈ 2×延迟）。2026-11-30 按阶段 1 新逻辑整改（卡顿 / 会话 / 有效性、端口独占、结果存档），**整改后还没有运行过**：只做了 `bash -n` 语法检查和人工逐段检查，Python 部分没有在任何机器上执行过 |
+| 阶段 2 双机 LAN + netem 实验 | **未开始**（阶段 1 的 Gazebo 正弦闭环、真实 Falcon 尚未验收，见阶段 1 测试报告） |
+| DHD（Falcon）代码 | 只用桩头文件做了语法检查，**需要在有 SDK 和设备的机器上实测** |
+| Boost.Asio 后端 | 写好但本机没有 Boost，**未编译**；编不过时加 `-DTELEOP_UDP_BACKEND=POSIX`，行为相同 |
+| teleop_bridge、teleop_controllers、launch | 已在 ROS 2 Jazzy + franka_ros2 源码上编译，并在 Gazebo 里用 mock Leader 跑过（logs/stage1_mock_*）；2026-11-26 默认增益改为 K=300/D=50、K_rot=10/D_rot=1（加大阻尼和刚度），**还没在 Gazebo 里重新跑** |
+
+---
+
+## 1. 编译
+
+### PC A（Ubuntu 24.04 + ROS 2 Jazzy + franka_ros2 源码）
+
+```bash
+sudo apt install libboost-system-dev libeigen3-dev
+# franka_ros2 按官方说明放在同一个工作空间或另一个已 source 的工作空间
+cd ~/teleop_ws
+source /opt/ros/jazzy/setup.bash
+source ~/franka_ros2_ws/install/setup.bash        # 如果 franka_ros2 在单独的工作空间
+colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release \
+  -DDHD_ROOT=$HOME/chai3d/external/DHD               # Falcon 也接在 PC A 上时（阶段 1）
+source install/setup.bash
+```
+
+### PC B / 树莓派（只编 Leader，不需要 ROS）
+
+```bash
+sudo apt install build-essential cmake libboost-system-dev libusb-1.0-0-dev
+cmake -S src/leader_falcon -B build/leader -DDHD_ROOT=$HOME/chai3d/external/DHD
+cmake --build build/leader -j
+# 产物：build/leader/leader_falcon、build/leader/falcon_force_test、
+#       build/leader/teleop_common/{mock_follower,udp_baseline}、build/leader/test_leader_core
+```
+
+没有 DHD SDK 时也能编，只是只能用 `--device=mock`。
+
+CHAI3D 自带的 SDK 目录名是 `externals`（不是 `external`），而且可能只有 `libdrd.a`（里面包含 dhd 函数）、
+没有 `libdhd.a`。这时显式指定库：
+```bash
+cmake -S src/leader_falcon -B build/leader \
+  -DDHD_ROOT=<chai3d>/externals/DHD \
+  -DDHD_LIBRARY=<chai3d>/externals/DHD/lib/lin-x86_64/libdrd.a
+```
+CMake 输出里要确认 `dhdSetWatchdog available`：阶段 2 的 Falcon 接在 PC B 上，Leader 默认
+`require_hw_watchdog = true`，PC B 的 SDK 不支持硬件看门狗时会拒绝打开 Falcon（见第 5 节排错）。
+
+---
+
+## 2. 阶段 1：按子任务的使用方法
+
+**1.1 Gazebo fr3**：先按 franka_ros2 文档跑通
+`ros2 launch franka_gazebo_bringup gazebo_franka_arm_example_controller.launch.py controller:=joint_impedance_example_controller`
+
+**1.2 Falcon + 10 N 限力**（写任何发力程序之前）：
+```bash
+./falcon_force_test                 # 纯软件检查：超限 / NaN 力向量都被压到 ≤ 10 N、方向不变
+./falcon_force_test --device_test   # 设备上：弹簧拉向中心，实时显示请求力和实际输出力，按 B0 退出
+```
+
+**1.3 通信基线（讲义 5 任务）**：
+```bash
+tools/experiments/run_baseline.sh local                               # 本机
+udp_baseline --role=echo --cmd_port=51001 --state_port=51002          # PC A 上
+tools/experiments/run_baseline.sh lan 192.168.10.1                    # PC B 上
+```
+打印平均 / 标准差 / 最大 RTT、吞吐量、丢包率，并生成 `analysis/summary.txt` 和 `rtt.png`。
+- 基线脚本默认用 51001/51002：UDP 端口现在是独占的，Gazebo 的桥接节点占着 50001/50002 时再绑同一端口会
+  `bind() failed`（以前会静默分包）。改端口用 `CMD_PORT=… STATE_PORT=…`，PC A 的 echo 端口要一致。
+- 虚拟机里加 `SPIN_US=0`（不忙等）；实体机保留默认 100。每次输出到带时间戳的新目录，不覆盖旧结果。
+
+**1.4 + 1.5 控制器 + 桥接，先用模拟 Leader 测 Follower 链路**：
+```bash
+# 终端 1（PC A）
+ros2 launch teleop_bringup teleop_sim.launch.py
+# 终端 2：模拟 Leader（无 Falcon，1 s 后自动“按下 B0”，沿 y 轴正弦运动）
+leader_falcon --config=src/leader_falcon/config/leader_stage1_local.conf --device=mock
+```
+launch 会先启动 Gazebo（初始控制器默认 `gravity_compensation_example_controller`，机械臂停在 ready 位姿），
+约 10 s 后加载并切换到 `teleop_cartesian_impedance_controller`，再启动桥接节点。切换瞬间机械臂保持当前位姿。
+可用 `ros2 control list_controllers` 确认。
+激活时末端必须在工作空间盒内，否则控制器拒绝激活（日志里有 `refusing to activate`）。这时 `--strict` 切换整体失败，初始控制器也会被停掉（只剩插件的重力补偿，仿真里机械臂停在原地），需要重新 launch。
+不要把初始控制器换成 `joint_impedance_example_controller`：它让关节 4、5 来回摆，激活位姿每次不同。
+
+还没跑通 Gazebo 时，可以用 `mock_follower` 代替终端 1，先把 Leader 调通（它不依赖 ROS）：
+```bash
+mock_follower --wall=true --wall_z=0.45      # 带一面虚拟墙，体验 P-P 的“摸到东西”
+```
+
+**1.6 + 1.7 Falcon 操纵 fr3**：
+```bash
+leader_falcon --config=src/leader_falcon/config/leader_stage1_local.conf --kp=0 --kd=0   # 1.6：先不出力
+leader_falcon --config=src/leader_falcon/config/leader_stage1_local.conf                 # 1.7：P-P，kp 从 100 起调
+```
+- 程序启动后处于 **RELEASED**，必须**按下 B0** 才跟随；松开 B0 时目标保持、力为 0，可把手柄移回中间。
+- 每秒打印一行：状态、循环频率、收包率、丢包、RTT、|F|。
+- **先确认坐标方向**：按住 B0 依次沿各轴推手柄，看机械臂方向是否一致；不一致就改配置里的 `axis_map`（方案“待确认事项”）。
+- 任何参数都能在命令行覆盖：`--kp=80 --scale=1.5 --force_limit=5`（`force_limit` 只能调低，代码里写死上限 10 N）。
+
+### 状态机（Leader）
+
+| 状态 | 进入条件 | 行为 |
+|---|---|---|
+| WAIT_STATE | 启动 | 只发“空目标”包（让 Follower 学到 Leader 地址、开始测 RTT），力 = 0 |
+| RELEASED | 收到第一个状态包；或松开 B0 | 目标保持；力 = 0（或 `free_damping` 小阻尼） |
+| ENGAGED | 按下 B0（启动时已按着的不算） | 映射跟随 + P-P；力 200 ms 内从 0 升到 1 |
+| COMM_LOST | 超过 `watchdog_ms` 没收到状态包 | 力立刻清零、目标保持；恢复后必须**松开再按** B0 |
+
+设备读取失败（某个周期 `dhdGetPosition` 出错）：沿用上一帧位置、力清零；接合中则强制回到 RELEASED，恢复后必须**松开再按** B0。连续失败约 100 ms（100 个周期）程序清零力后退出。
+
+循环卡顿（两个周期间隔超过 `stall_ms`，默认 50 ms，例如虚拟机停顿）：处理方式同设备读取失败，stderr 打印 `control loop stalled`，程序结束时汇总 `stalls` 和 `max_loop_dt`。卡顿期间程序本身不运行，真实 Falcon 要靠**硬件看门狗**（`hw_watchdog_ms`，默认 20 ms）由设备固件断力；SDK 或设备不支持时默认拒绝打开 Falcon（`--require_hw_watchdog=false` 可强制运行，风险是卡顿期间力会保持）。
+
+锚点规则：重新接合时锚点 = 上一次目标；如果它和实际位置差 > 2 cm（多半碰到了东西），改取实际位置，并在 200 ms 内平滑过渡，目标不跳。
+
+---
+
+## 3. 阶段 2：时延实验
+
+### 开始前提
+方案要求“每个阶段通过验收再进入下一阶段”。阶段 2 只改网络这一个变量，所以下面几项要先在阶段 1 上确认，
+否则时延曲线里会混进和网络无关的问题：
+- Gazebo 正弦闭环能连续跑完设定时长，Leader 结束行 `timing:` 里 `stalls(>50ms)=0`；
+- PC A 上 Gazebo 的实时因子（RTF）已记录（RTF < 1 会表现为额外的“时延”）；
+- 用真实 Falcon 时：`axis_map` 方向、离合、低力 P-P、10 N 限力、硬件看门狗已在阶段 1 实测；
+  Leader 循环能到 1 kHz（2026-11-26 实测只有约 205 Hz，原因未定位；低于 90 % 的运行在汇总里会出警告）。
+
+### 网络
+PC A 与 PC B 用网线接同一交换机，配静态 IP（例如 PC A 192.168.10.1、PC B 192.168.10.2）。
+Leader 用 `leader_stage2_lan.conf`：控制与安全参数和整改后的 `leader_stage1_local.conf` 一致，只差 `remote_ip`，
+以及 `spin_us`（PC B 是实体机保留 100；PC B 是虚拟机时改 0）。桥接节点会从第一个命令包自动学习 Leader 的 IP。
+
+### 步骤
+```bash
+# PC A：启动 Follower，日志目录固定下来，方便之后拷走（tag 每次扫档换新的，不覆盖旧日志）
+ros2 launch teleop_bringup teleop_sim.launch.py tag:=sweep1 log_dir:=$HOME/teleop_logs
+ros2 control list_controllers      # teleop_cartesian_impedance_controller active，初始控制器 inactive
+
+# PC B：先做通信基线（Gazebo 不用关；基线默认用 51001/51002，不和桥接节点的 50001/50002 冲突）
+#   PC A: udp_baseline --role=echo --cmd_port=51001 --state_port=51002
+#   PC B: tools/experiments/run_baseline.sh lan 192.168.10.1
+
+# PC B：扫档（每档 3 次 × 60 s，Falcon 时会提示做标准动作并记录主观感受）
+LEADER_IFACE=enp3s0 FOLLOWER_SSH=lmt@192.168.10.1 FOLLOWER_IFACE=enp4s0 \
+FOLLOWER_NETEM=/home/lmt/<PC A 上的工作空间>/tools/netem/netem_set.sh \
+LEADER_BIN=$PWD/build/leader/leader_falcon \
+tools/experiments/run_delay_sweep.sh
+
+# 拷 Follower 日志并汇总
+scp -r lmt@192.168.10.1:~/teleop_logs/sweep1 logs/sweep_XXXX/follower
+python3 tools/analysis/sweep_summary.py logs/sweep_XXXX
+```
+- 档位默认 `0 5 10 25 50 100 150 200` ms（单向），两台机器出口都加 netem → 对称双向延迟。脚本拒绝在 `lo` 上加。
+- 没有配 `FOLLOWER_SSH` 时，脚本每档会停下来提示你在 PC A 上手动执行 `netem_set.sh`；配了 `FOLLOWER_SSH` 就必须同时给
+  `FOLLOWER_IFACE` 和 `FOLLOWER_NETEM`（PC A 上脚本的绝对路径，不再默认指向旧工程 `~/teleop_ws`）。
+- 进阶：`JITTER=5 LOSS=0.5 tools/experiments/run_delay_sweep.sh`。
+- 参数研究（讲义 8 任务 2）：`DELAYS=50 EXTRA_ARGS="--kp=60 --kd=0.5" OUT=logs/kp60 ...`，控制器 K/D 改 `teleop_controllers.yaml` 后重启 launch，UDP 周期改 `--rate_hz`。
+  控制器默认增益已是整改后的 K=300/D=50、K_rot=10/D_rot=1；往上调时一次只改一个量。
+- **大延迟（> 100 ms）先调低 kp 和 force_limit**（方案“时延引起的风险”）。
+
+### 和整改后阶段 1 安全逻辑的配合
+- **卡顿**：Leader 两个周期间隔超过 `stall_ms`（50 ms）就力清零、强制松开离合，stderr 打印 `control loop stalled`。
+  恢复后必须**松开再按** B0。扫档脚本检查每次运行的卡顿次数：有卡顿的运行标为无效；用 Falcon 时会问要不要重做，
+  重做的运行用新 tag（`..._redo1`），原数据保留。`DEVICE=mock` 默认一直按着 B0，卡顿后不会重新接合，只能整次重跑。
+- **看门狗**：恒定 netem 延迟下状态包仍然 1 kHz 连续到达，不会触发 `watchdog_ms`；出现 COMM_LOST 多半是丢包 / 抖动 / 断流。
+  汇总表里 COMM_LOST 次数单独一列，不当成振荡。
+- **端口独占**：上一次的 Leader 没退出、或别的程序占着 50002 时，Leader 会 `bind() failed` 并非 0 退出。
+  扫档脚本发现非 0 退出码就停下（`ABORT_ON_FAIL=0` 改为只记录、继续），先用 `ss -ulpn | grep 5000` 查进程。
+- **硬件看门狗**：Falcon 接在 PC B 上时，PC B 的 SDK 要支持 `dhdSetWatchdog`（Expert Mode），否则默认拒绝打开 Falcon。
+
+### 每次运行保存的文件（`<sweep>/delay_XXXms_runN[_redoK]/`）
+
+| 文件 | 内容 |
+|---|---|
+| `leader_control.csv` / `leader_net.csv` | Leader 日志；控制日志末尾有 `t_mono_ns, loop_dt_ms, stalled` 三列 |
+| `leader_console.log` | Leader 完整终端输出（含 `done.` 累计统计、`timing:` 行、卡顿 / 设备 / bind 警告） |
+| `run_meta.json` | 延迟档位、重复序号、Leader 二进制和配置的路径与 sha256 前缀 |
+| `run_result.json` | 退出码、卡顿次数、会话数 |
+
+`<sweep>/sweep_info.txt` 记录本次扫档用的二进制、配置、主机名和全部参数，用来核对两端代码版本。
+
+### 输出（`<sweep>/summary/`）
+
+| 文件 | 内容 |
+|---|---|
+| `summary.md` | 网络表、控制表现表（含 COMM_LOST 次数和主观记录）、Leader 循环健康度、自动判断的“开始不稳定的延迟档位”、**无效运行清单** |
+| `by_delay.csv` / `runs.csv` | 每档聚合（只用有效运行）/ 每次运行的全部指标（含 `valid`、`invalid_reasons`） |
+| `delay_vs_rtt.png` | 实测 RTT 与 2×设定延迟对照 |
+| `delay_vs_tracking_error.png` | **时延–跟踪误差曲线**（端到端 + Follower 侧） |
+| `delay_vs_network.png` | 吞吐量、丢包率 |
+| `delay_vs_oscillation.png` | 振荡指标（> 3 Hz 分量），用于找不稳定档位 |
+
+无效运行（默认不进统计，`--include_invalid` 可强制计入）：`never_engaged`（整次没接合）、`engaged_only_X`（接合时间不足
+`--min_engaged_pct`，默认 50 %）、`stalls=N`（分析窗口内有循环卡顿）、`leader_exit_code=N`（Leader 异常退出）。
+
+五项指标的定义：
+
+1. **时延**：Follower 回显 Leader 的发送时间戳和自己的停留时间，`RTT = 收到时刻 − 回显时间戳 − 停留时间`，只用 Leader 的时钟，不需要两台机器对时；单向 ≈ RTT/2。
+2. **吞吐量**：每秒实际收到的包数和字节数，两个方向分别统计。
+3. **丢包率**：按序号统计缺失，另计乱序和重复。和 Leader 里的 `SeqTracker` 同一口径：收包间隔 > 0.5 s 或序号重新开始就切成新会话，
+   各会话分别统计再求和（= Leader 结束行里的累计 `lost`），同时给出会话数（> 1 说明中途断流或卡顿 > 0.5 s）。
+4. **位置跟踪误差**：两种都给——**Follower 侧**（同一台机器、同一时钟下目标与实际之差，只反映控制器）和**端到端**（Leader 发出的目标与 Leader 收到的实际之差，含两段网络时延，对应操作者感受）；另给滞后（互相关）。
+   Leader 卡顿 > 0.5 s 时桥接节点会把同一次运行切成几个 `session_*`，分析时自动合并。
+5. **力**：阶段 2 记录 Leader 输出力的均值 / 最大 / 饱和比例 / 振荡；力误差要阶段 3 有了 f_ext 才有意义。
+
+### 单机预演
+没有 PC B 时，可以用 mock_follower 内部模拟延迟先熟悉流程（正式数据仍要用 netem）。
+Gazebo 开着时桥接节点占着 50001/50002，预演换一组端口（端口是独占的）：
+```bash
+mock_follower --emu_delay_ms=100 --cmd_port=51001 --state_port=51002
+SKIP_NETEM=1 DEVICE=mock DELAYS=100 RUNS=1 DURATION=20 \
+  CONFIG=src/leader_falcon/config/leader_stage1_local.conf \
+  EXTRA_ARGS="--cmd_port=51001 --state_port=51002" \
+  LEADER_BIN=$PWD/build/leader/leader_falcon tools/experiments/run_delay_sweep.sh
+```
+（`DELAYS=100` 这里只是给目录起名；实际延迟来自 mock_follower 的 `--emu_delay_ms`。）
+
+---
+
+## 4. 协议（`teleop_common/protocol.hpp`）
+
+固定长度、小端、`#pragma pack(1)`，`static_assert` 检查大小。命令包 120 B，状态包 144 B，1 kHz 下每方向约 1 Mbit/s。
+
+公共头：`magic, version, type, seq, t_send_ns, echo_seq, echo_t_ns, echo_delay_us`
+命令包：`mode, clutch, flags, p_target[3], q_target[4], v_target[3]`
+状态包：`p_actual[3], q_actual[4], v_actual[3], f_ext[3], status`
+
+相对方案的两处补充：`echo_delay_us`（扣掉对端停留时间，RTT 更准）和 `flags` 里的 `NoTarget`（Leader 等待第一个状态包期间也能发包，让 Follower 学到地址）。改协议时要同时改 `kProtocolVersion`。
+
+---
+
+## 5. 主要参数速查
+
+| 位置 | 参数 | 默认 | 说明 |
+|---|---|---|---|
+| Leader | `scale` | 2.0 | 位置缩放 s |
+| Leader | `axis_map` | `-1 0 0  0 -1 0  0 0 1` | Falcon → 机器人基座的旋转 R，**需实测** |
+| Leader | `kp` / `kd` | 100 / 1.0 | P-P 增益（设备空间） |
+| Leader | `force_limit` | 10 | 只能调低 |
+| Leader | `watchdog_ms` | 50 | 断流多久清零力 |
+| Leader | `stall_ms` | 50 | 控制周期间隔超过它视为卡顿：力清零、强制松开 |
+| Leader | `hw_watchdog_ms` / `require_hw_watchdog` | 20 / true | Falcon 硬件断力看门狗；不支持时默认拒绝运行 |
+| Leader / 桥接 / mock_follower | `spin_us` | 0 | 每周期忙等微秒数；虚拟机里保持 0。`leader_stage2_lan.conf`（PC B 实体机）里是 100 |
+| udp_baseline | `spin_us` | 100 | 基线测量保留忙等；虚拟机里 `SPIN_US=0 run_baseline.sh ...` |
+| 控制器 | `translational_stiffness` / `translational_damping` | 300 / 50 | K (N/m) / D (N·s/m)，阻尼比约 0.65-0.85。上一组 150/12 欠阻尼（超调 23%）；旧默认 800 在 Gazebo 里振荡 |
+| 控制器 | `rotational_stiffness` / `rotational_damping` | 10 / 1.0 | 姿态误差现在用完整转角（以前 sin(θ/2) 只有一半刚度）；旋转阻尼不要太大（腕部惯量小） |
+| 控制器 | `nullspace_stiffness` | 0.5 | 保持肘部姿态 |
+| 控制器 | `workspace_min/max` | [0.25,−0.4,0.05] / [0.75,0.4,0.8] | 工作空间盒 |
+| 控制器 | `max_linear_velocity` | 0.5 | 目标限速 (m/s) |
+| 桥接 | `watchdog_ms` | 100 | 超时不再发布目标 |
+
+---
+
+## 6. 排错
+
+- **Leader 一直 WAIT_STATE**：Follower 没回包。检查 IP / 端口 / 防火墙（`sudo ufw allow 50001:50002/udp`），以及桥接节点是否收到了 `/teleop/ee_pose`（`ros2 topic hz /teleop/ee_pose`）——没有机器人状态时桥接节点不回包。
+- **控制器激活失败**：`ros2 control list_hardware_interfaces` 看接口名；如果 franka_ros2 版本的模型接口名不是 `fr3/robot_model`、`fr3/robot_state`，改 `arm_id` 或控制器里的接口名。
+- **launch 切换控制器失败**：把 `switch_delay` 调大（Gazebo 启动慢）；或 `initial_controller:=<franka 示例里的控制器名>`；也可以手动：
+  `ros2 run controller_manager spawner teleop_cartesian_impedance_controller -p <yaml> --inactive` 然后
+  `ros2 control switch_controllers --deactivate gravity_compensation_example_controller --activate teleop_cartesian_impedance_controller`。
+- **控制器拒绝激活（refusing to activate … outside the workspace box）**：机械臂不在 ready 位姿附近。确认初始控制器是 `gravity_compensation_example_controller`，或重启 Gazebo。
+- **Boost 找不到 / Asio 编不过**：`-DTELEOP_UDP_BACKEND=POSIX`。
+- **bind() failed on port 5000x**：端口被之前没关掉的程序占着（现在不再允许两个进程共用同一 UDP 端口，以免静默抢包）。用 `ss -ulpn | grep 5000` 找到进程并关掉。
+- **新增益在 Gazebo 里振荡**：先退回 `translational_stiffness: 150`、`translational_damping: 35`（只加阻尼）；还不行再退回 150/12、5/0.6。
+- **cannot open haptic device: hardware force watchdog unavailable**：SDK 或 Falcon 不支持 `dhdSetWatchdog`。确认风险后可加 `--require_hw_watchdog=false`。
+- **Gazebo 实时因子 < 1**：会表现为额外的“时延”。实验时记录实时因子；对照组可以用 mock_follower。
+- **循环 overruns 偏多**：普通内核下偶尔几个正常；多的话关掉无关程序，或给 Leader `sudo nice -n -20`。
+- **扫档中途 `[sweep] Leader exited with code N`**：看该运行目录里的 `leader_console.log`。常见是端口被占（上一次的 Leader 或
+  mock_follower 没关）、Falcon 打不开 / 硬件看门狗不可用、设备读取连续失败（约 100 ms 后退出）。
+- **summary.md 里大量无效运行（stalls）**：Leader 机器调度不稳（虚拟机、CPU 被占满）。先在 PC B 上单独跑
+  `run_baseline.sh lan` 看 `max gap` 和会话数；PC B 是虚拟机时把 `spin_us` 改 0。不要把有卡顿的运行当作时延效应。
+- **summary.md 里出现 COMM_LOST**：恒定延迟不会触发 Leader 看门狗；看是否加了 `LOSS` / `JITTER`、网线 / 交换机是否断过。
+  加 jitter/loss 做进阶实验时可适当调大 `watchdog_ms`（例如 `EXTRA_ARGS="--watchdog_ms=100"`），并在报告里写明。

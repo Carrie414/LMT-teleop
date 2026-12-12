@@ -1,0 +1,150 @@
+// teleop_common 单元测试：协议打包/解析、序号跟踪、UDP 回环、RTT 计算
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <thread>
+
+#include "teleop_common/config.hpp"
+#include "teleop_common/log_rows.hpp"
+#include "teleop_common/net_stats.hpp"
+#include "teleop_common/protocol.hpp"
+#include "teleop_common/time_utils.hpp"
+#include "teleop_common/udp.hpp"
+#include "teleop_common/vec.hpp"
+
+using namespace teleop;
+
+static int failures = 0;
+#define CHECK(cond)                                                    \
+  do {                                                                 \
+    if (!(cond)) {                                                     \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+      ++failures;                                                      \
+    }                                                                  \
+  } while (0)
+
+static void testProtocol() {
+  CommandPacket c{};
+  fillHeader(c.h, PacketType::Command, 42, 1000, 7, 900, 15);
+  c.clutch = 1;
+  c.p_target[2] = 0.5;
+  char buf[256];
+  std::memcpy(buf, &c, sizeof(c));
+  CommandPacket out{};
+  CHECK(parsePacket(buf, sizeof(c), PacketType::Command, out));
+  CHECK(out.h.seq == 42 && out.clutch == 1 && out.p_target[2] == 0.5);
+  StatePacket s{};
+  CHECK(!parsePacket(buf, sizeof(c), PacketType::State, s));     // 长度不符
+  CHECK(!parsePacket(buf, sizeof(c) - 1, PacketType::Command, out));
+  reinterpret_cast<CommandPacket*>(buf)->h.magic = 0xdeadbeef;
+  CHECK(!parsePacket(buf, sizeof(c), PacketType::Command, out));  // magic 不符
+  std::printf("sizeof(CommandPacket)=%zu sizeof(StatePacket)=%zu\n", sizeof(CommandPacket),
+              sizeof(StatePacket));
+}
+
+static void testSeq() {
+  SeqTracker t;
+  CHECK(t.accept(10));
+  CHECK(t.accept(11));
+  CHECK(!t.accept(11));  // 重复
+  CHECK(t.accept(14));   // 丢了 12, 13
+  CHECK(!t.accept(12));  // 乱序晚到
+  CHECK(t.lost() == 2 && t.duplicates() == 1 && t.outOfOrder() == 1);
+  CHECK(std::fabs(t.lossRate() - 2.0 / 5.0) < 1e-12);
+  SeqTracker w;  // uint32 回绕
+  CHECK(w.accept(0xFFFFFFFEu));
+  CHECK(w.accept(0xFFFFFFFFu));
+  CHECK(w.accept(0u));
+  CHECK(w.lost() == 0);
+}
+
+static void testSession() {
+  SeqTracker t(500);  // 500 ns 间隔
+  CHECK(t.accept(50000, 10));
+  CHECK(t.accept(50001, 20));
+  CHECK(!t.newSession());
+  CHECK(t.accept(1, 30));        // 序号倒退很多 -> 新会话（不是乱序）
+  CHECK(t.newSession());
+  CHECK(t.accept(2, 40));
+  CHECK(t.accept(3, 2000));      // 间隔超过 reset_gap -> 新会话
+  CHECK(t.newSession() && t.lost() == 0);
+  CHECK(!t.accept(2, 2010));     // 小幅倒退仍然算乱序
+  CHECK(t.outOfOrder() == 1);
+  // 会话计数会清零，但累计值不清零：一共 6 个包、3 个会话
+  CHECK(t.received() == 2);
+  CHECK(t.totalReceived() == 6);
+  CHECK(t.sessions() == 3);
+}
+
+static void testTotalsAcrossGap() {
+  SeqTracker t(500);
+  CHECK(t.accept(1, 10));
+  CHECK(t.accept(4, 20));        // 跳过 2、3 -> 当前会话 lost = 2
+  CHECK(t.lost() == 2);
+  CHECK(t.accept(5, 5000));      // 长间隔 -> 新会话，会话计数清零
+  CHECK(t.received() == 1 && t.lost() == 0);
+  CHECK(t.totalReceived() == 3 && t.totalLost() == 2 && t.sessions() == 2);
+}
+
+static void testRtt() {
+  PacketHeader h{};
+  h.echo_t_ns = 1'000'000;
+  h.echo_delay_us = 300;
+  CHECK(NetLogRow::rttNs(3'000'000, h) == 1'700'000);
+  h.echo_t_ns = 0;
+  CHECK(NetLogRow::rttNs(3'000'000, h) == -1);
+}
+
+static void testUdpLoopback() {
+  UdpEndpoint rx("127.0.0.1", 55901, "", 55902);  // 学习对端地址，回发到 55902
+  UdpEndpoint tx("127.0.0.1", 55902, "127.0.0.1", 55901);
+  CommandPacket c{};
+  fillHeader(c.h, PacketType::Command, 1, wallNs(), 0, 0, 0);
+  CHECK(tx.send(&c, sizeof(c)));
+  char buf[512];
+  int n = rx.receive(buf, sizeof(buf), 500);
+  CHECK(n == static_cast<int>(sizeof(c)));
+  CHECK(rx.hasRemote());
+  StatePacket s{};
+  fillHeader(s.h, PacketType::State, 1, wallNs(), c.h.seq, c.h.t_send_ns, 5);
+  CHECK(rx.send(&s, sizeof(s)));  // 回发给学到的地址
+  n = tx.receive(buf, sizeof(buf), 500);
+  CHECK(n == static_cast<int>(sizeof(s)));
+  CHECK(tx.receive(buf, sizeof(buf), 20) == 0);  // 超时
+}
+
+static void testMat() {
+  double r[9] = {-1, 0, 0, 0, -1, 0, 0, 0, 1};
+  Mat3 R = Mat3::fromRowMajor(r);
+  CHECK(R.isOrthonormal());
+  Vec3 v = R * Vec3(1, 2, 3);
+  CHECK(v.x == -1 && v.y == -2 && v.z == 3);
+  double bad[9] = {2, 0, 0, 0, 1, 0, 0, 0, 1};
+  CHECK(!Mat3::fromRowMajor(bad).isOrthonormal());
+}
+
+static void testConfig() {
+  Config c;
+  const char* argv[] = {"x", "--kp=150", "--axis_map=-1,0,0, 0,-1,0, 0,0,1", "--flag"};
+  c.parseArgs(4, const_cast<char**>(argv));
+  CHECK(c.getDouble("kp", 0) == 150);
+  CHECK(c.getVector("axis_map", {}).size() == 9);
+  CHECK(c.getBool("flag", false));
+}
+
+int main() {
+  testProtocol();
+  testSeq();
+  testSession();
+  testTotalsAcrossGap();
+  testRtt();
+  testUdpLoopback();
+  testMat();
+  testConfig();
+  if (failures) {
+    std::printf("%d test(s) FAILED\n", failures);
+    return 1;
+  }
+  std::printf("teleop_common: all tests passed\n");
+  return 0;
+}

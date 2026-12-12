@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>teleop_common</name>
+  <version>0.2.0</version>
+  <description>LMT teleoperation: UDP protocol, UDP endpoint, logging and time utilities (pure C++, no ROS).</description>
+  <maintainer email="todo@tum.de">LMT team</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>cmake</buildtool_depend>
+  <depend>boost</depend>
+
+  <export>
+    <build_type>cmake</build_type>
+  </export>
+</package>
