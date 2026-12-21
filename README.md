@@ -272,6 +272,46 @@ ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true
 
 ---
 
+## 3c. 树莓派（主端）与电脑（从端）的连接
+
+```text
+Falcon --USB--> 树莓派 192.168.10.2 --网线 / 交换机--> 电脑 192.168.10.1（Gazebo / 桥接节点）
+```
+
+Falcon 另接自己的电源。下面的网卡名 `eth0`、`enp3s0` 用 `ip link` 查到的实际名称替换。
+
+```bash
+# 树莓派（Raspberry Pi OS Bookworm 或其他使用 NetworkManager 的系统）
+sudo nmcli con add type ethernet ifname eth0 con-name lmt ipv4.method manual ipv4.addresses 192.168.10.2/24
+sudo nmcli con up lmt
+# 电脑（Ubuntu）
+sudo nmcli con add type ethernet ifname enp3s0 con-name lmt ipv4.method manual ipv4.addresses 192.168.10.1/24
+sudo nmcli con up lmt
+sudo ufw allow 50001:50002/udp      # 只在启用了 ufw 时需要
+# 树莓派上检查
+ping 192.168.10.1
+```
+
+树莓派上编译（DHD SDK 必须有与系统位数一致的 ARM 库：`uname -m` 和 `getconf LONG_BIT`）：
+```bash
+sudo apt install build-essential cmake libboost-system-dev libusb-1.0-0-dev
+cmake -S src/leader_falcon -B build/leader -DDHD_ROOT=<DHD SDK 目录>
+cmake --build build/leader -j2
+```
+
+先用 mock 验证网络，再接 Falcon：
+```bash
+# 电脑（只需要编译 leader_falcon，不需要 ROS）
+mock_follower --wall=true --wall_z=0.47
+# 树莓派
+build/leader/leader_falcon --config=src/leader_falcon/config/leader_stage3_pf.conf --device=mock --mock_axis=2
+```
+看树莓派每秒的打印：`loop` 和 `rx` 应接近 1000 Hz，`loss` 接近 0，`stalls` 为 0。
+
+电脑端如果是虚拟机，网卡要用桥接模式；如果是 WSL2，要开镜像网络模式并放行 Windows 防火墙的 UDP 50001，否则树莓派的包进不来。
+
+---
+
 ## 4. 协议（`teleop_common/protocol.hpp`）
 
 固定长度、小端、`#pragma pack(1)`，`static_assert` 检查大小。命令包 120 B，状态包 144 B，1 kHz 下每方向约 1 Mbit/s。
