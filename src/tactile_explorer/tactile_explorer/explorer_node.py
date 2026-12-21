@@ -239,10 +239,13 @@ class ExplorerNode(Node):
             arr.markers.append(m)
             label = 'S' if (r, c) == s.planner.start else 'G' if (r, c) == s.planner.goal else ''
             if stiffness.get((r, c)):
-                label = f'{label} {stiffness[(r, c)]:.1f}'.strip()
+                label = f'{label}:{stiffness[(r, c)]:.1f}' if label else f'{stiffness[(r, c)]:.1f}'
             t = self.marker('labels', i, Marker.TEXT_VIEW_FACING, (0.05, 0.05, 0.05), (0, 0, self.cell * 0.3),
                             self.cell_point((r, c), 0.008))
-            t.text = label or ' '
+            if label:
+                t.text = label
+            else:
+                t.action = Marker.DELETE  # 空白文字会让 RViz 崩溃（顶点数为 0），没有标签就不画
             arr.markers.append(t)
         # 下一步箭头：从当前格指向建议格，按压为蓝色、移动为橙色
         a = s.advice
@@ -277,13 +280,17 @@ class ExplorerNode(Node):
         else:
             trail.action = Marker.DELETE
         arr.markers.append(trail)
-        text = self.marker('status', 0, Marker.TEXT_VIEW_FACING, (0.05, 0.1, 0.3), (0, 0, self.cell * 0.4),
-                           self.frame.to_base((0, self.cell * (N / 2 + 0.8), 0.03)))
-        # RViz 的三维文字只有拉丁字体，中文会变成方块；中文提示看终端或 /explore/text
-        where = f' R{a.cell[0] + 1}C{a.cell[1] + 1}' if a.cell else ''
+        # RViz 三维文字的限制：没有中文字体，空格会让文字错位。所以用英文、不含空格，每行一个标记；
+        # 中文提示看终端或 /explore/text
+        where = f'>R{a.cell[0] + 1}C{a.cell[1] + 1}' if a.cell else ''
         hint = 'LIFT' if s.detector.phase is Phase.LIFT else a.action.value.upper() + where
-        text.text = f'{hint}\npress {len(s.presses)}  move {s.moves}  depth {s.detector.depth:.1f} mm'
-        arr.markers.append(text)
+        lines = (hint, f'presses={len(s.presses)}', f'moves={s.moves}', f'depth={s.detector.depth:.1f}mm')
+        for i, line in enumerate(lines):
+            size = self.cell * (0.45 if i == 0 else 0.32)
+            text = self.marker('status', i, Marker.TEXT_VIEW_FACING, (0.05, 0.1, 0.3), (0, 0, size),
+                               self.frame.to_base((self.cell * (N / 2 + 1.6), self.cell * (2.0 - 0.7 * i), 0.01)))
+            text.text = line
+            arr.markers.append(text)
         self.markers.publish(arr)
 
 

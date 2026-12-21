@@ -35,7 +35,7 @@ teleop_ws/
 | 部分 | 状态 |
 |---|---|
 | P-F、TDPA、单端口通信（2026-12-21） | 单元测试、mock 全链路、NAT 网络、32 / 64 位 ARM 模拟器通过；**真实 Falcon、树莓派未测** |
-| tactile_explorer（2026-12-21） | ROS 2 Jazzy 里自动操作者跑完整流程通过；视觉只用合成图像测过；软硬板在 Gazebo 里单独测过，**和 fr3 一起未测** |
+| tactile_explorer（2026-12-21） | ROS 2 Jazzy 里自动操作者跑完整流程通过，RViz 画面已检查（软件渲染）；视觉只用合成图像测过；软硬板在 Gazebo 里单独测过，**和 fr3 一起未测** |
 | follower_panda（2026-12-21） | 用 libfranka 0.9.2 编译通过，安全逻辑有单元测试；**从未连接过真机** |
 | teleop_common、leader_falcon、mock_follower、udp_baseline | 在 Ubuntu 24.04 / g++ 13 上编译通过（POSIX 后端），单元测试全部通过 |
 | Leader ↔ mock_follower 全链路（1 kHz、离合、P-P、看门狗、多次重启） | 本机实测通过：0 丢包，RTT ≈ 0.06 ms |
