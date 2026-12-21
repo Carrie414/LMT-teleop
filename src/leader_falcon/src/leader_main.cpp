@@ -1,7 +1,7 @@
 // leader_main.cpp —— Leader 程序（Falcon 端，不依赖 ROS）
 //
 // 线程：
-//   触觉循环 1 kHz：读 Falcon → LeaderCore（离合/映射/P-P/安全）→ 输出力 → 发命令包 → 写日志
+//   触觉循环 1 kHz：读 Falcon → LeaderCore（离合/映射/P-P 或 P-F/安全）→ 输出力 → 发命令包 → 写日志
 //   UDP 接收：阻塞接收状态包，按序号丢弃过时包，更新“最新 Follower 状态”（mutex 保护）
 //   日志：AsyncCsvLogger 后台线程写 CSV
 //
@@ -41,11 +41,13 @@ struct LeaderLogRow {
   double fs_age_ms, ramp, rtt_ms;
   uint64_t t_mono_ns;  // 单调时钟（不受系统时间调整影响，用来判断循环是否停顿）
   double loop_dt_ms;   // 距上一周期开始的时间
+  double f_ext[3], f_env[3];  // 收到的外力 / 低通+死区后的外力（基座系；P-P 时 f_env 为 0）
+  uint8_t f_valid;
 
   static const char* header() {
     return "t_ns,phase,button,clutch,saturated,overrun,xm_x,xm_y,xm_z,pt_x,pt_y,pt_z,"
            "ps_x,ps_y,ps_z,vs_x,vs_y,vs_z,f_x,f_y,f_z,cmd_seq,state_seq,fs_age_ms,ramp,rtt_ms,"
-           "t_mono_ns,loop_dt_ms,stalled";
+           "t_mono_ns,loop_dt_ms,stalled,fe_x,fe_y,fe_z,fenv_x,fenv_y,fenv_z,f_valid";
   }
   void write(std::ostream& os) const {
     os << t_ns << ',' << int(phase) << ',' << int(button) << ',' << int(clutch) << ','
@@ -57,6 +59,9 @@ struct LeaderLogRow {
     for (double d : force) os << ',' << d;
     os << ',' << cmd_seq << ',' << state_seq << ',' << fs_age_ms << ',' << ramp << ',' << rtt_ms;
     os << ',' << t_mono_ns << ',' << loop_dt_ms << ',' << int(stalled);
+    for (double d : f_ext) os << ',' << d;
+    for (double d : f_env) os << ',' << d;
+    os << ',' << int(f_valid);
   }
 };
 
@@ -65,7 +70,7 @@ void printUsage() {
       "usage: leader_falcon --config=<file.conf> [--key=value ...]\n"
       "  Every key of the config file can be overridden on the command line, e.g.\n"
       "    leader_falcon --config=src/leader_falcon/config/leader_stage1_local.conf --device=mock\n"
-      "  Common keys: device=falcon|mock  duration_s  kp  kd  force_limit  watchdog_ms  stall_ms\n"
+      "  Common keys: device=falcon|mock  mode=0(P-P)|1(P-F)  duration_s  kp  kd  pf_gain  pf_damping  force_limit  watchdog_ms  stall_ms\n"
       "               hw_watchdog_ms  require_hw_watchdog  spin_us  tag  log_dir\n"
       "  --help / -h prints this text and exits without opening any device.\n");
 }
@@ -104,7 +109,13 @@ LeaderParams paramsFromConfig(const Config& c) {
     p.use_fixed_quat = true;
     for (int i = 0; i < 4; ++i) p.fixed_quat[i] = q[i];
   }
-  p.mode = static_cast<uint8_t>(c.getInt("mode", 0));
+  const int mode = c.getInt("mode", 0);
+  if (mode != 0 && mode != 1) throw std::runtime_error("mode must be 0 (P-P) or 1 (P-F)");
+  p.mode = static_cast<uint8_t>(mode);
+  p.pf_gain = c.getDouble("pf_gain", p.pf_gain);
+  p.pf_damping = c.getDouble("pf_damping", p.pf_damping);
+  p.pf_filter_hz = c.getDouble("pf_filter_hz", p.pf_filter_hz);
+  p.pf_deadband = c.getDouble("pf_deadband", p.pf_deadband);
   return p;
 }
 
@@ -175,6 +186,7 @@ int main(int argc, char** argv) {
   const double stall_s = cfg.getDouble("stall_ms", 50.0) / 1e3;
 
   std::printf("[leader] config:\n%s", cfg.dump().c_str());
+  std::printf("[leader] force feedback mode: %s\n", params.mode == 1 ? "P-F" : "P-P");
   std::printf("[leader] force limit = %.2f N (hard cap %.1f N)\n", params.force_limit, kHardForceLimitN);
 
   std::signal(SIGINT, onSignal);
@@ -238,6 +250,7 @@ int main(int argc, char** argv) {
           shared.fs.p = Vec3::from(sp.p_actual);
           shared.fs.v = Vec3::from(sp.v_actual);
           shared.fs.f = Vec3::from(sp.f_ext);
+          shared.fs.f_valid = (sp.status & kStatusForceValid) != 0;
           std::copy(sp.q_actual, sp.q_actual + 4, shared.fs.q);
           shared.fs.status = sp.status;
           shared.rx_mono_ns = monoNs();
@@ -261,6 +274,7 @@ int main(int argc, char** argv) {
   uint64_t last_print = t0;
   uint64_t loops_window = 0, sat_window = 0;
   bool overrun = false;
+  bool force_lost_prev = false;
   int dev_errors = 0;          // 连续读取失败次数（成功一次就清零）
   constexpr int kMaxDevErrors = 100;  // 1 kHz 下约 100 ms 连续失败 -> 退出（退出前清零力）
   Vec3 last_x_m;               // 上一帧有效的设备位置
@@ -331,6 +345,12 @@ int main(int argc, char** argv) {
     }
 
     LeaderOutput out = core.step(in);
+    if (out.force_source_lost != force_lost_prev) {
+      std::fprintf(stderr, out.force_source_lost
+                               ? "[leader] WARNING: P-F force source invalid at t=%.3fs -> force zeroed, clutch released\n"
+                               : "[leader] P-F force source valid at t=%.3fs (release and press B0 to engage)\n", t);
+      force_lost_prev = out.force_source_lost;
+    }
 
     if (!dev->setForce(out.force)) {
       std::fprintf(stderr, "[leader] setForce failed: %s\n", dev->lastError().c_str());
@@ -371,6 +391,9 @@ int main(int argc, char** argv) {
       r.t_mono_ns = now_mono;
       r.loop_dt_ms = loop_dt * 1e3;
       r.stalled = stalled;
+      in.fs.f.to(r.f_ext);
+      out.f_env.to(r.f_env);
+      r.f_valid = in.fs.f_valid;
       ctl_log.push(r);
     }
 
@@ -397,10 +420,11 @@ int main(int argc, char** argv) {
       }
       std::printf(
           "[leader] t=%6.1fs %-10s loop=%5.0fHz overruns=%llu stalls=%llu | rx=%5.0fHz loss=%.2f%% ooo=%llu | "
-          "RTT mean=%.3f std=%.3f max=%.3f ms | |F|=%.2fN sat=%llu\n",
+          "RTT mean=%.3f std=%.3f max=%.3f ms | |F|=%.2fN sat=%llu | f_ext=(%.2f %.2f %.2f)%s\n",
           t, phaseName(out.phase), loops_window / dt, (unsigned long long)loop.overruns(),
           (unsigned long long)stall_count, rx_hz, loss_pct, ooo, rtt_mean, rtt_std, rtt_max, out.force.norm(),
-          (unsigned long long)sat_window);
+          (unsigned long long)sat_window, in.fs.f.x, in.fs.f.y, in.fs.f.z,
+          in.fs.f_valid ? "" : " INVALID");
       std::fflush(stdout);
       loops_window = 0;
       sat_window = 0;

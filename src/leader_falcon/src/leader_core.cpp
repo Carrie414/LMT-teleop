@@ -21,7 +21,9 @@ std::string LeaderParams::validate() {
     if (qn < 1e-6) err << "fixed_quat has zero norm; ";
     else for (double& q : fixed_quat) q /= qn;
   }
-  if (mode != 0) err << "only mode 0 (P-P) is implemented in stage 1-2; ";
+  if (mode > 1) err << "mode must be 0 (P-P) or 1 (P-F); ";
+  if (!(pf_gain >= 0) || !(pf_damping >= 0) || !(pf_deadband >= 0)) err << "pf_* gains must be >= 0; ";
+  if (!(pf_filter_hz > 0)) err << "pf_filter_hz must be > 0; ";
   return err.str();
 }
 
@@ -38,6 +40,12 @@ Vec3 LeaderCore::saturate(const Vec3& f, double limit, bool* saturated) {
     return f * (limit / n);
   }
   return f;
+}
+
+Vec3 LeaderCore::deadband(const Vec3& f, double db) {
+  const double n = f.norm();
+  if (!(n > db)) return Vec3();
+  return f * ((n - db) / n);
 }
 
 Vec3 LeaderCore::anchorAt(double t) const {
@@ -80,13 +88,33 @@ LeaderOutput LeaderCore::step(const LeaderInput& in) {
     have_prev_ = true;
   }
 
+  // ---- P-F 外力：低通 ----
+  const bool pf = p_.mode == 1;
+  const bool force_ok = in.fs.valid && in.fs.f_valid && in.fs.f.finite();
+  if (pf && force_ok) {
+    if (have_f_ && in.t > t_f_) {
+      const double a = 1.0 - std::exp(-2.0 * M_PI * p_.pf_filter_hz * (in.t - t_f_));
+      f_filt_ = f_filt_ + (in.fs.f - f_filt_) * a;
+    } else if (!have_f_) {
+      f_filt_ = in.fs.f;
+    }
+    have_f_ = true;
+    t_f_ = in.t;
+    out.f_env = deadband(f_filt_, p_.pf_deadband);
+  } else {
+    have_f_ = false;  // 力源恢复后重新开始滤波，不混入旧值
+    f_filt_ = Vec3();
+  }
+  out.force_source_lost = pf && in.fs.valid && !force_ok;
+
   const bool comm_ok = in.fs.valid && in.fs_age <= p_.watchdog_s;
   if (!in.button) need_release_ = false;
 
   // 设备读取失败：位置不可信（调用方给的是上一帧的值），不能继续跟随。
   // 循环卡顿：卡顿期间手柄可能已经移动很远、Follower 状态也是旧的，同样不能直接接着跟随。
   // 接合中就强制松开（目标保持在上一个值），恢复后必须松开再按 B0，力从 0 重新软启动。
-  const bool unsafe = !in.device_ok || in.loop_stalled;
+  // P-F 力源失效：操作者会在没有接触反馈的情况下继续压，同样强制松开（P-P 不依赖 f_ext，不受影响）。
+  const bool unsafe = !in.device_ok || in.loop_stalled || out.force_source_lost;
   if (unsafe) {
     if (phase_ == LeaderPhase::Engaged) phase_ = LeaderPhase::Released;
     need_release_ = true;
@@ -140,11 +168,13 @@ LeaderOutput LeaderCore::step(const LeaderInput& in) {
     out.v_target = p_.R * v_m * s;
     last_target_ = out.p_target;
 
-    // P-P：把 Follower 实际位置/速度反映射回设备坐标系，再做 PD
+    // Follower 实际位置/速度反映射回设备坐标系
     const Vec3 x_s_hat = x_m0_ + Rt * (in.fs.p - anchor) / s;
     const Vec3 v_s_hat = Rt * in.fs.v / s;
     out.x_s_hat = x_s_hat;
-    Vec3 f = (x_s_hat - in.x_m) * p_.kp + (v_s_hat - v_m) * p_.kd;
+    // P-P：PD；P-F：直接渲染外力，加小阻尼。不叠加 P-P 弹簧，自由空间没有拖拽感
+    Vec3 f = pf ? Rt * out.f_env * p_.pf_gain - v_m * p_.pf_damping
+                : (x_s_hat - in.x_m) * p_.kp + (v_s_hat - v_m) * p_.kd;
 
     out.ramp = p_.soft_start_s > 0 ? std::clamp((in.t - ramp_t0_) / p_.soft_start_s, 0.0, 1.0) : 1.0;
     out.force_raw = f * out.ramp;

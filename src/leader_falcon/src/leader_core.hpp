@@ -8,6 +8,8 @@
 //   * 离合状态机 + 工作空间映射  p_target = p_anchor + s·R·(x_m - x_m(t0))
 //   * 锚点：默认取上一次目标；与实际位置差 > anchor_reset_dist 时改取实际位置，并在 anchor_blend_s 内平滑过渡
 //   * P-P 力反馈  F = Kp(x̂_s - x_m) + Kd(v̂_s - v_m)，x̂_s = x_m(t0) + (1/s)Rᵀ(p_s - p_anchor)
+//   * P-F 力反馈  F = kf·Rᵀ·f_ext(低通 + 死区) - b·v_m，f_ext = 环境作用在末端上的力（基座系）
+//     力源失效（fs.f_valid = false）：力清零、强制松开，恢复后需松开再按 B0
 //   * 安全：10 N 硬限力、通信看门狗（清零力 + 强制松开离合，需重新按 B0）、软启动、松开时不出力
 //   * 设备读取失败（device_ok = false）或循环卡顿（loop_stalled = true）：力清零；
 //     接合中则强制松开，恢复后需松开再按 B0（力重新软启动）
@@ -37,7 +39,11 @@ struct LeaderParams {
   double vel_filter_hz = 50.0;      // Falcon 速度一阶低通截止频率（用差分估计速度时）
   bool use_fixed_quat = false;      // true：用 fixed_quat；false：用第一个状态包里的实际姿态
   double fixed_quat[4] = {1, 0, 0, 0};  // (x, y, z, w)，Franka 默认末端朝下约为 (1,0,0,0)
-  uint8_t mode = 0;                 // 0 = P-P（阶段 1-2 只实现 P-P）
+  uint8_t mode = 0;                 // 0 = P-P，1 = P-F
+  double pf_gain = 0.3;             // P-F 力缩放 kf（Falcon 力 / 末端外力）
+  double pf_damping = 2.0;          // P-F 稳定用阻尼 b (N·s/m，设备空间)
+  double pf_filter_hz = 30.0;       // f_ext 一阶低通截止频率
+  double pf_deadband = 1.0;         // f_ext 死区 (N，按模长、连续)，滤掉自由空间的估计残差
 
   // 校验并修正参数；返回错误信息（空串 = OK）
   std::string validate();
@@ -45,7 +51,8 @@ struct LeaderParams {
 
 struct FollowerState {
   bool valid = false;
-  Vec3 p, v, f;
+  Vec3 p, v, f;          // f：环境作用在末端上的力 (N，基座系)
+  bool f_valid = false;  // f 新鲜可用（状态包 kStatusForceValid）
   double q[4] = {0, 0, 0, 1};
   uint32_t status = 0;
 };
@@ -81,6 +88,8 @@ struct LeaderOutput {
   double ramp = 0;            // 软启动系数 0..1
   LeaderPhase phase = LeaderPhase::WaitFirstState;
   Vec3 x_s_hat;               // Follower 位置映射回设备坐标系（调试用）
+  Vec3 f_env;                 // P-F：低通 + 死区后的外力（基座系，N）
+  bool force_source_lost = false;  // P-F 且力源无效
 };
 
 class LeaderCore {
@@ -90,6 +99,8 @@ class LeaderCore {
   LeaderPhase phase() const { return phase_; }
   const LeaderParams& params() const { return p_; }
 
+  // 连续死区：模长 <= db 时为 0，否则模长减去 db、方向不变
+  static Vec3 deadband(const Vec3& f, double db);
   // 限力：模长超过 limit 时等比缩小，方向不变；NaN/Inf -> 0
   static Vec3 saturate(const Vec3& f, double limit, bool* saturated = nullptr);
 
@@ -108,6 +119,11 @@ class LeaderCore {
   Vec3 last_target_;
   double quat_[4] = {0, 0, 0, 1};
   double ramp_t0_ = 0;
+
+  // P-F 外力滤波
+  bool have_f_ = false;
+  Vec3 f_filt_;
+  double t_f_ = 0;
 
   // 速度估计
   bool have_prev_ = false;

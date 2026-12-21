@@ -8,11 +8,13 @@
 // 线程：UDP 接收线程、1 kHz 发送线程（RateLoop，比 ROS wall timer 抖动小）、ROS executor（订阅回调）
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -46,7 +48,11 @@ class BridgeNode : public rclcpp::Node {
     const auto target_topic = declare_parameter<std::string>("target_topic", "/teleop/target_pose");
     const auto pose_topic = declare_parameter<std::string>("ee_pose_topic", "/teleop/ee_pose");
     const auto twist_topic = declare_parameter<std::string>("ee_twist_topic", "/teleop/ee_twist");
-    const auto wrench_topic = declare_parameter<std::string>("ee_wrench_topic", "");  // 阶段 3 再接
+    const auto wrench_topic = declare_parameter<std::string>("ee_wrench_topic", "");  // 空 = 不回传外力
+    wrench_timeout_s_ = declare_parameter<double>("wrench_timeout_ms", 50.0) / 1e3;
+    wrench_sign_ = declare_parameter<double>("wrench_sign", -1.0);
+    if (wrench_sign_ != 1.0 && wrench_sign_ != -1.0)
+      throw std::invalid_argument("wrench_sign must be 1.0 or -1.0");
     const bool log = declare_parameter<bool>("log", true);
     const auto log_dir = declare_parameter<std::string>("log_dir", "logs");
     auto tag = declare_parameter<std::string>("tag", "");
@@ -73,7 +79,11 @@ class BridgeNode : public rclcpp::Node {
       wrench_sub_ = create_subscription<geometry_msgs::msg::WrenchStamped>(
           wrench_topic, qos, [this](geometry_msgs::msg::WrenchStamped::ConstSharedPtr m) {
             std::lock_guard<std::mutex> lk(robot_mtx_);
-            f_[0] = m->wrench.force.x; f_[1] = m->wrench.force.y; f_[2] = m->wrench.force.z;
+            const auto& f = m->wrench.force;
+            if (!std::isfinite(f.x) || !std::isfinite(f.y) || !std::isfinite(f.z)) return;  // 等超时失效
+            // 协议约定：f_ext = 环境作用在末端上的力。来源相反时用 wrench_sign = -1 翻转
+            f_[0] = wrench_sign_ * f.x; f_[1] = wrench_sign_ * f.y; f_[2] = wrench_sign_ * f.z;
+            wrench_rx_mono_ = monoNs();
           });
     }
 
@@ -192,7 +202,11 @@ class BridgeNode : public rclcpp::Node {
         std::copy(p_, p_ + 3, sp.p_actual);
         std::copy(q_, q_ + 4, sp.q_actual);
         std::copy(v_, v_ + 3, sp.v_actual);
-        std::copy(f_, f_ + 3, sp.f_ext);
+        // 力过期就发 0 且不置 kStatusForceValid，Leader 的 P-F 会清零并松开离合
+        if (wrench_rx_mono_ != 0 && ageSec(monoNs(), wrench_rx_mono_) <= wrench_timeout_s_) {
+          std::copy(f_, f_ + 3, sp.f_ext);
+          status |= kStatusForceValid;
+        }
       }
       if (!have_pose) status = (status & ~kStatusOk) | kStatusNoRobotState;
       sp.status = status;
@@ -235,6 +249,7 @@ class BridgeNode : public rclcpp::Node {
   int cmd_port_, state_port_;
   std::string leader_ip_, frame_id_;
   double send_rate_hz_, watchdog_s_;
+  double wrench_timeout_s_ = 0.05, wrench_sign_ = -1.0;
   int spin_us_ = 0;
 
   // ROS
@@ -262,6 +277,7 @@ class BridgeNode : public rclcpp::Node {
   // 最新机器人状态（订阅回调写，tx 线程读）
   std::mutex robot_mtx_;
   bool have_pose_ = false;
+  uint64_t wrench_rx_mono_ = 0;  // 最近一次有效外力的接收时刻，0 = 还没收到
   double p_[3] = {0, 0, 0}, q_[4] = {0, 0, 0, 1}, v_[3] = {0, 0, 0}, f_[3] = {0, 0, 0};
 
   std::unique_ptr<SessionDirs> sessions_;

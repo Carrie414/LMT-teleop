@@ -10,7 +10,11 @@ teleop_bridge:
     target_topic: "/teleop/target_pose"
     ee_pose_topic: "/teleop/ee_pose"
     ee_twist_topic: "/teleop/ee_twist"
-    ee_wrench_topic: ""      # 阶段 3：填 "/teleop/ee_wrench" 回传外力估计
+    ee_wrench_topic: ""      # 外力话题；空 = 不回传（P-F 不可用）。launch 的 force_feedback:=true 会自动填
+    wrench_timeout_ms: 50.0  # 外力超过这么久没更新就判为失效，Leader 的 P-F 会清零并松开离合
+    # 协议里 f_ext = 环境作用在末端上的力。franka_ros2 v3.6.2 的 Gazebo 源码报告的是反作用力（向 +x 推，读数为 -x），
+    # 所以取 -1。换版本或换真机后必须重新做符号检查（README 第 3b 节），接反就是正反馈！
+    wrench_sign: -1.0
     log: true
     log_dir: "logs"
     tag: ""                  # 时延实验时由 launch 参数传入，和 Leader 的 tag 对应

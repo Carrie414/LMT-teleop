@@ -32,6 +32,7 @@ enum StatusBits : uint32_t {
   kStatusRateLimited = 1u << 3,    // 目标被限速
   kStatusNoRobotState = 1u << 4,   // 桥接节点还没收到机器人状态
   kStatusSimulated = 1u << 5,      // 来自 mock follower（非 Gazebo / 真机）
+  kStatusForceValid = 1u << 6,     // f_ext 是新鲜、有限的外力值（P-F 的前提；不置位时 Leader 不用 f_ext）
 };
 
 // CommandPacket::flags 标志位
@@ -68,7 +69,7 @@ struct StatePacket {
   double p_actual[3];    // 末端实际位置 (m)
   double q_actual[4];    // 末端实际姿态 (x, y, z, w)
   double v_actual[3];    // 末端实际线速度 (m/s)
-  double f_ext[3];       // 末端外力估计 (N)，阶段 1-2 预留
+  double f_ext[3];       // 环境作用在末端上的力 (N，基座系)；仅 kStatusForceValid 置位时有效
   uint32_t status;       // StatusBits
 };
 

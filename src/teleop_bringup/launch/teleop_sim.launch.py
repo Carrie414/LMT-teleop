@@ -23,8 +23,11 @@ from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 TELEOP_CONTROLLER = 'teleop_cartesian_impedance_controller'
+STATE_BROADCASTER = 'franka_robot_state_broadcaster'
+WRENCH_TOPIC = f'/{STATE_BROADCASTER}/external_wrench_in_base_frame'
 
 
 def generate_launch_description():
@@ -40,6 +43,7 @@ def generate_launch_description():
     controller_params = LaunchConfiguration('controller_params')
     tag = LaunchConfiguration('tag')
     log_dir = LaunchConfiguration('log_dir')
+    force_feedback = LaunchConfiguration('force_feedback')
 
     args = [
         DeclareLaunchArgument('start_gazebo', default_value='true'),
@@ -54,6 +58,8 @@ def generate_launch_description():
                               description='seconds to wait for Gazebo + controller_manager before switching'),
         DeclareLaunchArgument('start_bridge', default_value='true'),
         DeclareLaunchArgument('controller_params', default_value=controllers_yaml),
+        DeclareLaunchArgument('force_feedback', default_value='false',
+                              description='P-F: spawn franka_robot_state_broadcaster and send f_ext to the Leader'),
         DeclareLaunchArgument('tag', default_value='', description='log sub-folder name (match the Leader tag)'),
         DeclareLaunchArgument('log_dir', default_value='logs'),
     ]
@@ -102,12 +108,22 @@ def generate_launch_description():
                             condition=IfCondition(PythonExpression(["'", initial_controller, "' == ''"]))),
             ]))
 
+    # P-F 的外力来源：franka_ros2 自带的状态广播器（类型已在 franka_gazebo_controllers.yaml 里注册）
+    spawn_broadcaster = ExecuteProcess(
+        cmd=['ros2', 'run', 'controller_manager', 'spawner', STATE_BROADCASTER,
+             '--controller-manager', '/controller_manager'],
+        output='screen',
+        condition=IfCondition(force_feedback),
+    )
+    wrench_topic = PythonExpression(["'", WRENCH_TOPIC, "' if '", force_feedback, "'.lower() == 'true' else ''"])
+
     bridge = Node(
         package='teleop_bridge',
         executable='teleop_bridge',
         name='teleop_bridge',
         output='screen',
-        parameters=[bridge_yaml, {'tag': tag, 'log_dir': log_dir}],
+        parameters=[bridge_yaml, {'tag': tag, 'log_dir': log_dir,
+                                   'ee_wrench_topic': ParameterValue(wrench_topic, value_type=str)}],
         condition=IfCondition(start_bridge),
     )
 
@@ -115,5 +131,7 @@ def generate_launch_description():
         franka_gazebo,
         TimerAction(period=switch_delay, actions=[spawn_teleop]),
         after_spawn(),
+        # 错开 5 s，避免和阻抗控制器的加载 / 切换同时进行
+        TimerAction(period=PythonExpression([switch_delay, ' + 5.0']), actions=[spawn_broadcaster]),
         TimerAction(period=switch_delay, actions=[bridge]),
     ])

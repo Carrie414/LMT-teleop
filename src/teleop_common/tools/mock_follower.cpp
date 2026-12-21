@@ -74,6 +74,7 @@ int main(int argc, char** argv) {
   const double vmax = cfg.getDouble("max_target_speed", 0.5);             // m/s 目标限速
   const double watchdog_s = cfg.getDouble("watchdog_ms", 100.0) / 1e3;
   const bool wall_on = cfg.getBool("wall", false);
+  const bool force_valid = cfg.getBool("force_valid", true);  // false：模拟力源失效，测试 P-F 的保护
   const double wall_z = cfg.getDouble("wall_z", 0.40);
   const double wall_k = cfg.getDouble("wall_k", 3000.0);
   const double duration_s = cfg.getDouble("duration_s", 0.0);
@@ -152,6 +153,7 @@ int main(int argc, char** argv) {
     const uint64_t now = monoNs();
     if (duration_s > 0 && (now - t0) * 1e-9 >= duration_s) break;
     uint32_t status = kStatusOk | kStatusSimulated;
+    if (force_valid) status |= kStatusForceValid;
     CommandPacket cp{};
     bool have;
     uint64_t rx_mono;

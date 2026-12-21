@@ -250,6 +250,28 @@ SKIP_NETEM=1 DEVICE=mock DELAYS=100 RUNS=1 DURATION=20 \
 
 ---
 
+## 3b. P-F 力反馈（mode = 1）
+
+`F = pf_gain · Rᵀ · f_ext(低通 + 死区) − pf_damping · v_m`，再经软启动和限力。`f_ext` 约定为**环境作用在末端上的力**（基座系）。
+
+```bash
+# 不需要 ROS / Falcon 的预演
+mock_follower --wall=true --wall_z=0.47
+leader_falcon --config=src/leader_falcon/config/leader_stage3_pf.conf --remote_ip=127.0.0.1 --spin_us=0 --device=mock --mock_axis=2
+# 从端 Gazebo（启动 franka_robot_state_broadcaster 并回传外力）
+ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true
+```
+
+**符号检查（第一次使用、换 franka_ros2 版本、换真机后必做）**：接反会变成正反馈，把手柄推向障碍物。
+1. 用 `--pf_gain=0 --pf_damping=0` 启动 Leader（完全不出力），慢慢把末端向下压到桌面。
+2. 看 Leader 每秒打印的 `f_ext`：z 必须为**正**。为负就把 `bridge.yaml` 的 `wrench_sign` 取反，再测一次。
+3. 自由空间里慢速移动，记录 `f_ext` 残差，把 `pf_deadband` 设得略大于它。
+4. 从 `--pf_gain=0.1`、`force_limit` 3 N 开始，确认手柄受到向上的阻力，再逐步加大。
+
+**保护**：`f_ext` 超过 `wrench_timeout_ms` 未更新或为 NaN 时，状态包不置 `kStatusForceValid`，Leader 清零力并松开离合；恢复后要松开再按 B0。
+
+---
+
 ## 4. 协议（`teleop_common/protocol.hpp`）
 
 固定长度、小端、`#pragma pack(1)`，`static_assert` 检查大小。命令包 120 B，状态包 144 B，1 kHz 下每方向约 1 Mbit/s。
