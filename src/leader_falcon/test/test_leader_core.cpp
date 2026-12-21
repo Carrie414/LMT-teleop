@@ -1,6 +1,7 @@
 // LeaderCore 单元测试：离合状态机、映射、锚点、P-P 力、软启动、限力、看门狗
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 #include "leader_core.hpp"
 
@@ -315,6 +316,55 @@ static void testPfForceSourceLost() {
   CHECK(o.phase == LeaderPhase::Engaged && !o.force_source_lost);
 }
 
+// 闭环仿真：手（质量-弹簧-阻尼）+ Leader + 单向时延 + 刚性墙。返回最后 3 s 手柄速度的均方根
+static double wallContactRms(bool tdpa, double delay_s, double gain) {
+  LeaderParams p = pfParams();
+  p.pf_gain = gain;
+  p.pf_filter_hz = 30;
+  p.tdpa = tdpa;
+  LeaderCore c(p);
+  const double dt = 1e-3, m = 0.25, b = 1.0, k_hand = 60, k_wall = 1500;
+  const int d = static_cast<int>(delay_s / dt);
+  std::vector<double> tq(d + 1, 0.5), fq(d + 1, 0.0);  // 目标 / 力 的延迟线
+  double x = 0, v = 0, sum = 0;
+  int n = 0;
+  for (int i = 0; i < 10000; ++i) {
+    const double t = i * dt, z = tq[i % (d + 1)];
+    const double f_env = z < 0.49 ? k_wall * (0.49 - z) : 0.0;
+    const double f_seen = fq[i % (d + 1)];
+    LeaderInput in = pfInput(t, Vec3(0, 0, x), t > 0.05, Vec3(0.4, 0, z), Vec3(0, 0, f_seen));
+    in.v_m = Vec3(0, 0, v);
+    auto o = c.step(in);
+    tq[i % (d + 1)] = o.send_command ? o.p_target.z : 0.5;
+    fq[i % (d + 1)] = f_env;
+    const double goal = t < 0.5 ? 0 : -0.02;
+    v += (o.force.z + k_hand * (goal - x) - b * v) / m * dt;
+    x += v * dt;
+    if (t > 7) { sum += v * v; ++n; }
+  }
+  return std::sqrt(sum / n);
+}
+
+static void testTdpa() {
+  const double off = wallContactRms(false, 0.05, 0.3), on = wallContactRms(true, 0.05, 0.3);
+  std::printf("单向时延 50 ms 接触刚性墙，手柄速度均方根：无 TDPA %.4f m/s，有 TDPA %.4f m/s\n", off, on);
+  CHECK(off > 0.02);        // 不开时持续振荡
+  CHECK(on < 0.5 * off);    // 打开后明显减弱
+  // 无源的自由运动：不注入阻尼，不影响手感
+  LeaderParams p = pfParams();
+  p.tdpa = true;
+  LeaderCore c(p);
+  const Vec3 p0(0.4, 0, 0.5);
+  c.step(pfInput(0, Vec3(), false, p0, Vec3()));
+  for (int i = 1; i < 1000; ++i) {
+    LeaderInput in = pfInput(i * 1e-3, Vec3(0.01 * std::sin(i * 0.01), 0, 0), true, p0, Vec3());
+    in.v_m = Vec3(0.1 * std::cos(i * 0.01), 0, 0);
+    auto o = c.step(in);
+    NEAR(o.force.norm(), 0, 1e-12);
+    NEAR(o.tdpa_damping, 0, 1e-12);
+  }
+}
+
 static void testValidate() {
   LeaderParams p;
   double bad[9] = {1, 1, 0, 0, 1, 0, 0, 0, 1};
@@ -341,6 +391,7 @@ int main() {
   testPfForce();
   testPfFilterAndSoftStart();
   testPfForceSourceLost();
+  testTdpa();
   testValidate();
   if (failures) {
     std::printf("%d check(s) FAILED\n", failures);

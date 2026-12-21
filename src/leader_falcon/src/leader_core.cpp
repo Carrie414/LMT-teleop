@@ -23,6 +23,7 @@ std::string LeaderParams::validate() {
   }
   if (mode > 1) err << "mode 只能是 0（P-P）或 1（P-F）；";
   if (!(pf_gain >= 0) || !(pf_damping >= 0) || !(pf_deadband >= 0)) err << "pf_gain / pf_damping / pf_deadband 必须 >= 0；";
+  if (!(tdpa_max_damping >= 0)) err << "tdpa_max_damping 必须 >= 0；";
   if (!(pf_filter_hz > 0)) err << "pf_filter_hz 必须 > 0；";
   return err.str();
 }
@@ -65,7 +66,31 @@ void LeaderCore::engage(const LeaderInput& in) {
   }
   anchor_t0_ = in.t;
   ramp_t0_ = in.t;
+  energy_ = 0;  // 每次接合重新开始累计
+  f_prev_ = Vec3();
+  t_e_ = in.t;
   phase_ = LeaderPhase::Engaged;
+}
+
+// 主端单端口 TDPA。
+//   PO：E += -F_prev·v·dt，F_prev 是上一周期真正输出给手的力，v 是手柄速度。
+//       手克服阻力做功时 E 增加；设备反过来推手时 E 减少。
+//   PC：E < 0 说明闭环（时延、采样）在凭空产生能量，本周期注入阻尼 α = -E / (|v|²·dt) 把它耗散掉，
+//       α 有上限，没耗散完的部分留到后面的周期。
+Vec3 LeaderCore::applyTdpa(const Vec3& f, const Vec3& v, double t, LeaderOutput& out) {
+  const double dt = t - t_e_;
+  t_e_ = t;
+  Vec3 f_out = f;
+  if (dt > 0) {
+    energy_ -= f_prev_.dot(v) * dt;
+    const double v2 = v.dot(v);
+    if (energy_ < 0 && v2 > 1e-8) {
+      out.tdpa_damping = std::min(-energy_ / (v2 * dt), p_.tdpa_max_damping);
+      f_out = f - v * out.tdpa_damping;
+    }
+  }
+  out.tdpa_energy = energy_;
+  return f_out;
 }
 
 LeaderOutput LeaderCore::step(const LeaderInput& in) {
@@ -178,6 +203,7 @@ LeaderOutput LeaderCore::step(const LeaderInput& in) {
 
     out.ramp = p_.soft_start_s > 0 ? std::clamp((in.t - ramp_t0_) / p_.soft_start_s, 0.0, 1.0) : 1.0;
     out.force_raw = f * out.ramp;
+    if (p_.tdpa) out.force_raw = applyTdpa(out.force_raw, v_m, in.t, out);
   } else {
     out.clutch = 0;
     out.p_target = last_target_;  // 松开 / 断联：目标保持
@@ -188,6 +214,7 @@ LeaderOutput LeaderCore::step(const LeaderInput& in) {
   }
 
   out.force = saturate(out.force_raw, p_.force_limit, &out.force_saturated);
+  f_prev_ = out.force;
   return out;
 }
 

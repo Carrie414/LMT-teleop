@@ -1,0 +1,150 @@
+"""离线策略比较（方案第 3 节）。
+
+  python3 -m tactile_explorer.offline_sim                       # 504 次：2 地图 × 4 方向 × 3 策略 × (1 + 20)
+  python3 -m tactile_explorer.offline_sim --random_maps 300     # 另加随机可解地图（无噪声），检查结论能否推广
+
+噪声：每次按压从标定范围（对数正态）里采样刚度，按“地图、种子、格子、复按序号”配对，
+所以同一条件下不同策略按同一格得到相同读数，差异只来自策略。
+没有标定数据时使用 --help 里列出的假设值；标定后请用 --calibration 换成实测数据。
+"""
+import argparse
+import csv
+import math
+import random
+import statistics
+import zlib
+from pathlib import Path
+
+from .calibration import compute_thresholds, read_presses
+from .maps import MAPS, load_board, random_board, verify
+from .planner import Action, Cell, FINISHED, POLICIES, Planner
+from .press import PressParams, classify
+
+# 假设值：类别 -> (刚度中位数 N/mm, 对数标准差)
+DEFAULT_STIFFNESS = {'hard': (8.0, 0.35), 'soft': (0.4, 0.35), 'soft_edge': (0.7, 0.35)}
+
+
+def label_of(board, cell):
+    if not board.is_soft(cell):
+        return 'hard'
+    return 'soft_edge' if board.near_hard(cell) else 'soft'
+
+
+def sample_stiffness(model, label, key):
+    """key 决定随机数，保证配对。"""
+    median, sigma = model[label]
+    return median * math.exp(random.Random(zlib.crc32(repr(key).encode())).gauss(0, sigma))
+
+
+def run_once(board, policy, seed, model, params):
+    """seed = None 表示无噪声。"""
+    planner = Planner(board.start, board.goal, policy)
+    presses = moves = backtracks = 0
+    backtracking = False
+    while True:
+        advice = planner.advise()
+        if advice.action in FINISHED:
+            break
+        if advice.action is Action.MOVE:
+            planner.moved_to(advice.cell)
+            moves += 1
+            backtracks += not backtracking
+            backtracking = True
+            continue
+        backtracking = False
+        label = label_of(board, advice.cell)
+        for attempt in (1, 2):
+            presses += 1
+            if seed is None:
+                verdict = Cell.HARD if label == 'hard' else Cell.SOFT
+            else:
+                verdict = classify(sample_stiffness(model, label, (board.name, seed, advice.cell, attempt)),
+                                   params)
+            if verdict is not Cell.UNKNOWN:
+                break
+        if verdict is Cell.HARD:
+            moves += 1
+        planner.record(advice.cell, Cell.PENDING if verdict is Cell.UNKNOWN else verdict)
+    ok, false_pass, false_block = verify(board, planner.cells, advice.path)
+    return dict(board=board.name, policy=policy, seed='' if seed is None else seed,
+                outcome=advice.action.value, correct=int(ok), false_pass=len(false_pass),
+                false_block=len(false_block), presses=presses, moves=moves, backtracks=backtracks)
+
+
+def summarize(rows):
+    """每种策略的汇总，以及相对 A0 的配对差异。"""
+    base = {(r['board'], r['seed']): r['presses'] for r in rows if r['policy'] == 'A0'}
+    out = []
+    for policy in POLICIES:
+        mine = [r for r in rows if r['policy'] == policy]
+        if not mine:
+            continue
+        diff = [r['presses'] - base[(r['board'], r['seed'])] for r in mine]
+        out.append(dict(policy=policy, runs=len(mine), correct=sum(r['correct'] for r in mine),
+                        false_pass=sum(r['false_pass'] > 0 for r in mine),
+                        unverified=sum(r['outcome'] == 'unverified' for r in mine),
+                        mean_presses=statistics.mean(r['presses'] for r in mine),
+                        mean_moves=statistics.mean(r['moves'] for r in mine),
+                        mean_diff=statistics.mean(diff), fewer=sum(d < 0 for d in diff),
+                        equal=sum(d == 0 for d in diff), more=sum(d > 0 for d in diff)))
+    return out
+
+
+def print_summary(title, rows):
+    print(f'\n== {title} ==')
+    print('策略  次数  正确  有误通行  未验证  平均按压  平均移动  比A0  (少/平/多)')
+    for s in summarize(rows):
+        print(f"{s['policy']:<4} {s['runs']:>5} {s['correct']:>5} {s['false_pass']:>8} {s['unverified']:>7} "
+              f"{s['mean_presses']:>9.2f} {s['mean_moves']:>9.2f} {s['mean_diff']:>+6.2f}  "
+              f"({s['fewer']}/{s['equal']}/{s['more']})")
+
+
+def model_from_calibration(path):
+    rows = read_presses(path)
+    soft_max, hard_min = compute_thresholds(rows)
+    model = {}
+    for label in DEFAULT_STIFFNESS:
+        logs = [math.log(k) for name, k in rows if name == label and math.isfinite(k)]
+        if len(logs) < 3:
+            raise ValueError(f'标定数据里 {label} 的有限刚度少于 3 次')
+        model[label] = (math.exp(statistics.median(logs)), statistics.stdev(logs))
+    return model, PressParams(k_soft_max=soft_max, k_hard_min=hard_min).validate()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=f'默认刚度假设（中位数 N/mm，对数标准差）：{DEFAULT_STIFFNESS}')
+    ap.add_argument('--seeds', type=int, default=20, help='噪声种子数')
+    ap.add_argument('--random_maps', type=int, default=0, help='额外的随机可解地图数量（无噪声）')
+    ap.add_argument('--calibration', help='标定 CSV；不给则使用假设值')
+    ap.add_argument('--out', default='logs/offline', help='输出目录')
+    args = ap.parse_args(argv)
+
+    if args.calibration:
+        model, params = model_from_calibration(args.calibration)
+    else:
+        model, params = DEFAULT_STIFFNESS, PressParams()
+        print('注意：没有给标定数据，噪声使用假设的刚度分布，结果只用于开发')
+
+    rows = [run_once(load_board(m, k), policy, seed, model, params)
+            for m in MAPS for k in range(4) for seed in [None, *range(args.seeds)] for policy in POLICIES]
+    print(f'固定地图共 {len(rows)} 次')
+    print_summary('无噪声', [r for r in rows if r['seed'] == ''])
+    print_summary('有噪声', [r for r in rows if r['seed'] != ''])
+    if args.random_maps:
+        extra = [run_once(random_board(i), p, None, model, params) for i in range(args.random_maps)
+                 for p in POLICIES]
+        print_summary(f'随机地图 {args.random_maps} 张（无噪声）', extra)
+        rows += extra
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    with open(out / 'offline_runs.csv', 'w', encoding='utf-8', newline='') as f:
+        w = csv.DictWriter(f, rows[0].keys())
+        w.writeheader()
+        w.writerows(rows)
+    print(f'\n明细：{out / "offline_runs.csv"}')
+
+
+if __name__ == '__main__':
+    main()

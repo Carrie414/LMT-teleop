@@ -20,7 +20,7 @@ namespace teleop {
 constexpr uint32_t kMagic = 0x4C4D5431;  // "LMT1"
 constexpr uint16_t kProtocolVersion = 1;
 
-enum class PacketType : uint8_t { Command = 1, State = 2 };
+enum class PacketType : uint8_t { Command = 1, State = 2, Monitor = 3 };
 
 enum class Mode : uint8_t { PP = 0, PF = 1 };
 
@@ -75,10 +75,25 @@ struct StatePacket {
   uint32_t status;       // StatusBits
 };
 
+// 从端 -> 显示 / 探索程序（默认端口 50003，200 Hz）。只供观察，不参与控制闭环。
+// mock_follower 和真机 follower_panda 都发它，udp_monitor 节点把它转成 ROS 2 话题，
+// 所以从端本身不需要 ROS，也不要求和 ROS 2 Jazzy 在同一个系统里。
+struct MonitorPacket {
+  PacketHeader h;
+  double p_actual[3];
+  double q_actual[4];
+  double v_actual[3];
+  double f_ext[3];       // 约定同 StatePacket
+  double joints[7];      // 关节角 (rad)，joints_valid = 1 时有效
+  uint32_t joints_valid;
+  uint32_t status;       // StatusBits
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(PacketHeader) == 36, "PacketHeader size changed: bump kProtocolVersion");
 static_assert(sizeof(CommandPacket) == 36 + 4 + 80, "CommandPacket size changed: bump kProtocolVersion");
+static_assert(sizeof(MonitorPacket) == 36 + 104 + 56 + 8, "MonitorPacket size changed: bump kProtocolVersion");
 static_assert(sizeof(StatePacket) == 36 + 104 + 4, "StatePacket size changed: bump kProtocolVersion");
 static_assert(offsetof(PacketHeader, t_send_ns) == 12 && offsetof(PacketHeader, echo_t_ns) == 24,
               "PacketHeader layout changed");

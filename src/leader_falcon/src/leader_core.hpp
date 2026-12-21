@@ -45,6 +45,9 @@ struct LeaderParams {
   double pf_filter_hz = 30.0;       // f_ext 一阶低通截止频率
   double pf_deadband = 1.0;         // f_ext 死区 (N，按模长、连续)，滤掉自由空间的估计残差
 
+  bool tdpa = false;                // 时域无源控制（PO/PC，主端单端口）：有时延 / 接触振荡时开启
+  double tdpa_max_damping = 20.0;   // PC 注入阻尼上限 (N·s/m)，太大时 1 kHz 采样下自身会抖
+
   // 校验并修正参数；返回错误信息（空串 = OK）
   std::string validate();
 };
@@ -90,6 +93,8 @@ struct LeaderOutput {
   Vec3 x_s_hat;               // Follower 位置映射回设备坐标系（调试用）
   Vec3 f_env;                 // P-F：低通 + 死区后的外力（基座系，N）
   bool force_source_lost = false;  // P-F 且力源无效
+  double tdpa_energy = 0;     // 无源观测器：操作者端口累计吸收的能量 (J)，< 0 表示系统在产生能量
+  double tdpa_damping = 0;    // 本周期 PC 注入的阻尼 (N·s/m)
 };
 
 class LeaderCore {
@@ -119,6 +124,11 @@ class LeaderCore {
   Vec3 last_target_;
   double quat_[4] = {0, 0, 0, 1};
   double ramp_t0_ = 0;
+
+  // TDPA
+  Vec3 applyTdpa(const Vec3& f, const Vec3& v, double t, LeaderOutput& out);
+  double energy_ = 0, t_e_ = 0;
+  Vec3 f_prev_;
 
   // P-F 外力滤波
   bool have_f_ = false;

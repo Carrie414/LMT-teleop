@@ -76,7 +76,11 @@ class BridgeNode : public rclcpp::Node {
           std::lock_guard<std::mutex> lk(robot_mtx_);
           v_[0] = m->twist.linear.x; v_[1] = m->twist.linear.y; v_[2] = m->twist.linear.z;
         });
+    // 已统一符号的外力（环境作用在末端上，基座系），给探索节点用，避免每个节点各自处理符号
+    const auto wrench_out = declare_parameter<std::string>("ee_wrench_out_topic", "/teleop/ee_wrench");
     if (!wrench_topic.empty()) {
+      if (wrench_out == wrench_topic) throw std::invalid_argument("ee_wrench_out_topic 不能和 ee_wrench_topic 相同");
+      wrench_pub_ = create_publisher<geometry_msgs::msg::WrenchStamped>(wrench_out, qos);
       wrench_sub_ = create_subscription<geometry_msgs::msg::WrenchStamped>(
           wrench_topic, qos, [this](geometry_msgs::msg::WrenchStamped::ConstSharedPtr m) {
             std::lock_guard<std::mutex> lk(robot_mtx_);
@@ -85,6 +89,10 @@ class BridgeNode : public rclcpp::Node {
             // 协议约定：f_ext = 环境作用在末端上的力。来源相反时用 wrench_sign = -1 翻转
             f_[0] = wrench_sign_ * f.x; f_[1] = wrench_sign_ * f.y; f_[2] = wrench_sign_ * f.z;
             wrench_rx_mono_ = monoNs();
+            geometry_msgs::msg::WrenchStamped out;
+            out.header = m->header;
+            out.wrench.force.x = f_[0]; out.wrench.force.y = f_[1]; out.wrench.force.z = f_[2];
+            wrench_pub_->publish(out);
           });
     }
 
@@ -266,6 +274,7 @@ class BridgeNode : public rclcpp::Node {
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_;
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr twist_sub_;
   rclcpp::Subscription<geometry_msgs::msg::WrenchStamped>::SharedPtr wrench_sub_;
+  rclcpp::Publisher<geometry_msgs::msg::WrenchStamped>::SharedPtr wrench_pub_;
   rclcpp::TimerBase::SharedPtr stats_timer_;
 
   // UDP

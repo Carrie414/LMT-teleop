@@ -19,7 +19,9 @@ teleop_ws/
 │   ├── leader_falcon/        纯 C++：Leader 程序（DHD SDK / mock 设备）、10 N 限力测试
 │   ├── teleop_bridge/        ROS 2：UDP ↔ /teleop/* 桥接节点
 │   ├── teleop_controllers/   ROS 2：笛卡尔阻抗控制器插件（ros2_control）
-│   └── teleop_bringup/       ROS 2：一键启动 Gazebo + 控制器 + 桥接
+│   ├── teleop_bringup/       ROS 2：一键启动 Gazebo + 控制器 + 桥接
+│   ├── tactile_explorer/     Python：路径推荐、软硬判断、视觉、数字孪生、实验工具（核心不依赖 ROS）
+│   └── follower_panda/       纯 C++：真机 Panda 从端（libfranka 0.9，colcon 默认跳过）
 └── tools/
     ├── netem/                延迟注入脚本
     ├── experiments/          run_baseline.sh（通信基线）、run_delay_sweep.sh（时延扫档）
@@ -32,6 +34,9 @@ teleop_ws/
 
 | 部分 | 状态 |
 |---|---|
+| P-F、TDPA、单端口通信（2026-12-21） | 单元测试、mock 全链路、NAT 网络、32 / 64 位 ARM 模拟器通过；**真实 Falcon、树莓派未测** |
+| tactile_explorer（2026-12-21） | ROS 2 Jazzy 里自动操作者跑完整流程通过；视觉只用合成图像测过；软硬板在 Gazebo 里单独测过，**和 fr3 一起未测** |
+| follower_panda（2026-12-21） | 用 libfranka 0.9.2 编译通过，安全逻辑有单元测试；**从未连接过真机** |
 | teleop_common、leader_falcon、mock_follower、udp_baseline | 在 Ubuntu 24.04 / g++ 13 上编译通过（POSIX 后端），单元测试全部通过 |
 | Leader ↔ mock_follower 全链路（1 kHz、离合、P-P、看门狗、多次重启） | 本机实测通过：0 丢包，RTT ≈ 0.06 ms |
 | 分析脚本、扫档脚本 | 整改前版本用 mock + 模拟延迟 0/25/100/200 ms 跑通（RTT ≈ 2×延迟）。2026-11-30 按阶段 1 新逻辑整改（卡顿 / 会话 / 有效性、端口独占、结果存档），**整改后还没有运行过**：只做了 `bash -n` 语法检查和人工逐段检查，Python 部分没有在任何机器上执行过 |
@@ -274,7 +279,7 @@ ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true leader_ip:=
 
 ---
 
-## 3c. 树莓派（主端）+ 电脑（从端）：WSL、虚拟机、原生 Ubuntu 通用
+## 3c. 以后导入树莓派：树莓派（主端）+ 电脑（从端）：WSL、虚拟机、原生 Ubuntu 通用
 
 ```text
 Falcon --USB--> 树莓派 192.168.10.2 <--网线 / 交换机--> 电脑 192.168.10.1（WSL / 虚拟机 / Ubuntu）
@@ -332,6 +337,108 @@ ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true leader_ip:=
 
 ---
 
+## 3d. 完整探索流程（tactile_explorer）
+
+推荐按压位置 → 按压 → 判断软硬 → 更新数字孪生 → 重新推荐，直到验证最短路。三种从端共用同一套探索程序：
+
+| 从端 | 启动命令 | 用途 |
+|---|---|---|
+| 模拟板（mock_follower） | `ros2 launch tactile_explorer explore_mock.launch.py` | 只要 Falcon + 一台电脑，先练流程、调 P-F |
+| Gazebo fr3 + 软硬板 | `ros2 launch tactile_explorer explore_gazebo.launch.py` | 完整仿真 |
+| 真机 Panda | `follower_panda` + `ros2 launch tactile_explorer explore_panda.launch.py` | 真机实验 |
+
+### 编译（Ubuntu 24.04 + ROS 2 Jazzy；WSL、虚拟机相同）
+
+```bash
+sudo apt install ros-jazzy-rviz2 python3-opencv python3-numpy python3-yaml
+source /opt/ros/jazzy/setup.bash
+# 只用模拟板：不需要 franka_ros2
+colcon build --symlink-install --packages-up-to tactile_explorer leader_falcon --cmake-args -DDHD_ROOT=<DHD SDK 目录>
+# 要用 Gazebo：先 source franka_ros2 工作空间，再编译全部
+colcon build --symlink-install --cmake-args -DDHD_ROOT=<DHD SDK 目录>
+source install/setup.bash
+```
+
+### 第 1 步：不接 Falcon，自动跑一遍
+
+```bash
+ros2 launch tactile_explorer explore_mock.launch.py auto:=true
+```
+自动操作者按推荐完成一次探索，终端最后应显示“核验正确”。
+
+### 第 2 步：接 Falcon（没有树莓派时，主从都在本机）
+
+Falcon 接到 Linux：
+- **WSL**：在 Windows 管理员 PowerShell 里安装 [usbipd-win](https://github.com/dorssel/usbipd-win)，然后
+  `usbipd list` 找到 Falcon 的 BUSID，`usbipd bind --busid <BUSID>`，`usbipd attach --wsl --busid <BUSID>`。每次重新插拔后要再 attach。
+- **虚拟机**：在虚拟机的 USB 菜单里把 Falcon 连接到虚拟机（控制器选 USB 2.0 或 3.0）。
+- **权限**：`echo 'SUBSYSTEM=="usb", ATTRS{idVendor}=="0403", MODE="0666"' | sudo tee /etc/udev/rules.d/80-falcon.rules`，
+  再 `sudo udevadm control --reload && sudo udevadm trigger`，重新插拔。
+
+```bash
+falcon_force_test                 # 软件限力检查；再加 --device_test 在设备上检查
+# 终端 1
+ros2 launch tactile_explorer explore_mock.launch.py
+# 终端 2（先不出力，看方向和循环频率）
+leader_falcon --config=src/leader_falcon/config/leader_stage3_pf.conf --pf_gain=0 --pf_damping=0
+# 方向正确后，去掉上面两个参数
+```
+看 Leader 打印的 `循环`：USB 转接（WSL、虚拟机）可能达不到 1000 Hz。之前实测约 205 Hz，频率低时接触更容易振荡，
+要用更小的 `pf_gain`；仍不稳定就换原生 Ubuntu。
+
+操作：按住 B0 跟随；按终端里的中文提示移动和按压。RViz 里 S / G 是起点 / 终点，白 = 未知、绿 = 硬、红 = 软、黄 = 待确认，
+蓝箭头 = 按压、橙箭头 = 只移动。重新开始：`ros2 service call /explore/reset std_srvs/srv/Trigger`。
+
+### 常用参数
+
+`policy:=A0|A1|A2`，`map:=1|2`，`quarter_turns:=0..3 swap:=true|false`（布局），`log_dir:=…`，`trial_name:=…`。
+每次探索保存到 `logs/explore/<名字>/`：`presses.csv`（每次按压）、`trajectory.csv`（轨迹和力）、`result.json`（结果和核验）。
+
+### 离线实验、标定和汇总（不需要 ROS）
+
+```bash
+cd src/tactile_explorer
+python3 -m tactile_explorer.offline_sim                      # 方案里的 504 次
+python3 -m tactile_explorer.offline_sim --random_maps 1000   # 另加随机地图，检查结论能否推广
+python3 -m tactile_explorer.experiment schedule --policies A0 A1 --reps 3   # 真机交错顺序
+python3 -m tactile_explorer.experiment calibrate calib.csv --out press.yaml # 由标定数据算阈值
+python3 -m tactile_explorer.experiment blind blind.csv --params press.yaml  # 盲测统计
+python3 -m tactile_explorer.experiment summary <log_dir>
+python3 -m pytest test                                       # 单元测试
+```
+`calib.csv` 用 `presses.csv` 填好 `label` 列（hard / soft / soft_edge）即可。
+
+### TDPA
+
+有时延或接触振荡时，先降 `pf_gain`、加 `pf_damping`；仍不稳定就给 Leader 加 `--tdpa=true`。
+这是主端单端口的无源观测器 / 无源控制器，能量和注入阻尼记录在 `leader_control.csv` 的 `tdpa_energy`、`tdpa_damping`。
+
+### 真机 Panda
+
+```bash
+# 连机械臂的电脑：实时内核 + libfranka 0.9.x（不需要 ROS）
+cmake -S src/follower_panda -B build/panda -DCMAKE_PREFIX_PATH=<libfranka 目录>
+cmake --build build/panda -j && build/panda/test_safety
+build/panda/follower_panda --config=src/follower_panda/config/panda.conf
+```
+首次上真机按顺序来，每步通过再做下一步，急停始终在手边：
+1. 填好 `panda.conf` 里标 `<<<` 的项，`workspace_min` 的 z 高于桌面。**先不写 `wrench_sign`**。
+2. Leader 加 `--mode=0 --kp=0 --kd=0`（不出力），小范围空载跟随，确认方向。
+3. 慢慢压软垫，看 Leader 打印的 `f_ext` 的 z：为正就写 `wrench_sign = 1`，为负写 `-1`。
+4. P-F 从 `--pf_gain=0.1` 开始。
+
+外力超过 `force_stop`、按 Ctrl+C 或 libfranka 报错时程序会停止并退出，不会自动恢复。
+姿态保持启动时的值。显示和探索程序可以在另一个系统或机器上运行，把 `monitor_ip` 设为它的 IP。
+
+### 视觉定位
+
+`explore_panda.launch.py use_vision:=true`，需要另外启动相机驱动（发布 `/image_raw` 和 `/camera_info`）。
+四个角标记（默认 10、11、12、13 = 左上、右上、右下、左下，DICT_4X4_50）贴在板的**底座**上，不随板旋转；0、1 号贴在起点、终点旁边。
+手眼标定：探头尖端依次对准四个角标记中心，每次调用一次 `ros2 service call /board/add_point std_srvs/srv/Trigger`，
+误差小于格宽的 1/4 才会保存。板移动后调用 `/board/relocate`，再调用 `/explore/reset`。
+
+---
+
 ## 4. 协议（`teleop_common/protocol.hpp`）
 
 固定长度、小端、`#pragma pack(1)`，`static_assert` 检查大小。命令包 120 B，状态包 144 B，1 kHz 下每方向约 1 Mbit/s。
@@ -339,6 +446,7 @@ ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true leader_ip:=
 公共头：`magic, version, type, seq, t_send_ns, echo_seq, echo_t_ns, echo_delay_us`
 命令包：`mode, clutch, flags, p_target[3], q_target[4], v_target[3]`
 状态包：`p_actual[3], q_actual[4], v_actual[3], f_ext[3], status`
+监视包（从端 → udp_monitor，50003，200 Hz，204 B）：状态包内容 + `joints[7]`，只供显示和探索
 
 相对方案的两处补充：`echo_delay_us`（扣掉对端停留时间，RTT 更准）和 `flags` 里的 `NoTarget`（Leader 等待第一个状态包期间也能发包，让 Follower 学到地址）。改协议时要同时改 `kProtocolVersion`。
 

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <thread>
 
+#include "teleop_common/board_sim.hpp"
 #include "teleop_common/config.hpp"
 #include "teleop_common/log_rows.hpp"
 #include "teleop_common/net_stats.hpp"
@@ -128,6 +129,24 @@ static void testSinglePort() {
   CHECK(pc.receive(buf, sizeof(buf), 500) == 3);
 }
 
+static void testBoard() {
+  Config c;
+  c.set("board_map", "01000/00000/00000/00000/00001");
+  c.set("board_origin", "0.5 0 0.4");
+  BoardSim b(c);
+  // yaw = -90°：右边一列在 -y，第 1 行在 +x。第 1 行第 2 列 = (0.58, 0.04)
+  CHECK(std::fabs(b.force(Vec3(0.58, 0.04, 0.395), Vec3()).z - 400 * 0.005) < 1e-9);
+  CHECK(std::fabs(b.force(Vec3(0.58, 0.08, 0.399), Vec3()).z - 8000 * 0.001) < 1e-9);
+  CHECK(std::fabs(b.force(Vec3(0.42, -0.08, 0.395), Vec3()).z - 400 * 0.005) < 1e-9);  // 第 5 行第 5 列
+  CHECK(b.force(Vec3(0.58, 0.04, 0.41), Vec3()).norm() == 0);   // 悬空
+  CHECK(b.force(Vec3(0.70, 0.04, 0.30), Vec3()).norm() == 0);   // 板外
+  CHECK(!BoardSim(Config()).enabled());
+  c.set("board_map", "0100/00000/00000/00000/00001");
+  bool thrown = false;
+  try { BoardSim bad(c); } catch (const std::exception&) { thrown = true; }
+  CHECK(thrown);
+}
+
 static void testPlatform() {
   CHECK(classifyPlatform("Linux version 5.15 Microsoft-standard-WSL2", "flags: hypervisor", "") == Platform::Wsl);
   CHECK(classifyPlatform("Linux version 6.8 Ubuntu", "flags: hypervisor", "") == Platform::VirtualMachine);
@@ -170,6 +189,7 @@ int main() {
   testUdpLoopback();
   testSinglePort();
   testPlatform();
+  testBoard();
   testMat();
   testConfig();
   if (failures) {

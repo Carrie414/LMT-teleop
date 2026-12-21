@@ -44,11 +44,12 @@ struct LeaderLogRow {
   double loop_dt_ms;   // 距上一周期开始的时间
   double f_ext[3], f_env[3];  // 收到的外力 / 低通+死区后的外力（基座系；P-P 时 f_env 为 0）
   uint8_t f_valid;
+  double tdpa_energy, tdpa_damping;
 
   static const char* header() {
     return "t_ns,phase,button,clutch,saturated,overrun,xm_x,xm_y,xm_z,pt_x,pt_y,pt_z,"
            "ps_x,ps_y,ps_z,vs_x,vs_y,vs_z,f_x,f_y,f_z,cmd_seq,state_seq,fs_age_ms,ramp,rtt_ms,"
-           "t_mono_ns,loop_dt_ms,stalled,fe_x,fe_y,fe_z,fenv_x,fenv_y,fenv_z,f_valid";
+           "t_mono_ns,loop_dt_ms,stalled,fe_x,fe_y,fe_z,fenv_x,fenv_y,fenv_z,f_valid,tdpa_energy,tdpa_damping";
   }
   void write(std::ostream& os) const {
     os << t_ns << ',' << int(phase) << ',' << int(button) << ',' << int(clutch) << ','
@@ -62,7 +63,7 @@ struct LeaderLogRow {
     os << ',' << t_mono_ns << ',' << loop_dt_ms << ',' << int(stalled);
     for (double d : f_ext) os << ',' << d;
     for (double d : f_env) os << ',' << d;
-    os << ',' << int(f_valid);
+    os << ',' << int(f_valid) << ',' << tdpa_energy << ',' << tdpa_damping;
   }
 };
 
@@ -117,6 +118,8 @@ LeaderParams paramsFromConfig(const Config& c) {
   p.pf_damping = c.getDouble("pf_damping", p.pf_damping);
   p.pf_filter_hz = c.getDouble("pf_filter_hz", p.pf_filter_hz);
   p.pf_deadband = c.getDouble("pf_deadband", p.pf_deadband);
+  p.tdpa = c.getBool("tdpa", p.tdpa);
+  p.tdpa_max_damping = c.getDouble("tdpa_max_damping", p.tdpa_max_damping);
   return p;
 }
 
@@ -187,7 +190,7 @@ int main(int argc, char** argv) {
   const double stall_s = cfg.getDouble("stall_ms", 50.0) / 1e3;
 
   std::printf("[leader] 当前配置：\n%s", cfg.dump().c_str());
-  std::printf("[leader] 力反馈模式：%s\n", params.mode == 1 ? "P-F" : "P-P");
+  std::printf("[leader] 力反馈模式：%s%s\n", params.mode == 1 ? "P-F" : "P-P", params.tdpa ? " + TDPA" : "");
   std::printf("[leader] 力上限 = %.2f N（代码硬上限 %.1f N）\n", params.force_limit, kHardForceLimitN);
 
   std::signal(SIGINT, onSignal);
@@ -425,6 +428,8 @@ int main(int argc, char** argv) {
       in.fs.f.to(r.f_ext);
       out.f_env.to(r.f_env);
       r.f_valid = in.fs.f_valid;
+      r.tdpa_energy = out.tdpa_energy;
+      r.tdpa_damping = out.tdpa_damping;
       ctl_log.push(r);
     }
 

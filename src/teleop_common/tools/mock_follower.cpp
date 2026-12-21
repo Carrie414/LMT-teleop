@@ -6,12 +6,15 @@
 //
 // 模型：末端是一个质量 m 的点，受笛卡尔阻抗 K(p_t - p) - D·v 驱动（和真控制器同一形式），
 //       可选一面虚拟墙（z < wall_z 时产生向上的接触力），用来体验 P-P 的“摸到东西”。
+//       或 --board_map=…：5×5 软硬实验板（见 board_sim.hpp），配合 tactile_explorer 跑完整探索流程。
 //       目标处理与真控制器一致：工作空间盒裁剪 + 限速；看门狗超时保持最后目标。
 //
 // --emu_delay_ms=D：在 mock_follower 内部模拟单向 D ms 的网络延迟（两个方向各 D ms）。
 //       只用于单机预演和测试工具链；阶段 2 的正式数据要用 tc netem 在真实网络上做。
 //
 // --leader_ip=<树莓派 IP>：由本机先连树莓派（单端口模式），WSL / 虚拟机 NAT 下也能用。
+//
+// --monitor_ip=127.0.0.1：另外以 200 Hz 发送监视包，给 udp_monitor 节点（数字孪生 / 探索推荐）用。
 //
 // 用法：mock_follower [--key=value ...]   主要参数见下方 getXxx 默认值
 #include <algorithm>
@@ -23,10 +26,12 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <thread>
 
 #include "teleop_common/async_logger.hpp"
+#include "teleop_common/board_sim.hpp"
 #include "teleop_common/config.hpp"
 #include "teleop_common/log_rows.hpp"
 #include "teleop_common/net_stats.hpp"
@@ -89,6 +94,21 @@ int main(int argc, char** argv) {
   double q_actual[4] = {1, 0, 0, 0};
   Vec3 target = p;      // 限速后的有效目标
   Vec3 raw_target = p;  // 收到的目标
+
+  std::unique_ptr<BoardSim> board;
+  std::unique_ptr<UdpEndpoint> monitor;
+  const std::string monitor_ip = cfg.getString("monitor_ip", "");
+  try {
+    board = std::make_unique<BoardSim>(cfg);
+    if (!monitor_ip.empty())
+      monitor = std::make_unique<UdpEndpoint>("0.0.0.0", 0, monitor_ip,
+                                              static_cast<uint16_t>(cfg.getInt("monitor_port", 50003)));
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[mock_follower] %s\n", e.what());
+    return 2;
+  }
+  uint32_t monitor_seq = 0;
+  uint64_t last_monitor = 0;
 
   std::signal(SIGINT, onSignal);
   std::signal(SIGTERM, onSignal);
@@ -198,6 +218,7 @@ int main(int argc, char** argv) {
     // 点质量 + 阻抗 + 虚拟墙（半隐式欧拉）
     Vec3 f_contact;
     if (wall_on && p.z < wall_z) f_contact.z = wall_k * (wall_z - p.z) - 20.0 * std::min(v.z, 0.0);
+    f_contact += board->force(p, v);
     Vec3 acc = ((target - p) * K - v * D + f_contact) / mass;
     v += acc * dt;
     p += v * dt;
@@ -216,6 +237,18 @@ int main(int argc, char** argv) {
     while (!out_queue.empty() && out_queue.front().first <= monoNs()) {
       if (tx.hasRemote()) tx.send(&out_queue.front().second, sizeof(StatePacket));
       out_queue.pop_front();
+    }
+
+    if (monitor && now - last_monitor >= 5'000'000ULL) {
+      last_monitor = now;
+      MonitorPacket mp{};
+      fillHeader(mp.h, PacketType::Monitor, ++monitor_seq, wallNs(), 0, 0, 0);
+      p.to(mp.p_actual);
+      std::copy(q_actual, q_actual + 4, mp.q_actual);
+      v.to(mp.v_actual);
+      f_contact.to(mp.f_ext);
+      mp.status = status;
+      monitor->send(&mp, sizeof(mp));
     }
 
     if (have) {
