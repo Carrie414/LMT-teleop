@@ -22,6 +22,7 @@
 #include "teleop_common/config.hpp"
 #include "teleop_common/log_rows.hpp"
 #include "teleop_common/net_stats.hpp"
+#include "teleop_common/platform.hpp"
 #include "teleop_common/protocol.hpp"
 #include "teleop_common/time_utils.hpp"
 #include "teleop_common/udp.hpp"
@@ -67,12 +68,12 @@ struct LeaderLogRow {
 
 void printUsage() {
   std::printf(
-      "usage: leader_falcon --config=<file.conf> [--key=value ...]\n"
-      "  Every key of the config file can be overridden on the command line, e.g.\n"
+      "用法：leader_falcon --config=<配置文件> [--key=value ...]\n"
+      "  配置文件里的任何一项都可以在命令行覆盖，例如：\n"
       "    leader_falcon --config=src/leader_falcon/config/leader_stage1_local.conf --device=mock\n"
-      "  Common keys: device=falcon|mock  mode=0(P-P)|1(P-F)  duration_s  kp  kd  pf_gain  pf_damping  force_limit  watchdog_ms  stall_ms\n"
+      "  常用参数：device=falcon|mock  mode=0(P-P)|1(P-F)  duration_s  kp  kd  pf_gain  pf_damping  force_limit  watchdog_ms  stall_ms\n"
       "               hw_watchdog_ms  require_hw_watchdog  spin_us  tag  log_dir\n"
-      "  --help / -h prints this text and exits without opening any device.\n");
+      "  --help / -h：打印本说明后退出，不打开任何设备。\n");
 }
 
 // 接收线程与触觉循环共享的数据
@@ -92,7 +93,7 @@ LeaderParams paramsFromConfig(const Config& c) {
   LeaderParams p;
   p.scale = c.getDouble("scale", p.scale);
   auto am = c.getVector("axis_map", {-1, 0, 0, 0, -1, 0, 0, 0, 1});
-  if (am.size() != 9) throw std::runtime_error("axis_map needs 9 numbers (row-major)");
+  if (am.size() != 9) throw std::runtime_error("axis_map 需要 9 个数（行优先）");
   p.R = Mat3::fromRowMajor(am.data());
   p.kp = c.getDouble("kp", p.kp);
   p.kd = c.getDouble("kd", p.kd);
@@ -105,12 +106,12 @@ LeaderParams paramsFromConfig(const Config& c) {
   p.vel_filter_hz = c.getDouble("vel_filter_hz", p.vel_filter_hz);
   if (c.has("fixed_quat")) {
     auto q = c.getVector("fixed_quat", {});
-    if (q.size() != 4) throw std::runtime_error("fixed_quat needs 4 numbers (x y z w)");
+    if (q.size() != 4) throw std::runtime_error("fixed_quat 需要 4 个数 (x y z w)");
     p.use_fixed_quat = true;
     for (int i = 0; i < 4; ++i) p.fixed_quat[i] = q[i];
   }
   const int mode = c.getInt("mode", 0);
-  if (mode != 0 && mode != 1) throw std::runtime_error("mode must be 0 (P-P) or 1 (P-F)");
+  if (mode != 0 && mode != 1) throw std::runtime_error("mode 只能是 0（P-P）或 1（P-F）");
   p.mode = static_cast<uint8_t>(mode);
   p.pf_gain = c.getDouble("pf_gain", p.pf_gain);
   p.pf_damping = c.getDouble("pf_damping", p.pf_damping);
@@ -167,12 +168,12 @@ int main(int argc, char** argv) {
   try {
     params = paramsFromConfig(cfg);
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "[leader] config error: %s\n", e.what());
+    std::fprintf(stderr, "[leader] 配置错误：%s\n", e.what());
     return 2;
   }
   std::string perr = params.validate();
   if (!perr.empty()) {
-    std::fprintf(stderr, "[leader] invalid parameters: %s\n", perr.c_str());
+    std::fprintf(stderr, "[leader] 参数无效：%s\n", perr.c_str());
     return 2;
   }
 
@@ -185,9 +186,9 @@ int main(int argc, char** argv) {
   // 两个周期之间超过 stall_ms 视为卡顿：本周期力清零、强制松开离合，并在 stderr 报告
   const double stall_s = cfg.getDouble("stall_ms", 50.0) / 1e3;
 
-  std::printf("[leader] config:\n%s", cfg.dump().c_str());
-  std::printf("[leader] force feedback mode: %s\n", params.mode == 1 ? "P-F" : "P-P");
-  std::printf("[leader] force limit = %.2f N (hard cap %.1f N)\n", params.force_limit, kHardForceLimitN);
+  std::printf("[leader] 当前配置：\n%s", cfg.dump().c_str());
+  std::printf("[leader] 力反馈模式：%s\n", params.mode == 1 ? "P-F" : "P-P");
+  std::printf("[leader] 力上限 = %.2f N（代码硬上限 %.1f N）\n", params.force_limit, kHardForceLimitN);
 
   std::signal(SIGINT, onSignal);
   std::signal(SIGTERM, onSignal);
@@ -196,24 +197,32 @@ int main(int argc, char** argv) {
   auto dev = makeHapticDevice(cfg);
   if (!dev) return 3;
   if (!dev->open()) {
-    std::fprintf(stderr, "[leader] cannot open haptic device: %s\n", dev->lastError().c_str());
+    std::fprintf(stderr, "[leader] 无法打开触觉设备：%s\n", dev->lastError().c_str());
     return 3;
   }
-  std::printf("[leader] device: %s\n", dev->name().c_str());
+  std::printf("[leader] 设备：%s\n", dev->name().c_str());
 
-  // ---- UDP：发送端点（临时端口 -> Follower:cmd_port），接收端点（state_port） ----
+  // ---- UDP ----
+  // remote_ip = auto：单端口模式。等电脑端（设了 leader_ip）先发状态包，再把命令发回它的来源地址和端口。
+  //                   电脑用 WSL、虚拟机 NAT、桥接网卡或原生 Ubuntu 都适用，这边不用知道电脑的 IP。
+  // remote_ip = <IP>：发送端点（临时端口 -> Follower:cmd_port）和接收端点（state_port）分开，和以前一样。
+  const bool auto_peer = remote_ip == "auto";
   std::unique_ptr<UdpEndpoint> tx, rx;
   try {
-    tx = std::make_unique<UdpEndpoint>("0.0.0.0", 0, remote_ip, static_cast<uint16_t>(cmd_port));
+    if (!auto_peer)
+      tx = std::make_unique<UdpEndpoint>("0.0.0.0", 0, remote_ip, static_cast<uint16_t>(cmd_port));
     rx = std::make_unique<UdpEndpoint>(cfg.getString("bind_ip", "0.0.0.0"),
                                        static_cast<uint16_t>(state_port), "", 0);
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "[leader] UDP setup failed: %s\n", e.what());
+    std::fprintf(stderr, "[leader] UDP 初始化失败：%s\n", e.what());
     dev->close();
     return 4;
   }
-  std::printf("[leader] sending commands to %s:%d, listening for state on :%d\n", remote_ip.c_str(),
-              cmd_port, state_port);
+  if (auto_peer)
+    std::printf("[leader] 在端口 %d 等待电脑端连接（电脑端要把 leader_ip 设为本机 IP）\n", state_port);
+  else
+    std::printf("[leader] 命令发往 %s:%d，在端口 %d 接收状态\n", remote_ip.c_str(), cmd_port, state_port);
+  UdpEndpoint& cmd_out = auto_peer ? *rx : *tx;
 
   // ---- 日志 ----
   AsyncCsvLogger<LeaderLogRow> ctl_log;
@@ -224,7 +233,7 @@ int main(int argc, char** argv) {
     ctl_log.open(run_dir + "/leader_control.csv");
     net_log.open(run_dir + "/leader_net.csv");
     std::ofstream(run_dir + "/leader_config.txt") << cfg.dump();
-    std::printf("[leader] logging to %s\n", run_dir.c_str());
+    std::printf("[leader] 日志目录：%s\n", run_dir.c_str());
   }
 
   SharedState shared;
@@ -232,12 +241,31 @@ int main(int argc, char** argv) {
   // ---- UDP 接收线程 ----
   std::thread rx_thread([&] {
     char buf[512];
+    std::string peer_ip;  // 单端口模式下当前的电脑端地址
+    uint16_t peer_port = 0;
+    uint64_t peer_mono = 0;
     while (g_run) {
       int n = rx->receive(buf, sizeof(buf), 100);
       if (n <= 0) continue;
       const uint64_t t_rx = wallNs();
       StatePacket sp;
       if (!parsePacket(buf, static_cast<size_t>(n), PacketType::State, sp)) continue;
+      if (auto_peer) {
+        const std::string ip = rx->lastSender();
+        const uint16_t port = rx->lastSenderPort();
+        const uint64_t now = monoNs();
+        if (ip != peer_ip || port != peer_port) {
+          // 已有电脑端还在发包时，忽略其他来源，避免两台电脑同时控制同一个 Leader。
+          // 原来的电脑端停发 0.5 s 后才允许切换（WSL / 虚拟机重启后 NAT 端口会变）。
+          if (peer_port != 0 && ageSec(now, peer_mono) < 0.5) continue;
+          rx->setRemote(ip, port);
+          peer_ip = ip;
+          peer_port = port;
+          std::printf("[leader] 已连接电脑端 %s:%u\n", ip.c_str(), static_cast<unsigned>(port));
+          std::fflush(stdout);
+        }
+        peer_mono = now;
+      }
       bool accepted;
       int64_t rtt_ns = NetLogRow::rttNs(t_rx, sp.h);
       {
@@ -268,7 +296,10 @@ int main(int argc, char** argv) {
 
   // ---- 触觉循环 ----
   LeaderCore core(params);
-  RateLoop loop(rate_hz, cfg.getInt("spin_us", 0));  // 忙等默认关闭（虚拟机里会和 Gazebo 抢 CPU）
+  const int spin_us = resolveSpinUs(cfg);  // auto：WSL / 虚拟机为 0，实体机和四核树莓派为 100
+  std::printf("[leader] 运行环境：%s，%zu 位，%u 核，spin_us=%d\n", platformName(detectPlatform()),
+              sizeof(void*) * 8, std::thread::hardware_concurrency(), spin_us);
+  RateLoop loop(rate_hz, spin_us);
   const uint64_t t0 = monoNs();
   uint32_t cmd_seq = 0;
   uint64_t last_print = t0;
@@ -295,8 +326,8 @@ int main(int argc, char** argv) {
       // 先清零力，再报告。卡顿多半是虚拟机/系统没有调度本进程，期间软件无法干预，
       // 只能靠设备硬件看门狗（hw_watchdog_ms）断力。
       dev->setForce(Vec3());
-      std::fprintf(stderr, "[leader] WARNING: control loop stalled for %.1f ms at t=%.3fs "
-                           "(threshold %.0f ms) -> force zeroed, clutch released\n",
+      std::fprintf(stderr, "[leader] WARNING 警告：控制循环卡顿 (stalled) %.1f ms，t=%.3fs"
+                           "（阈值 %.0f ms）-> 力已清零，离合已松开\n",
                    loop_dt * 1e3, t, stall_s * 1e3);
     }
     // 时长判断放在卡顿检测之后：长时间卡顿后到期退出时，上面的警告已经打印出来
@@ -315,9 +346,9 @@ int main(int argc, char** argv) {
       dev_errors = 0;
     } else {
       if (dev_errors == 0)
-        std::fprintf(stderr, "[leader] device read failed: %s\n", dev->lastError().c_str());
+        std::fprintf(stderr, "[leader] 设备读取失败 (failed)：%s\n", dev->lastError().c_str());
       if (++dev_errors > kMaxDevErrors) {
-        std::fprintf(stderr, "[leader] device read failing for %d consecutive cycles, stopping\n",
+        std::fprintf(stderr, "[leader] 设备连续 %d 个周期读取失败，程序退出\n",
                      dev_errors);
         break;
       }
@@ -347,13 +378,13 @@ int main(int argc, char** argv) {
     LeaderOutput out = core.step(in);
     if (out.force_source_lost != force_lost_prev) {
       std::fprintf(stderr, out.force_source_lost
-                               ? "[leader] WARNING: P-F force source invalid at t=%.3fs -> force zeroed, clutch released\n"
-                               : "[leader] P-F force source valid at t=%.3fs (release and press B0 to engage)\n", t);
+                               ? "[leader] WARNING 警告：P-F 力源无效，t=%.3fs -> 力已清零，离合已松开\n"
+                               : "[leader] P-F 力源恢复，t=%.3fs（松开再按 B0 才会跟随）\n", t);
       force_lost_prev = out.force_source_lost;
     }
 
     if (!dev->setForce(out.force)) {
-      std::fprintf(stderr, "[leader] setForce failed: %s\n", dev->lastError().c_str());
+      std::fprintf(stderr, "[leader] 力输出失败 (failed)：%s\n", dev->lastError().c_str());
     }
 
     // 命令包（等待第一个状态包期间也发“空目标”包，让 Follower 知道 Leader 地址、开始测 RTT）
@@ -368,7 +399,7 @@ int main(int argc, char** argv) {
     out.p_target.to(cp.p_target);
     std::copy(out.q_target, out.q_target + 4, cp.q_target);
     out.v_target.to(cp.v_target);
-    tx->send(&cp, sizeof(cp));
+    cmd_out.send(&cp, sizeof(cp));  // 单端口模式下还没连上电脑端时不会发出
 
     if (ctl_log.isOpen()) {
       LeaderLogRow r{};
@@ -419,12 +450,12 @@ int main(int argc, char** argv) {
         shared.rx_count_window = 0;
       }
       std::printf(
-          "[leader] t=%6.1fs %-10s loop=%5.0fHz overruns=%llu stalls=%llu | rx=%5.0fHz loss=%.2f%% ooo=%llu | "
-          "RTT mean=%.3f std=%.3f max=%.3f ms | |F|=%.2fN sat=%llu | f_ext=(%.2f %.2f %.2f)%s\n",
+          "[leader] t=%6.1fs %-10s 循环=%5.0fHz 超时=%llu 卡顿=%llu | 收包=%5.0fHz 丢包=%.2f%% 乱序=%llu | "
+          "RTT 平均=%.3f 标准差=%.3f 最大=%.3f ms | 力=%.2fN 限幅=%llu | f_ext=(%.2f %.2f %.2f)%s\n",
           t, phaseName(out.phase), loops_window / dt, (unsigned long long)loop.overruns(),
           (unsigned long long)stall_count, rx_hz, loss_pct, ooo, rtt_mean, rtt_std, rtt_max, out.force.norm(),
           (unsigned long long)sat_window, in.fs.f.x, in.fs.f.y, in.fs.f.z,
-          in.fs.f_valid ? "" : " INVALID");
+          in.fs.f_valid ? "" : " 无效");
       std::fflush(stdout);
       loops_window = 0;
       sat_window = 0;
@@ -458,6 +489,6 @@ int main(int argc, char** argv) {
                 (monoNs() - t0) * 1e-9, (unsigned long long)loop.overruns(), stall_s * 1e3,
                 (unsigned long long)stall_count, max_loop_dt_ms);
   }
-  if (!run_dir.empty()) std::printf("[leader] logs: %s\n", run_dir.c_str());
+  if (!run_dir.empty()) std::printf("[leader] 日志：%s\n", run_dir.c_str());
   return 0;
 }

@@ -2,9 +2,9 @@ teleop_bridge:
   ros__parameters:
     cmd_port: 50001          # 收 Leader 命令包
     state_port: 50002        # 发状态包到 Leader 的这个端口
-    leader_ip: ""            # 空 = 从第一个命令包自动学习 Leader 地址（阶段 1、2 都适用）
+    leader_ip: ""            # 树莓派 IP（launch 用 leader_ip:=… 传入）：本机先连树莓派，WSL / 虚拟机都适用。空 = 等 Leader 连进来
     send_rate_hz: 1000.0
-    spin_us: 0               # 发送循环忙等（微秒）。0 = 不忙等，虚拟机里推荐；实体机想降低抖动可设 100
+    spin_us: -1              # 发送循环忙等（微秒）。-1 = 自动（WSL / 虚拟机 0，实体机 100）
     watchdog_ms: 100.0       # 超时不再发布目标 -> 控制器保持最后目标
     base_frame: "base"       # target_pose 的 frame_id（仅作标注，控制器按基座系解释）
     target_topic: "/teleop/target_pose"

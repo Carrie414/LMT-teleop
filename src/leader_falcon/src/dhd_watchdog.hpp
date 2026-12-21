@@ -1,5 +1,4 @@
-// Device watchdog setup requires the DHD Expert SDK.
-// Keep Expert Mode limited to this initialization operation.
+// 设置设备硬件看门狗需要 DHD 的 Expert Mode；只在这一步初始化时短暂开启。
 #pragma once
 
 #include <dhdc.h>
@@ -19,7 +18,7 @@ inline std::string enableDhdWatchdog(double ms, char id) {
     return std::string("dhdEnableExpertMode failed: ") + dhdErrorGetLastStr();
 
   const int result = dhdSetWatchdog(static_cast<unsigned char>(ticks), id);
-  // Capture this error before another SDK call can change it.
+  // 先保存错误信息，后面的 SDK 调用可能会覆盖它
   std::string error;
   if (result < 0)
     error = std::string("dhdSetWatchdog failed: ") + dhdErrorGetLastStr();
@@ -34,7 +33,7 @@ inline std::string enableDhdWatchdog(double ms, char id) {
   return error;
 #else
   (void)id;
-  return "this DHD SDK has no dhdSetWatchdog()";
+  return "这个 DHD SDK 没有 dhdSetWatchdog()";
 #endif
 }
 

@@ -7,6 +7,7 @@
 #include "teleop_common/config.hpp"
 #include "teleop_common/log_rows.hpp"
 #include "teleop_common/net_stats.hpp"
+#include "teleop_common/platform.hpp"
 #include "teleop_common/protocol.hpp"
 #include "teleop_common/time_utils.hpp"
 #include "teleop_common/udp.hpp"
@@ -113,6 +114,34 @@ static void testUdpLoopback() {
   CHECK(tx.receive(buf, sizeof(buf), 20) == 0);  // 超时
 }
 
+// 单端口模式：电脑端用绑定端口先发，Leader 把包发回“来源 IP + 来源端口”
+static void testSinglePort() {
+  UdpEndpoint pc("127.0.0.1", 55911, "127.0.0.1", 55912);
+  UdpEndpoint pi("127.0.0.1", 55912, "", 0);
+  char buf[16] = "abc";
+  CHECK(!pi.send(buf, 3));  // 还没有对端
+  CHECK(pc.send(buf, 3));
+  CHECK(pi.receive(buf, sizeof(buf), 500) == 3);
+  CHECK(pi.lastSender() == "127.0.0.1" && pi.lastSenderPort() == 55911);
+  CHECK(pi.setRemote(pi.lastSender(), pi.lastSenderPort()));
+  CHECK(pi.send(buf, 3));
+  CHECK(pc.receive(buf, sizeof(buf), 500) == 3);
+}
+
+static void testPlatform() {
+  CHECK(classifyPlatform("Linux version 5.15 Microsoft-standard-WSL2", "flags: hypervisor", "") == Platform::Wsl);
+  CHECK(classifyPlatform("Linux version 6.8 Ubuntu", "flags: hypervisor", "") == Platform::VirtualMachine);
+  CHECK(classifyPlatform("Linux version 6.6", "", "Raspberry Pi 4 Model B") == Platform::RaspberryPi);
+  CHECK(classifyPlatform("Linux version 6.8 Ubuntu", "flags: fpu", "") == Platform::Native);
+  CHECK(autoSpinUs(Platform::Wsl, 16) == 0 && autoSpinUs(Platform::VirtualMachine, 8) == 0);
+  CHECK(autoSpinUs(Platform::RaspberryPi, 4) == 100 && autoSpinUs(Platform::RaspberryPi, 1) == 0);
+  Config c;
+  c.set("spin_us", "30");
+  CHECK(resolveSpinUs(c) == 30);
+  c.set("spin_us", "auto");
+  CHECK(resolveSpinUs(c) >= 0);
+}
+
 static void testMat() {
   double r[9] = {-1, 0, 0, 0, -1, 0, 0, 0, 1};
   Mat3 R = Mat3::fromRowMajor(r);
@@ -139,6 +168,8 @@ int main() {
   testTotalsAcrossGap();
   testRtt();
   testUdpLoopback();
+  testSinglePort();
+  testPlatform();
   testMat();
   testConfig();
   if (failures) {

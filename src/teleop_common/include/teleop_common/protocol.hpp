@@ -2,7 +2,7 @@
 // Leader <-> Follower UDP 协议（Leader、桥接节点、mock follower、将来的 libfranka Follower 共用）
 //
 // 约定：
-//   * 固定长度二进制结构体，#pragma pack(1)，小端（x86 / ARM 树莓派都是小端）
+//   * 固定长度二进制结构体，#pragma pack(4)，小端（x86 / ARM 树莓派都是小端）
 //   * Leader -> Follower 命令包 CommandPacket，默认端口 50001
 //   * Follower -> Leader 状态包 StatePacket，默认端口 50002
 //   * 时间戳 t_send_ns：发送方的 CLOCK_REALTIME（ns）。往返时延只用 Leader 自己的时钟算：
@@ -40,7 +40,9 @@ enum CommandFlags : uint16_t {
   kCmdFlagNoTarget = 1u << 0,  // 目标无效（Leader 还在等第一个状态包）：Follower 只回状态、不更新目标
 };
 
-#pragma pack(push, 1)
+// 按 4 字节对齐：字段偏移和总长度与 pack(1) 完全相同（下面有 static_assert），线上格式不变；
+// 但保证 double 至少 4 字节对齐，32 位 ARM（部分树莓派系统）读写时不会触发对齐错误。
+#pragma pack(push, 4)
 
 struct PacketHeader {
   uint32_t magic;        // kMagic
@@ -78,6 +80,11 @@ struct StatePacket {
 static_assert(sizeof(PacketHeader) == 36, "PacketHeader size changed: bump kProtocolVersion");
 static_assert(sizeof(CommandPacket) == 36 + 4 + 80, "CommandPacket size changed: bump kProtocolVersion");
 static_assert(sizeof(StatePacket) == 36 + 104 + 4, "StatePacket size changed: bump kProtocolVersion");
+static_assert(offsetof(PacketHeader, t_send_ns) == 12 && offsetof(PacketHeader, echo_t_ns) == 24,
+              "PacketHeader layout changed");
+static_assert(offsetof(CommandPacket, p_target) == 40 && offsetof(CommandPacket, v_target) == 96 &&
+                  offsetof(StatePacket, p_actual) == 36 && offsetof(StatePacket, f_ext) == 116,
+              "packet layout changed");
 static_assert(std::is_trivially_copyable<CommandPacket>::value, "must be POD");
 static_assert(std::is_trivially_copyable<StatePacket>::value, "must be POD");
 

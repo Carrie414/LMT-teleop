@@ -11,6 +11,8 @@
 // --emu_delay_ms=D：在 mock_follower 内部模拟单向 D ms 的网络延迟（两个方向各 D ms）。
 //       只用于单机预演和测试工具链；阶段 2 的正式数据要用 tc netem 在真实网络上做。
 //
+// --leader_ip=<树莓派 IP>：由本机先连树莓派（单端口模式），WSL / 虚拟机 NAT 下也能用。
+//
 // 用法：mock_follower [--key=value ...]   主要参数见下方 getXxx 默认值
 #include <algorithm>
 #include <atomic>
@@ -28,6 +30,7 @@
 #include "teleop_common/config.hpp"
 #include "teleop_common/log_rows.hpp"
 #include "teleop_common/net_stats.hpp"
+#include "teleop_common/platform.hpp"
 #include "teleop_common/protocol.hpp"
 #include "teleop_common/session_logs.hpp"
 #include "teleop_common/time_utils.hpp"
@@ -91,10 +94,16 @@ int main(int argc, char** argv) {
   std::signal(SIGTERM, onSignal);
 
   UdpEndpoint rx("0.0.0.0", static_cast<uint16_t>(cmd_port), "", 0);
-  UdpEndpoint tx("0.0.0.0", 0, leader_ip, static_cast<uint16_t>(state_port));
-  std::printf("[mock_follower] listening :%d, replying to %s:%d, K=%.0f D=%.1f m=%.1f wall=%s emu_delay=%.1f ms\n",
-              cmd_port, leader_ip.empty() ? "<learned>" : leader_ip.c_str(), state_port, K, D, mass,
-              wall_on ? "on" : "off", emu_delay_ns * 1e-6);
+  UdpEndpoint tx_separate("0.0.0.0", 0, "", static_cast<uint16_t>(state_port));
+  // 指定了 leader_ip：收发共用 cmd_port 这一个端口，NAT 映射才能让树莓派的包回到这里
+  if (!leader_ip.empty() && !rx.setRemote(leader_ip, static_cast<uint16_t>(state_port))) {
+    std::fprintf(stderr, "[mock_follower] leader_ip 格式错误：%s\n", leader_ip.c_str());
+    return 2;
+  }
+  UdpEndpoint& tx = leader_ip.empty() ? tx_separate : rx;
+  std::printf("[mock_follower] 监听端口 %d，状态发往 %s:%d，K=%.0f D=%.1f m=%.1f 虚拟墙=%s 模拟延迟=%.1f ms\n",
+              cmd_port, leader_ip.empty() ? "<自动识别>" : leader_ip.c_str(), state_port, K, D, mass,
+              wall_on ? "开" : "关", emu_delay_ns * 1e-6);
 
   // 日志：<log_dir>/<tag>/session_<时间>/follower_{net,track}.csv，每个 Leader 会话一组
   const bool log_on = cfg.getBool("log", true);
@@ -112,7 +121,7 @@ int main(int argc, char** argv) {
   if (log_on) {
     std::filesystem::create_directories(root);
     std::ofstream((root / "follower_config.txt").string()) << cfg.dump();
-    std::printf("[mock_follower] logging to %s/session_*\n", root.string().c_str());
+    std::printf("[mock_follower] 日志目录：%s/session_*\n", root.string().c_str());
   }
 
   LatestCmd latest;
@@ -131,7 +140,7 @@ int main(int argc, char** argv) {
         acc = latest.tracker.accept(cp.h.seq, monoNs());
         if (first || latest.tracker.newSession()) {
           sessions.newSession();
-          std::printf("[mock_follower] new leader session\n");
+          std::printf("[mock_follower] 新的 Leader 会话\n");
         }
         ++latest.rx_window;
         if (acc) latest.pending.push_back({monoNs() + emu_delay_ns, cp});
@@ -142,7 +151,7 @@ int main(int argc, char** argv) {
   });
 
   // 忙等会持续占用 CPU；虚拟机里和 Gazebo 抢 CPU，默认关闭（spin_us=0）
-  RateLoop loop(rate_hz, cfg.getInt("spin_us", 0));
+  RateLoop loop(rate_hz, resolveSpinUs(cfg));
   const double dt = 1.0 / rate_hz;
   uint32_t seq = 0;
   std::deque<std::pair<uint64_t, StatePacket>> out_queue;  // 模拟延迟的发送队列
@@ -224,10 +233,10 @@ int main(int argc, char** argv) {
 
     if (now - last_print >= 1'000'000'000ULL) {
       std::lock_guard<std::mutex> lk(latest.mtx);
-      std::printf("[mock_follower] rx=%4lluHz loss=%.2f%% %s p=(%.3f %.3f %.3f) err=%.4f m%s\n",
+      std::printf("[mock_follower] 收包=%4lluHz 丢包=%.2f%% %s 位置=(%.3f %.3f %.3f) 误差=%.4f m%s\n",
                   (unsigned long long)latest.rx_window, 100.0 * latest.tracker.lossRate(),
-                  !have ? "NO_LEADER" : (fresh ? (cp.clutch ? "ENGAGED " : "RELEASED") : "WATCHDOG"),
-                  p.x, p.y, p.z, (raw_target - p).norm(), f_contact.z > 0 ? " CONTACT" : "");
+                  !have ? "等待Leader" : (fresh ? (cp.clutch ? "跟随中" : "已松开") : "命令超时"),
+                  p.x, p.y, p.z, (raw_target - p).norm(), f_contact.z > 0 ? " 接触中" : "");
       std::fflush(stdout);
       latest.rx_window = 0;
       last_print = now;
@@ -239,6 +248,6 @@ int main(int argc, char** argv) {
   rx_thread.join();
   net_log.close();
   trk_log.close();
-  std::printf("[mock_follower] done.\n");
+  std::printf("[mock_follower] 已退出。\n");
   return 0;
 }

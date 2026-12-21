@@ -33,7 +33,7 @@ UdpEndpoint::UdpEndpoint(const std::string& bind_ip, uint16_t bind_port,
                          const std::string& remote_ip, uint16_t remote_port)
     : impl_(std::make_unique<Impl>()) {
   impl_->fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-  if (impl_->fd < 0) throw std::runtime_error("socket() failed");
+  if (impl_->fd < 0) throw std::runtime_error("socket() failed：无法创建 UDP 套接字");
   // 不设 SO_REUSEADDR：UDP 上它允许两个进程绑定同一端口，旧进程没关时会静默抢走一部分包。
   // 不设的话端口被占用会直接 bind 失败，问题一眼可见。（UDP 没有 TIME_WAIT，重启不需要它。）
   int buf = 1 << 20;
@@ -41,16 +41,16 @@ UdpEndpoint::UdpEndpoint(const std::string& bind_ip, uint16_t bind_port,
   ::setsockopt(impl_->fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
   sockaddr_in local{};
   if (!makeAddr(bind_ip.empty() ? "0.0.0.0" : bind_ip, bind_port, local))
-    throw std::runtime_error("bad bind ip: " + bind_ip);
+    throw std::runtime_error("本地 IP 格式错误：" + bind_ip);
   if (::bind(impl_->fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) < 0) {
     ::close(impl_->fd);
-    throw std::runtime_error("bind() failed on port " + std::to_string(bind_port) +
-                             " (already in use? check for a leftover process: ss -ulpn | grep " +
-                             std::to_string(bind_port) + ")");
+    throw std::runtime_error("bind() failed：端口 " + std::to_string(bind_port) +
+                             " 可能被占用，用此命令查找旧进程：ss -ulpn | grep " +
+                             std::to_string(bind_port));
   }
   if (!remote_ip.empty()) {
     if (!makeAddr(remote_ip, remote_port, impl_->remote))
-      throw std::runtime_error("bad remote ip: " + remote_ip);
+      throw std::runtime_error("对方 IP 格式错误：" + remote_ip);
     impl_->has_remote = true;
   } else {
     impl_->learn_remote = true;
@@ -114,6 +114,11 @@ std::string UdpEndpoint::lastSender() const {
   char s[INET_ADDRSTRLEN] = {0};
   ::inet_ntop(AF_INET, &impl_->last_sender.sin_addr, s, sizeof(s));
   return s;
+}
+
+uint16_t UdpEndpoint::lastSenderPort() const {
+  std::lock_guard<std::mutex> lk(impl_->mtx);
+  return ntohs(impl_->last_sender.sin_port);
 }
 
 }  // namespace teleop

@@ -20,7 +20,7 @@ class Config {
  public:
   void loadFile(const std::string& path) {
     std::ifstream f(path);
-    if (!f) throw std::runtime_error("cannot open config file: " + path);
+    if (!f) throw std::runtime_error("无法打开配置文件：" + path);
     std::string line;
     int ln = 0;
     while (std::getline(f, line)) {
@@ -30,7 +30,7 @@ class Config {
       auto eq = line.find('=');
       if (eq == std::string::npos) {
         if (trim(line).empty()) continue;
-        throw std::runtime_error(path + ":" + std::to_string(ln) + ": expected key = value");
+        throw std::runtime_error(path + ":" + std::to_string(ln) + "：格式应为 key = value");
       }
       kv_[trim(line.substr(0, eq))] = trim(line.substr(eq + 1));
     }
@@ -41,7 +41,7 @@ class Config {
     std::vector<std::pair<std::string, std::string>> overrides;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
-      if (a.rfind("--", 0) != 0) throw std::runtime_error("unknown argument: " + a);
+      if (a.rfind("--", 0) != 0) throw std::runtime_error("未知参数（应为 --key=value）：" + a);
       a = a.substr(2);
       auto eq = a.find('=');
       std::string k = eq == std::string::npos ? a : a.substr(0, eq);

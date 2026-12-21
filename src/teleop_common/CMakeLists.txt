@@ -9,8 +9,17 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)  # 要被 ROS 2 插件 (.so) 链接
 
-set(TELEOP_UDP_BACKEND "ASIO" CACHE STRING "UDP backend: ASIO (Boost.Asio, default) or POSIX")
-set_property(CACHE TELEOP_UDP_BACKEND PROPERTY STRINGS ASIO POSIX)
+set(TELEOP_UDP_BACKEND "AUTO" CACHE STRING "UDP 后端：AUTO（有 Boost 用 ASIO，否则用 POSIX）、ASIO 或 POSIX")
+set_property(CACHE TELEOP_UDP_BACKEND PROPERTY STRINGS AUTO ASIO POSIX)
+# AUTO：队友和树莓派不一定装了 Boost，两种后端行为一致，没有就自动用 POSIX
+if(TELEOP_UDP_BACKEND STREQUAL "AUTO")
+  find_package(Boost 1.66 QUIET COMPONENTS system)
+  if(Boost_FOUND)
+    set(TELEOP_UDP_BACKEND "ASIO")
+  else()
+    set(TELEOP_UDP_BACKEND "POSIX")
+  endif()
+endif()
 
 find_package(Threads REQUIRED)
 
@@ -20,13 +29,17 @@ if(TELEOP_UDP_BACKEND STREQUAL "ASIO")
 else()
   set(UDP_SRC src/udp_posix.cpp)
 endif()
-message(STATUS "teleop_common: UDP backend = ${TELEOP_UDP_BACKEND}")
+message(STATUS "teleop_common：UDP 后端 = ${TELEOP_UDP_BACKEND}")
 
 add_library(teleop_common STATIC ${UDP_SRC})
 target_include_directories(teleop_common PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(teleop_common PUBLIC Threads::Threads)
+# GCC 8（较旧的树莓派系统）的 std::filesystem 在单独的库里
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+  target_link_libraries(teleop_common PUBLIC stdc++fs)
+endif()
 target_compile_options(teleop_common PRIVATE -Wall -Wextra)
 if(TELEOP_UDP_BACKEND STREQUAL "ASIO")
   target_link_libraries(teleop_common PRIVATE Boost::system)

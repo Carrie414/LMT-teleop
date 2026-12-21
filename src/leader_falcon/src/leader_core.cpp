@@ -8,22 +8,22 @@ namespace teleop {
 
 std::string LeaderParams::validate() {
   std::ostringstream err;
-  if (!(force_limit > 0)) err << "force_limit must be > 0; ";
+  if (!(force_limit > 0)) err << "force_limit 必须 > 0；";
   if (force_limit > kHardForceLimitN) force_limit = kHardForceLimitN;  // 只能调低
-  if (!(scale > 0)) err << "scale must be > 0; ";
-  if (kp < 0 || kd < 0 || free_damping < 0) err << "gains must be >= 0; ";
-  if (!R.isOrthonormal(1e-3)) err << "axis_map is not an orthonormal matrix; ";
-  if (!(watchdog_s > 0)) err << "watchdog must be > 0; ";
-  if (soft_start_s < 0 || anchor_blend_s < 0) err << "durations must be >= 0; ";
+  if (!(scale > 0)) err << "scale 必须 > 0；";
+  if (kp < 0 || kd < 0 || free_damping < 0) err << "kp / kd / free_damping 必须 >= 0；";
+  if (!R.isOrthonormal(1e-3)) err << "axis_map 不是正交矩阵；";
+  if (!(watchdog_s > 0)) err << "watchdog_ms 必须 > 0；";
+  if (soft_start_s < 0 || anchor_blend_s < 0) err << "时长参数必须 >= 0；";
   double qn = std::sqrt(fixed_quat[0] * fixed_quat[0] + fixed_quat[1] * fixed_quat[1] +
                         fixed_quat[2] * fixed_quat[2] + fixed_quat[3] * fixed_quat[3]);
   if (use_fixed_quat) {
-    if (qn < 1e-6) err << "fixed_quat has zero norm; ";
+    if (qn < 1e-6) err << "fixed_quat 不能全为 0；";
     else for (double& q : fixed_quat) q /= qn;
   }
-  if (mode > 1) err << "mode must be 0 (P-P) or 1 (P-F); ";
-  if (!(pf_gain >= 0) || !(pf_damping >= 0) || !(pf_deadband >= 0)) err << "pf_* gains must be >= 0; ";
-  if (!(pf_filter_hz > 0)) err << "pf_filter_hz must be > 0; ";
+  if (mode > 1) err << "mode 只能是 0（P-P）或 1（P-F）；";
+  if (!(pf_gain >= 0) || !(pf_damping >= 0) || !(pf_deadband >= 0)) err << "pf_gain / pf_damping / pf_deadband 必须 >= 0；";
+  if (!(pf_filter_hz > 0)) err << "pf_filter_hz 必须 > 0；";
   return err.str();
 }
 

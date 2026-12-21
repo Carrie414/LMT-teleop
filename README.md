@@ -37,7 +37,7 @@ teleop_ws/
 | 分析脚本、扫档脚本 | 整改前版本用 mock + 模拟延迟 0/25/100/200 ms 跑通（RTT ≈ 2×延迟）。2026-11-30 按阶段 1 新逻辑整改（卡顿 / 会话 / 有效性、端口独占、结果存档），**整改后还没有运行过**：只做了 `bash -n` 语法检查和人工逐段检查，Python 部分没有在任何机器上执行过 |
 | 阶段 2 双机 LAN + netem 实验 | **未开始**（阶段 1 的 Gazebo 正弦闭环、真实 Falcon 尚未验收，见阶段 1 测试报告） |
 | DHD（Falcon）代码 | 只用桩头文件做了语法检查，**需要在有 SDK 和设备的机器上实测** |
-| Boost.Asio 后端 | 写好但本机没有 Boost，**未编译**；编不过时加 `-DTELEOP_UDP_BACKEND=POSIX`，行为相同 |
+| Boost.Asio 后端 | 写好但本机没有 Boost，**未编译**；没装 Boost 时自动用 POSIX；编不过时加 `-DTELEOP_UDP_BACKEND=POSIX`，行为相同 |
 | teleop_bridge、teleop_controllers、launch | 已在 ROS 2 Jazzy + franka_ros2 源码上编译，并在 Gazebo 里用 mock Leader 跑过（logs/stage1_mock_*）；2026-11-26 默认增益改为 K=300/D=50、K_rot=10/D_rot=1（加大阻尼和刚度），**还没在 Gazebo 里重新跑** |
 
 ---
@@ -59,6 +59,8 @@ source install/setup.bash
 
 ### PC B / 树莓派（只编 Leader，不需要 ROS）
 
+推荐直接用 `tools/setup/build_leader.sh`（见第 3c 节）；下面是手动编译的方法。
+
 ```bash
 sudo apt install build-essential cmake libboost-system-dev libusb-1.0-0-dev
 cmake -S src/leader_falcon -B build/leader -DDHD_ROOT=$HOME/chai3d/external/DHD
@@ -76,7 +78,7 @@ cmake -S src/leader_falcon -B build/leader \
   -DDHD_ROOT=<chai3d>/externals/DHD \
   -DDHD_LIBRARY=<chai3d>/externals/DHD/lib/lin-x86_64/libdrd.a
 ```
-CMake 输出里要确认 `dhdSetWatchdog available`：阶段 2 的 Falcon 接在 PC B 上，Leader 默认
+CMake 输出里要确认“支持 dhdSetWatchdog”：阶段 2 的 Falcon 接在 PC B 上，Leader 默认
 `require_hw_watchdog = true`，PC B 的 SDK 不支持硬件看门狗时会拒绝打开 Falcon（见第 5 节排错）。
 
 ---
@@ -142,7 +144,7 @@ leader_falcon --config=src/leader_falcon/config/leader_stage1_local.conf        
 
 设备读取失败（某个周期 `dhdGetPosition` 出错）：沿用上一帧位置、力清零；接合中则强制回到 RELEASED，恢复后必须**松开再按** B0。连续失败约 100 ms（100 个周期）程序清零力后退出。
 
-循环卡顿（两个周期间隔超过 `stall_ms`，默认 50 ms，例如虚拟机停顿）：处理方式同设备读取失败，stderr 打印 `control loop stalled`，程序结束时汇总 `stalls` 和 `max_loop_dt`。卡顿期间程序本身不运行，真实 Falcon 要靠**硬件看门狗**（`hw_watchdog_ms`，默认 20 ms）由设备固件断力；SDK 或设备不支持时默认拒绝打开 Falcon（`--require_hw_watchdog=false` 可强制运行，风险是卡顿期间力会保持）。
+循环卡顿（两个周期间隔超过 `stall_ms`，默认 50 ms，例如虚拟机停顿）：处理方式同设备读取失败，stderr 打印 `控制循环卡顿 (stalled)`，程序结束时汇总 `stalls` 和 `max_loop_dt`。卡顿期间程序本身不运行，真实 Falcon 要靠**硬件看门狗**（`hw_watchdog_ms`，默认 20 ms）由设备固件断力；SDK 或设备不支持时默认拒绝打开 Falcon（`--require_hw_watchdog=false` 可强制运行，风险是卡顿期间力会保持）。
 
 锚点规则：重新接合时锚点 = 上一次目标；如果它和实际位置差 > 2 cm（多半碰到了东西），改取实际位置，并在 200 ms 内平滑过渡，目标不跳。
 
@@ -192,7 +194,7 @@ python3 tools/analysis/sweep_summary.py logs/sweep_XXXX
 - **大延迟（> 100 ms）先调低 kp 和 force_limit**（方案“时延引起的风险”）。
 
 ### 和整改后阶段 1 安全逻辑的配合
-- **卡顿**：Leader 两个周期间隔超过 `stall_ms`（50 ms）就力清零、强制松开离合，stderr 打印 `control loop stalled`。
+- **卡顿**：Leader 两个周期间隔超过 `stall_ms`（50 ms）就力清零、强制松开离合，stderr 打印 `控制循环卡顿 (stalled)`。
   恢复后必须**松开再按** B0。扫档脚本检查每次运行的卡顿次数：有卡顿的运行标为无效；用 Falcon 时会问要不要重做，
   重做的运行用新 tag（`..._redo1`），原数据保留。`DEVICE=mock` 默认一直按着 B0，卡顿后不会重新接合，只能整次重跑。
 - **看门狗**：恒定 netem 延迟下状态包仍然 1 kHz 连续到达，不会触发 `watchdog_ms`；出现 COMM_LOST 多半是丢包 / 抖动 / 断流。
@@ -256,10 +258,10 @@ SKIP_NETEM=1 DEVICE=mock DELAYS=100 RUNS=1 DURATION=20 \
 
 ```bash
 # 不需要 ROS / Falcon 的预演
-mock_follower --wall=true --wall_z=0.47
-leader_falcon --config=src/leader_falcon/config/leader_stage3_pf.conf --remote_ip=127.0.0.1 --spin_us=0 --device=mock --mock_axis=2
+build/leader/teleop_common/mock_follower --leader_ip=127.0.0.1 --wall=true --wall_z=0.47
+build/leader/leader_falcon --config=src/leader_falcon/config/leader_stage3_pf.conf --device=mock --mock_axis=2   # 另一个终端
 # 从端 Gazebo（启动 franka_robot_state_broadcaster 并回传外力）
-ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true
+ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true leader_ip:=<树莓派 IP>
 ```
 
 **符号检查（第一次使用、换 franka_ros2 版本、换真机后必做）**：接反会变成正反馈，把手柄推向障碍物。
@@ -272,43 +274,61 @@ ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true
 
 ---
 
-## 3c. 树莓派（主端）与电脑（从端）的连接
+## 3c. 树莓派（主端）+ 电脑（从端）：WSL、虚拟机、原生 Ubuntu 通用
 
 ```text
-Falcon --USB--> 树莓派 192.168.10.2 --网线 / 交换机--> 电脑 192.168.10.1（Gazebo / 桥接节点）
+Falcon --USB--> 树莓派 192.168.10.2 <--网线 / 交换机--> 电脑 192.168.10.1（WSL / 虚拟机 / Ubuntu）
 ```
 
-Falcon 另接自己的电源。下面的网卡名 `eth0`、`enp3s0` 用 `ip link` 查到的实际名称替换。
+由**电脑先连树莓派**，树莓派再把命令发回包的来源地址。所以 WSL 和虚拟机用默认 NAT 网络即可，不需要端口转发、
+镜像网络或桥接网卡。所有人用同一份代码和配置，只需要知道树莓派的 IP。
+
+### 第 1 步：编译（每台机器同一条命令，不需要 ROS）
 
 ```bash
-# 树莓派（Raspberry Pi OS Bookworm 或其他使用 NetworkManager 的系统）
+sudo apt update && sudo apt install build-essential cmake libusb-1.0-0-dev
+tools/setup/build_leader.sh                            # 会打印识别到的环境、位数和 IP
+DHD_ROOT=<DHD SDK 目录> tools/setup/build_leader.sh    # 只有接 Falcon 的机器需要
+```
+
+- 没装 Boost 会自动改用 POSIX 套接字；`spin_us` 按运行环境自动选择。
+- 树莓派型号不限，32 / 64 位系统都会自动选对应目录的 DHD 库。但 SDK 里必须有这一位数的 ARM 库，没有就只能用 mock。
+
+### 第 2 步：设置 IP
+
+树莓派（使用 NetworkManager 的系统，例如 Raspberry Pi OS Bookworm；网卡名用 `ip link` 查）：
+```bash
 sudo nmcli con add type ethernet ifname eth0 con-name lmt ipv4.method manual ipv4.addresses 192.168.10.2/24
 sudo nmcli con up lmt
-# 电脑（Ubuntu）
-sudo nmcli con add type ethernet ifname enp3s0 con-name lmt ipv4.method manual ipv4.addresses 192.168.10.1/24
-sudo nmcli con up lmt
-sudo ufw allow 50001:50002/udp      # 只在启用了 ufw 时需要
-# 树莓派上检查
-ping 192.168.10.1
 ```
 
-树莓派上编译（DHD SDK 必须有与系统位数一致的 ARM 库：`uname -m` 和 `getconf LONG_BIT`）：
-```bash
-sudo apt install build-essential cmake libboost-system-dev libusb-1.0-0-dev
-cmake -S src/leader_falcon -B build/leader -DDHD_ROOT=<DHD SDK 目录>
-cmake --build build/leader -j2
-```
+电脑：
+| 环境 | 在哪里设 192.168.10.1 / 255.255.255.0 |
+|---|---|
+| WSL | **Windows** 的以太网适配器（设置 → 网络和 Internet → 以太网 → IP 分配 → 手动）。WSL 里面不用设 |
+| 虚拟机（NAT） | **宿主机**的以太网适配器，虚拟机里面不用设 |
+| 原生 Ubuntu | 本机，命令同树莓派，IP 改为 192.168.10.1 |
 
-先用 mock 验证网络，再接 Falcon：
+然后在 WSL / 虚拟机 / Ubuntu 里检查：`ping 192.168.10.2`。
+
+### 第 3 步：先用 mock 验证，再接 Falcon 和 Gazebo
+
 ```bash
-# 电脑（只需要编译 leader_falcon，不需要 ROS）
-mock_follower --wall=true --wall_z=0.47
 # 树莓派
 build/leader/leader_falcon --config=src/leader_falcon/config/leader_stage3_pf.conf --device=mock --mock_axis=2
+# 电脑
+build/leader/teleop_common/mock_follower --leader_ip=192.168.10.2 --wall=true --wall_z=0.47
 ```
-看树莓派每秒的打印：`loop` 和 `rx` 应接近 1000 Hz，`loss` 接近 0，`stalls` 为 0。
+树莓派应打印“已连接电脑端”，之后每秒一行：`循环`和`收包`接近 1000 Hz，`丢包`接近 0，`卡顿`为 0。
 
-电脑端如果是虚拟机，网卡要用桥接模式；如果是 WSL2，要开镜像网络模式并放行 Windows 防火墙的 UDP 50001，否则树莓派的包进不来。
+通过后，电脑端换成 Gazebo：
+```bash
+ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true leader_ip:=192.168.10.2
+```
+
+- 一直停在 `WAIT_STATE`：电脑 ping 不通树莓派、`leader_ip` 写错，或 Gazebo 的控制器还没激活。
+- 同一时间只接受一台电脑；先连上的停发 0.5 s 后，另一台才能接入。
+- 阶段 1 / 2 的旧配置（`remote_ip` 写具体 IP）用法不变。
 
 ---
 
@@ -335,7 +355,7 @@ build/leader/leader_falcon --config=src/leader_falcon/config/leader_stage3_pf.co
 | Leader | `watchdog_ms` | 50 | 断流多久清零力 |
 | Leader | `stall_ms` | 50 | 控制周期间隔超过它视为卡顿：力清零、强制松开 |
 | Leader | `hw_watchdog_ms` / `require_hw_watchdog` | 20 / true | Falcon 硬件断力看门狗；不支持时默认拒绝运行 |
-| Leader / 桥接 / mock_follower | `spin_us` | 0 | 每周期忙等微秒数；虚拟机里保持 0。`leader_stage2_lan.conf`（PC B 实体机）里是 100 |
+| Leader / 桥接 / mock_follower | `spin_us` | 自动 | 每周期忙等微秒数。不写、`auto`（桥接节点用 -1）= WSL / 虚拟机 0，实体机和四核树莓派 100；也可写具体数字 |
 | udp_baseline | `spin_us` | 100 | 基线测量保留忙等；虚拟机里 `SPIN_US=0 run_baseline.sh ...` |
 | 控制器 | `translational_stiffness` / `translational_damping` | 300 / 50 | K (N/m) / D (N·s/m)，阻尼比约 0.65-0.85。上一组 150/12 欠阻尼（超调 23%）；旧默认 800 在 Gazebo 里振荡 |
 | 控制器 | `rotational_stiffness` / `rotational_damping` | 10 / 1.0 | 姿态误差现在用完整转角（以前 sin(θ/2) 只有一半刚度）；旋转阻尼不要太大（腕部惯量小） |
@@ -357,7 +377,7 @@ build/leader/leader_falcon --config=src/leader_falcon/config/leader_stage3_pf.co
 - **Boost 找不到 / Asio 编不过**：`-DTELEOP_UDP_BACKEND=POSIX`。
 - **bind() failed on port 5000x**：端口被之前没关掉的程序占着（现在不再允许两个进程共用同一 UDP 端口，以免静默抢包）。用 `ss -ulpn | grep 5000` 找到进程并关掉。
 - **新增益在 Gazebo 里振荡**：先退回 `translational_stiffness: 150`、`translational_damping: 35`（只加阻尼）；还不行再退回 150/12、5/0.6。
-- **cannot open haptic device: hardware force watchdog unavailable**：SDK 或 Falcon 不支持 `dhdSetWatchdog`。确认风险后可加 `--require_hw_watchdog=false`。
+- **无法打开触觉设备：硬件力看门狗不可用**：SDK 或 Falcon 不支持 `dhdSetWatchdog`。确认风险后可加 `--require_hw_watchdog=false`。
 - **Gazebo 实时因子 < 1**：会表现为额外的“时延”。实验时记录实时因子；对照组可以用 mock_follower。
 - **循环 overruns 偏多**：普通内核下偶尔几个正常；多的话关掉无关程序，或给 Leader `sudo nice -n -20`。
 - **扫档中途 `[sweep] Leader exited with code N`**：看该运行目录里的 `leader_console.log`。常见是端口被占（上一次的 Leader 或

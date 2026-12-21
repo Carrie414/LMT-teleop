@@ -25,6 +25,7 @@
 #include "teleop_common/async_logger.hpp"
 #include "teleop_common/log_rows.hpp"
 #include "teleop_common/net_stats.hpp"
+#include "teleop_common/platform.hpp"
 #include "teleop_common/protocol.hpp"
 #include "teleop_common/session_logs.hpp"
 #include "teleop_common/time_utils.hpp"
@@ -43,7 +44,7 @@ class BridgeNode : public rclcpp::Node {
     send_rate_hz_ = declare_parameter<double>("send_rate_hz", 1000.0);
     watchdog_s_ = declare_parameter<double>("watchdog_ms", 100.0) / 1e3;
     // 发送循环每周期最后 spin_us 微秒忙等。忙等持续占用一个核约 10%，虚拟机里会和 Gazebo 抢 CPU，默认关闭
-    spin_us_ = static_cast<int>(declare_parameter<int>("spin_us", 0));
+    spin_us_ = resolveSpinUs(static_cast<int>(declare_parameter<int>("spin_us", -1)));  // -1 = 按运行环境自动选
     frame_id_ = declare_parameter<std::string>("base_frame", "base");
     const auto target_topic = declare_parameter<std::string>("target_topic", "/teleop/target_pose");
     const auto pose_topic = declare_parameter<std::string>("ee_pose_topic", "/teleop/ee_pose");
@@ -52,7 +53,7 @@ class BridgeNode : public rclcpp::Node {
     wrench_timeout_s_ = declare_parameter<double>("wrench_timeout_ms", 50.0) / 1e3;
     wrench_sign_ = declare_parameter<double>("wrench_sign", -1.0);
     if (wrench_sign_ != 1.0 && wrench_sign_ != -1.0)
-      throw std::invalid_argument("wrench_sign must be 1.0 or -1.0");
+      throw std::invalid_argument("wrench_sign 只能是 1.0 或 -1.0");
     const bool log = declare_parameter<bool>("log", true);
     const auto log_dir = declare_parameter<std::string>("log_dir", "logs");
     auto tag = declare_parameter<std::string>("tag", "");
@@ -87,8 +88,16 @@ class BridgeNode : public rclcpp::Node {
           });
     }
 
-    rx_ = std::make_unique<UdpEndpoint>("0.0.0.0", static_cast<uint16_t>(cmd_port_), "", 0);
-    tx_ = std::make_unique<UdpEndpoint>("0.0.0.0", 0, leader_ip_, static_cast<uint16_t>(state_port_));
+    rx_ = std::make_shared<UdpEndpoint>("0.0.0.0", static_cast<uint16_t>(cmd_port_), "", 0);
+    if (leader_ip_.empty()) {
+      tx_ = std::make_shared<UdpEndpoint>("0.0.0.0", 0, "", static_cast<uint16_t>(state_port_));
+    } else {
+      // 指定了树莓派 IP：由本机先发包，收发共用 cmd_port 这一个端口。
+      // 本机在 WSL / 虚拟机 NAT 后面时，树莓派的命令包靠这条映射回来，不需要端口转发
+      if (!rx_->setRemote(leader_ip_, static_cast<uint16_t>(state_port_)))
+        throw std::invalid_argument("leader_ip 格式错误：" + leader_ip_);
+      tx_ = rx_;
+    }
 
     // 日志：<log_dir>/<tag>/session_<时间>/follower_{net,track}.csv，每个 Leader 会话（每次实验）一组
     if (log) {
@@ -103,7 +112,7 @@ class BridgeNode : public rclcpp::Node {
       sessions_ = std::make_unique<SessionDirs>(dir.string());
       net_log_ = std::make_unique<SessionLogger<NetLogRow>>(sessions_.get(), "follower_net.csv");
       trk_log_ = std::make_unique<SessionLogger<FollowerLogRow>>(sessions_.get(), "follower_track.csv");
-      RCLCPP_INFO(get_logger(), "logging to %s/session_*", dir.string().c_str());
+      RCLCPP_INFO(get_logger(), "日志目录：%s/session_*", dir.string().c_str());
     }
 
     running_ = true;
@@ -111,8 +120,8 @@ class BridgeNode : public rclcpp::Node {
     tx_thread_ = std::thread([this] { txLoop(); });
     stats_timer_ = create_wall_timer(1s, [this] { printStats(); });
 
-    RCLCPP_INFO(get_logger(), "UDP cmd :%d -> %s | state -> %s:%d @ %.0f Hz | watchdog %.0f ms",
-                cmd_port_, target_topic.c_str(), leader_ip_.empty() ? "<learned>" : leader_ip_.c_str(),
+    RCLCPP_INFO(get_logger(), "UDP 命令端口 %d -> %s | 状态 -> %s:%d，%.0f Hz | 看门狗 %.0f ms",
+                cmd_port_, target_topic.c_str(), leader_ip_.empty() ? "<自动识别>" : leader_ip_.c_str(),
                 state_port_, send_rate_hz_, watchdog_s_ * 1e3);
   }
 
@@ -153,10 +162,10 @@ class BridgeNode : public rclcpp::Node {
           cmd_rx_mono_ = monoNs();
         }
       }
-      if (new_session_.exchange(false)) RCLCPP_INFO(get_logger(), "new leader session (seq %u)", cp.h.seq);
+      if (new_session_.exchange(false)) RCLCPP_INFO(get_logger(), "新的 Leader 会话（序号 %u）", cp.h.seq);
       if (acc && !tx_->hasRemote()) {
         tx_->setRemote(rx_->lastSender(), static_cast<uint16_t>(state_port_));
-        RCLCPP_INFO(get_logger(), "leader detected at %s", rx_->lastSender().c_str());
+        RCLCPP_INFO(get_logger(), "已识别 Leader：%s", rx_->lastSender().c_str());
       }
       if (net_log_) net_log_->push(NetLogRow::make(t_rx, cp.h, acc, static_cast<size_t>(n)));
       if (acc && !(cp.flags & kCmdFlagNoTarget)) publishTarget(cp);
@@ -235,11 +244,11 @@ class BridgeNode : public rclcpp::Node {
 
   void printStats() {
     std::lock_guard<std::mutex> lk(cmd_mtx_);
-    const char* st = !have_cmd_ ? "NO_LEADER"
-                     : (last_status_ & kStatusWatchdog) ? "WATCHDOG"
-                     : (last_status_ & kStatusNoRobotState) ? "NO_ROBOT_STATE"
-                     : (cmd_.clutch ? "ENGAGED" : "RELEASED");
-    RCLCPP_INFO(get_logger(), "cmd rx %4llu Hz | loss %.2f%% ooo %llu bad %llu | %s",
+    const char* st = !have_cmd_ ? "等待 Leader"
+                     : (last_status_ & kStatusWatchdog) ? "命令超时"
+                     : (last_status_ & kStatusNoRobotState) ? "没有机器人状态"
+                     : (cmd_.clutch ? "跟随中" : "已松开");
+    RCLCPP_INFO(get_logger(), "命令 %4llu Hz | 丢包 %.2f%% 乱序 %llu 坏包 %llu | %s",
                 (unsigned long long)rx_window_, 100.0 * tracker_.lossRate(),
                 (unsigned long long)tracker_.outOfOrder(), (unsigned long long)bad_packets_.load(), st);
     rx_window_ = 0;
@@ -260,7 +269,7 @@ class BridgeNode : public rclcpp::Node {
   rclcpp::TimerBase::SharedPtr stats_timer_;
 
   // UDP
-  std::unique_ptr<UdpEndpoint> rx_, tx_;
+  std::shared_ptr<UdpEndpoint> rx_, tx_;  // 指定 leader_ip 时两者是同一个端点
   std::thread rx_thread_, tx_thread_;
   std::atomic<bool> running_{false};
 

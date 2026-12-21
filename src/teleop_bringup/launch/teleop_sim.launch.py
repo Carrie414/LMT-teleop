@@ -1,6 +1,7 @@
 """阶段 1/2 Follower 端一键启动：Gazebo fr3 + 笛卡尔阻抗控制器 + 桥接节点
 
     ros2 launch teleop_bringup teleop_sim.launch.py
+    ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true leader_ip:=192.168.10.2   # P-F + 树莓派
     ros2 launch teleop_bringup teleop_sim.launch.py tag:=delay_050ms_run1 log_dir:=$HOME/teleop_logs
 
 流程：
@@ -43,6 +44,7 @@ def generate_launch_description():
     controller_params = LaunchConfiguration('controller_params')
     tag = LaunchConfiguration('tag')
     log_dir = LaunchConfiguration('log_dir')
+    leader_ip = LaunchConfiguration('leader_ip')
     force_feedback = LaunchConfiguration('force_feedback')
 
     args = [
@@ -52,15 +54,17 @@ def generate_launch_description():
         # 不要用 joint_impedance_example_controller：它让关节 4、5 按余弦摆动，切换时机械臂正在动，
         # 激活位姿每次不同，还可能落在工作空间盒外（控制器会拒绝激活）。
         DeclareLaunchArgument('initial_controller', default_value='gravity_compensation_example_controller',
-                              description='controller started by the franka gazebo launch, replaced by ours'),
+                              description='Gazebo 启动时的初始控制器，之后切换成我们的控制器'),
         DeclareLaunchArgument('load_gripper', default_value='false'),
         DeclareLaunchArgument('switch_delay', default_value='10.0',
-                              description='seconds to wait for Gazebo + controller_manager before switching'),
+                              description='切换控制器前等待 Gazebo 和 controller_manager 的秒数'),
         DeclareLaunchArgument('start_bridge', default_value='true'),
         DeclareLaunchArgument('controller_params', default_value=controllers_yaml),
         DeclareLaunchArgument('force_feedback', default_value='false',
-                              description='P-F: spawn franka_robot_state_broadcaster and send f_ext to the Leader'),
-        DeclareLaunchArgument('tag', default_value='', description='log sub-folder name (match the Leader tag)'),
+                              description='P-F：启动 franka_robot_state_broadcaster 并把外力发给 Leader'),
+        DeclareLaunchArgument('leader_ip', default_value='',
+                              description='树莓派 IP；设置后由本机先连树莓派，WSL / 虚拟机也能用'),
+        DeclareLaunchArgument('tag', default_value='', description='日志子目录名（和 Leader 的 tag 对应）'),
         DeclareLaunchArgument('log_dir', default_value='logs'),
     ]
 
@@ -122,7 +126,8 @@ def generate_launch_description():
         executable='teleop_bridge',
         name='teleop_bridge',
         output='screen',
-        parameters=[bridge_yaml, {'tag': tag, 'log_dir': log_dir,
+        parameters=[bridge_yaml, {'tag': ParameterValue(tag, value_type=str), 'log_dir': log_dir,
+                                   'leader_ip': ParameterValue(leader_ip, value_type=str),
                                    'ee_wrench_topic': ParameterValue(wrench_topic, value_type=str)}],
         condition=IfCondition(start_bridge),
     )
