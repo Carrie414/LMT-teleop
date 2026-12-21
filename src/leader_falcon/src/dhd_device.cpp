@@ -31,20 +31,18 @@ class DhdDevice : public HapticDevice {
     dhdSetForce(0.0, 0.0, 0.0, static_cast<char>(id_));
     const std::string wd_err = enableDhdWatchdog(hw_watchdog_ms_, static_cast<char>(id_));
     if (hw_watchdog_ms_ <= 0) {
-      std::fprintf(stderr, "[leader] WARNING: hardware force watchdog disabled (hw_watchdog_ms <= 0)\n");
+      std::fprintf(stderr, "[leader] WARNING 警告：硬件力看门狗已关闭（hw_watchdog_ms <= 0）\n");
     } else if (!wd_err.empty()) {
       if (require_hw_watchdog_) {
-        err_ = "hardware force watchdog unavailable: " + wd_err +
-               ". If the program stalls, the Falcon keeps the last force. Set require_hw_watchdog=false "
-               "only if you accept that risk.";
+        err_ = "硬件力看门狗不可用：" + wd_err +
+               "。程序卡住时 Falcon 会保持最后的力。只有接受这个风险时才设 require_hw_watchdog=false。";
         dhdClose(static_cast<char>(id_));
         id_ = -1;
         return false;
       }
-      std::fprintf(stderr, "[leader] WARNING: hardware force watchdog unavailable (%s); continuing because "
-                           "require_hw_watchdog=false\n", wd_err.c_str());
+      std::fprintf(stderr, "[leader] WARNING 警告：硬件力看门狗不可用（%s）；因 require_hw_watchdog=false 继续运行\n", wd_err.c_str());
     } else {
-      std::printf("[leader] hardware force watchdog: %.1f ms\n", hw_watchdog_ms_);
+      std::printf("[leader] 硬件力看门狗：%.1f ms\n", hw_watchdog_ms_);
     }
     dhdEnableForce(DHD_ON, static_cast<char>(id_));
     return true;

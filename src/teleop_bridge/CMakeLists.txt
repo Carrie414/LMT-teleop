@@ -10,6 +10,7 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
 find_package(teleop_common REQUIRED)
 
 add_executable(teleop_bridge src/bridge_node.cpp)
@@ -19,7 +20,15 @@ target_link_libraries(teleop_bridge
   teleop_common::teleop_common)
 target_compile_options(teleop_bridge PRIVATE -Wall -Wextra)
 
-install(TARGETS teleop_bridge DESTINATION lib/${PROJECT_NAME})
+add_executable(udp_monitor src/udp_monitor.cpp)
+target_link_libraries(udp_monitor
+  rclcpp::rclcpp
+  ${geometry_msgs_TARGETS}
+  ${sensor_msgs_TARGETS}
+  teleop_common::teleop_common)
+target_compile_options(udp_monitor PRIVATE -Wall -Wextra)
+
+install(TARGETS teleop_bridge udp_monitor DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
 
 ament_package()

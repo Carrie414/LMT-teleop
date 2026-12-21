@@ -35,12 +35,12 @@ static bool softwareCheck() {
 }
 
 int main(int argc, char** argv) {
-  std::printf("[force_test] software saturation check (hard cap %.1f N):\n", kHardForceLimitN);
+  std::printf("[force_test] 软件限力检查（硬上限 %.1f N）：\n", kHardForceLimitN);
   if (!softwareCheck()) {
-    std::printf("[force_test] SOFTWARE CHECK FAILED - do not run force-producing programs!\n");
+    std::printf("[force_test] 软件检查失败，不要运行任何会出力的程序！\n");
     return 1;
   }
-  std::printf("[force_test] software check passed.\n");
+  std::printf("[force_test] 软件检查通过。\n");
 
   bool device_test = false;
   bool require_wd = true;
@@ -53,31 +53,30 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--no_require_hw_watchdog")) require_wd = false;
   }
   if (!device_test) {
-    std::printf("[force_test] run with --device_test [--kp=100] [--gain=1] [--hw_watchdog_ms=20] "
-                "to test on the Falcon.\n");
+    std::printf("[force_test] 加 --device_test [--kp=100] [--gain=1] [--hw_watchdog_ms=20] 在 Falcon 上测试。\n");
     return 0;
   }
 
   if (dhdOpen() < 0) {
-    std::printf("[force_test] cannot open device: %s\n", dhdErrorGetLastStr());
+    std::printf("[force_test] 无法打开设备：%s\n", dhdErrorGetLastStr());
     return 2;
   }
-  std::printf("[force_test] device: %s. Spring to center, kp=%.0f N/m, gain=%.1f. Press B0 to quit.\n",
+  std::printf("[force_test] 设备：%s。弹簧力拉向中心，kp=%.0f N/m，gain=%.1f。按 B0 退出。\n",
               dhdGetSystemName(), kp, gain);
   dhdSetForce(0, 0, 0);
   {
     const std::string wd_err = enableDhdWatchdog(wd_ms, -1);
     if (wd_ms > 0 && !wd_err.empty()) {
       if (require_wd) {
-        std::printf("[force_test] hardware force watchdog unavailable: %s\n"
-                    "[force_test] refusing to enable forces (use --no_require_hw_watchdog to accept the risk)\n",
+        std::printf("[force_test] 硬件力看门狗不可用：%s\n"
+                    "[force_test] 拒绝开启力输出（接受风险时加 --no_require_hw_watchdog）\n",
                     wd_err.c_str());
         dhdClose();
         return 3;
       }
-      std::printf("[force_test] WARNING: hardware force watchdog unavailable: %s\n", wd_err.c_str());
+      std::printf("[force_test] WARNING 警告：硬件力看门狗不可用：%s\n", wd_err.c_str());
     } else if (wd_ms > 0) {
-      std::printf("[force_test] hardware force watchdog: %.1f ms\n", wd_ms);
+      std::printf("[force_test] 硬件力看门狗：%.1f ms\n", wd_ms);
     }
   }
   dhdEnableForce(DHD_ON);
@@ -104,6 +103,6 @@ int main(int argc, char** argv) {
   }
   dhdSetForce(0, 0, 0);
   dhdClose();
-  std::printf("\n[force_test] done. max output force = %.2f N (must be <= %.1f)\n", max_out, kHardForceLimitN);
+  std::printf("\n[force_test] 完成。最大输出力 = %.2f N（必须 <= %.1f）\n", max_out, kHardForceLimitN);
   return max_out <= kHardForceLimitN + 1e-6 ? 0 : 1;
 }

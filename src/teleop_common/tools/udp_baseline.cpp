@@ -32,7 +32,7 @@ static int runEcho(const Config& cfg) {
   const int state_port = cfg.getInt("state_port", 50002);
   UdpEndpoint rx("0.0.0.0", static_cast<uint16_t>(cmd_port), "", 0);
   UdpEndpoint tx("0.0.0.0", 0, cfg.getString("leader_ip", ""), static_cast<uint16_t>(state_port));
-  std::printf("[baseline/echo] listening on :%d, echoing to <sender>:%d\n", cmd_port, state_port);
+  std::printf("[baseline/echo] 监听端口 %d，回发到 <来源 IP>:%d\n", cmd_port, state_port);
   SeqTracker tr;
   uint32_t seq = 0;
   uint64_t last = monoNs(), win = 0;
@@ -54,7 +54,7 @@ static int runEcho(const Config& cfg) {
       }
     }
     if (monoNs() - last >= 1'000'000'000ULL) {
-      std::printf("[baseline/echo] rx=%llu pkt/s loss=%.2f%% ooo=%llu\n", (unsigned long long)win,
+      std::printf("[baseline/echo] 收包=%llu 包/秒 丢包=%.2f%% 乱序=%llu\n", (unsigned long long)win,
                   100 * tr.lossRate(), (unsigned long long)tr.outOfOrder());
       std::fflush(stdout);
       win = 0;
@@ -113,7 +113,7 @@ static int runClient(const Config& cfg) {
     }
   });
 
-  std::printf("[baseline/client] %s:%d at %.0f Hz for %.0f s, log %s\n", remote.c_str(), cmd_port, rate,
+  std::printf("[baseline/client] %s:%d，%.0f Hz，持续 %.0f 秒，日志 %s\n", remote.c_str(), cmd_port, rate,
               duration, dir.string().c_str());
   RateLoop loop(rate, cfg.getInt("spin_us", 100));  // 基线测量默认保留 100 us 忙等，可用 --spin_us=0 关闭
   uint32_t seq = 0;
@@ -129,8 +129,8 @@ static int runClient(const Config& cfg) {
       double dt = (now - last) * 1e-9;
       uint64_t c = rx_count, b = rx_bytes;
       std::lock_guard<std::mutex> lk(mtx);
-      std::printf("[baseline/client] RTT mean=%.3f std=%.3f max=%.3f ms | rx %.0f pkt/s %.1f kbit/s | "
-                  "loss=%.2f%% | overruns=%llu\n",
+      std::printf("[baseline/client] RTT 平均=%.3f 标准差=%.3f 最大=%.3f ms | 收包 %.0f 包/秒 %.1f kbit/s | "
+                  "丢包=%.2f%% | 超时=%llu\n",
                   win_rtt.mean(), win_rtt.stddev(), win_rtt.max(), (c - last_rx) / dt,
                   (b - last_bytes) * 8 / dt / 1e3, 100 * tr.lossRate(),
                   (unsigned long long)loop.overruns());
@@ -147,8 +147,8 @@ static int runClient(const Config& cfg) {
   g_run = false;
   rx_thread.join();
   log.close();
-  std::printf("[baseline/client] SUMMARY sent=%u recv=%llu loss=%.3f%% RTT mean=%.3f std=%.3f min=%.3f "
-              "max=%.3f ms, one-way ~ %.3f ms, throughput rx=%.0f pkt/s\n",
+  std::printf("[baseline/client] 汇总：发送=%u 收到=%llu 丢包=%.3f%% RTT 平均=%.3f 标准差=%.3f 最小=%.3f "
+              "最大=%.3f ms，单向约 %.3f ms，收包速率=%.0f 包/秒\n",
               seq, (unsigned long long)rx_count.load(), 100 * tr.lossRate(), all_rtt.mean(),
               all_rtt.stddev(), all_rtt.min(), all_rtt.max(), all_rtt.mean() / 2, rx_count / T);
   return 0;
@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
   std::string role = cfg.getString("role", "");
   if (role == "echo") return runEcho(cfg);
   if (role == "client") return runClient(cfg);
-  std::fprintf(stderr, "usage: udp_baseline --role=echo|client [--remote_ip=..] [--rate_hz=1000] "
+  std::fprintf(stderr, "用法：udp_baseline --role=echo|client [--remote_ip=..] [--rate_hz=1000] "
                        "[--duration_s=10] [--tag=..] [--log_dir=logs]\n");
   return 2;
 }

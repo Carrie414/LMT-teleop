@@ -1,0 +1,31 @@
+from glob import glob
+
+from setuptools import setup
+
+package = 'tactile_explorer'
+setup(
+    name=package,
+    version='0.1.0',
+    packages=[package],
+    data_files=[
+        ('share/ament_index/resource_index/packages', ['resource/' + package]),
+        ('share/' + package, ['package.xml']),
+        ('share/' + package + '/config', glob('config/*.yaml')),
+        ('share/' + package + '/launch', glob('launch/*.py')),
+        ('share/' + package + '/rviz', glob('rviz/*.rviz')),
+    ],
+    install_requires=['setuptools'],
+    zip_safe=True,
+    maintainer='LMT team',
+    maintainer_email='todo@tum.de',
+    description='触觉探索：路径推荐、软硬判断、视觉定位、数字孪生显示和实验记录',
+    license='MIT',
+    entry_points={'console_scripts': [
+        'explorer = tactile_explorer.explorer_node:main',
+        'board_vision = tactile_explorer.vision_node:main',
+        'auto_operator = tactile_explorer.auto_operator:main',
+        'offline_sim = tactile_explorer.offline_sim:main',
+        'experiment = tactile_explorer.experiment:main',
+        'gazebo_board = tactile_explorer.gazebo_board:main',
+    ]},
+)

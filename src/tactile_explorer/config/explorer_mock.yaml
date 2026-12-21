@@ -1,0 +1,14 @@
+# 模拟从端（mock_follower）用的参数。板的位置和大小要与 mock_follower 的 board_* 一致（这里都是默认值）。
+explorer:
+  ros__parameters:
+    cell_size: 0.04                  # 格宽 (m)
+    board_origin: [0.5, 0.0, 0.40]   # 板面中心，基座系 (m)
+    board_yaw_deg: -90.0             # 操作者站在机器人身后：右边是右，远处是第 1 行
+    probe_offset: 0.0
+    press:                           # 力 N，长度 mm，刚度 N/mm
+      contact_force: 0.5
+      release_force: 0.25
+      target_force: 5.0
+      max_depth: 8.0
+      k_soft_max: 1.0
+      k_hard_min: 3.0

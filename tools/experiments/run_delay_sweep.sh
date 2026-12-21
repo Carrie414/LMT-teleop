@@ -140,7 +140,7 @@ EOF
   # shellcheck disable=SC2086
   "$LEADER_BIN" --config="$CONFIG" --device="$DEVICE" --log_dir="$OUT" --tag="$tag" \
     --duration_s="$DURATION" $EXTRA_ARGS 2>&1 | tee "$console" |
-    grep --line-buffered -E "^\[leader\] (t=|done|timing|logs|WARNING)|stalled|failed|error|cannot"
+    grep --line-buffered -E "^\[leader\] (t=|done|timing|logs|WARNING)|stalled|failed|error|cannot|警告|失败|错误|无法"
   local rc=${PIPESTATUS[0]}
 
   local stalls sessions engaged

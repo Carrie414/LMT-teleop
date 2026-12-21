@@ -73,12 +73,12 @@ std::unique_ptr<HapticDevice> makeHapticDevice(const Config& cfg) {
 #else
   if (dev == "falcon") {
     std::fprintf(stderr,
-                 "[leader] this binary was built WITHOUT the DHD SDK. Rebuild with -DDHD_ROOT=<path> "
-                 "or run with --device=mock\n");
+                 "[leader] 编译时没有找到 DHD SDK，不能使用 Falcon。请用 -DDHD_ROOT=<路径> 重新编译，"
+                 "或加 --device=mock 运行\n");
     return nullptr;
   }
 #endif
-  std::fprintf(stderr, "[leader] unknown device '%s' (falcon | mock)\n", dev.c_str());
+  std::fprintf(stderr, "[leader] 未知设备 '%s'（可选 falcon | mock）\n", dev.c_str());
   return nullptr;
 }
 

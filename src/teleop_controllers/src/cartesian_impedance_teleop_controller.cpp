@@ -45,7 +45,7 @@ CallbackReturn CartesianImpedanceTeleopController::on_init() {
     auto_declare<std::vector<double>>("workspace_min", {0.25, -0.40, 0.05});
     auto_declare<std::vector<double>>("workspace_max", {0.75, 0.40, 0.80});
   } catch (const std::exception& e) {
-    fprintf(stderr, "Exception thrown during init stage with message: %s\n", e.what());
+    fprintf(stderr, "初始化时出现异常：%s\n", e.what());
     return CallbackReturn::ERROR;
   }
   return CallbackReturn::SUCCESS;
@@ -70,13 +70,13 @@ CallbackReturn CartesianImpedanceTeleopController::on_configure(const rclcpp_lif
   auto wmin = node->get_parameter("workspace_min").as_double_array();
   auto wmax = node->get_parameter("workspace_max").as_double_array();
   if (wmin.size() != 3 || wmax.size() != 3) {
-    RCLCPP_ERROR(node->get_logger(), "workspace_min / workspace_max need 3 values");
+    RCLCPP_ERROR(node->get_logger(), "workspace_min / workspace_max 需要 3 个数");
     return CallbackReturn::ERROR;
   }
   ws_min_ = Eigen::Vector3d(wmin[0], wmin[1], wmin[2]);
   ws_max_ = Eigen::Vector3d(wmax[0], wmax[1], wmax[2]);
   if ((ws_min_.array() >= ws_max_.array()).any() || k_trans_ < 0 || k_rot_ < 0) {
-    RCLCPP_ERROR(node->get_logger(), "invalid workspace box or negative stiffness");
+    RCLCPP_ERROR(node->get_logger(), "工作空间盒无效，或刚度为负");
     return CallbackReturn::ERROR;
   }
   if (d_trans_ < 0) d_trans_ = 2.0 * std::sqrt(k_trans_);  // 方案：初始取临界阻尼 D = 2√K
@@ -102,7 +102,7 @@ CallbackReturn CartesianImpedanceTeleopController::on_configure(const rclcpp_lif
   twist_pub_ = std::make_unique<realtime_tools::RealtimePublisher<geometry_msgs::msg::TwistStamped>>(twist_pub_raw_);
 
   RCLCPP_INFO(node->get_logger(),
-              "configured: arm_id=%s K=(%.0f, %.0f) D=(%.1f, %.1f) k_null=%.1f vmax=%.2f m/s, target <- %s",
+              "配置完成：arm_id=%s K=(%.0f, %.0f) D=(%.1f, %.1f) k_null=%.1f vmax=%.2f m/s, 目标话题 %s",
               arm_id_.c_str(), k_trans_, k_rot_, d_trans_, d_rot_, k_null_, max_lin_vel_, target_topic_.c_str());
   return CallbackReturn::SUCCESS;
 }
@@ -124,7 +124,7 @@ CallbackReturn CartesianImpedanceTeleopController::on_activate(const rclcpp_life
   }
   for (int i = 0; i < kNumJoints; ++i) {
     if (pos_idx_[i] < 0 || vel_idx_[i] < 0) {
-      RCLCPP_ERROR(node->get_logger(), "joint state interfaces for joint %d not found", i + 1);
+      RCLCPP_ERROR(node->get_logger(), "找不到关节 %d 的状态接口", i + 1);
       return CallbackReturn::ERROR;
     }
   }
@@ -140,9 +140,9 @@ CallbackReturn CartesianImpedanceTeleopController::on_activate(const rclcpp_life
   const Eigen::Vector3d p0 = T.translation();
   if (!p0.allFinite() || (p0.array() < ws_min_.array()).any() || (p0.array() > ws_max_.array()).any()) {
     RCLCPP_ERROR(node->get_logger(),
-                 "refusing to activate: end effector at (%.3f %.3f %.3f) is outside the workspace box "
-                 "[%.2f %.2f %.2f]..[%.2f %.2f %.2f]. Move the arm inside the box first (e.g. use "
-                 "initial_controller:=gravity_compensation_example_controller so it stays at the ready pose).",
+                 "拒绝激活 (refusing to activate)：末端 (%.3f %.3f %.3f) 在工作空间盒外 "
+                 "[%.2f %.2f %.2f]..[%.2f %.2f %.2f]。请先把机械臂移到盒内（例如用 "
+                 "initial_controller:=gravity_compensation_example_controller 让它停在 ready 位姿）。",
                  p0.x(), p0.y(), p0.z(), ws_min_.x(), ws_min_.y(), ws_min_.z(), ws_max_.x(), ws_max_.y(),
                  ws_max_.z());
     robot_model_->release_interfaces();
@@ -159,7 +159,7 @@ CallbackReturn CartesianImpedanceTeleopController::on_activate(const rclcpp_life
   last_msg_.reset();
   cycle_ = 0;
 
-  RCLCPP_INFO(node->get_logger(), "activated at p=(%.3f %.3f %.3f) q=(%.3f %.3f %.3f %.3f)", position_d_.x(),
+  RCLCPP_INFO(node->get_logger(), "已激活，位姿 p=(%.3f %.3f %.3f) q=(%.3f %.3f %.3f %.3f)", position_d_.x(),
               position_d_.y(), position_d_.z(), orientation_d_.x(), orientation_d_.y(), orientation_d_.z(),
               orientation_d_.w());
   return CallbackReturn::SUCCESS;
@@ -262,7 +262,7 @@ controller_interface::return_type CartesianImpedanceTeleopController::update(con
     ++nan_count_;
     tau_d.setZero();
     RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
-                          "non-finite state or torque, commanding zero task torque (%llu times)",
+                          "状态或力矩出现非有限值，任务力矩置零（累计 %llu 次）",
                           static_cast<unsigned long long>(nan_count_));
   }
   tau_d = saturateTorqueRate(tau_d, tau_prev_);

@@ -1,0 +1,16 @@
+# Gazebo 参数。末端是法兰（直径约 63 mm），所以格子放大到 80 mm；要与 gazebo_board.py 一致。
+# 阈值是按弹簧刚度估的，先在 Gazebo 里各按几次软 / 硬格，再调整。
+explorer:
+  ros__parameters:
+    cell_size: 0.08
+    board_origin: [0.5, 0.0, 0.30]
+    board_yaw_deg: -90.0
+    probe_offset: 0.0
+    press:
+      contact_force: 1.5             # 外力估计有噪声，阈值比 mock 高
+      release_force: 0.8
+      target_force: 8.0
+      max_depth: 15.0
+      k_soft_max: 1.0
+      k_hard_min: 3.0
+      max_slip: 15.0

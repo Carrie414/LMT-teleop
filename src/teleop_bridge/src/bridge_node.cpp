@@ -8,11 +8,13 @@
 // 线程：UDP 接收线程、1 kHz 发送线程（RateLoop，比 ROS wall timer 抖动小）、ROS executor（订阅回调）
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -23,6 +25,7 @@
 #include "teleop_common/async_logger.hpp"
 #include "teleop_common/log_rows.hpp"
 #include "teleop_common/net_stats.hpp"
+#include "teleop_common/platform.hpp"
 #include "teleop_common/protocol.hpp"
 #include "teleop_common/session_logs.hpp"
 #include "teleop_common/time_utils.hpp"
@@ -41,12 +44,16 @@ class BridgeNode : public rclcpp::Node {
     send_rate_hz_ = declare_parameter<double>("send_rate_hz", 1000.0);
     watchdog_s_ = declare_parameter<double>("watchdog_ms", 100.0) / 1e3;
     // 发送循环每周期最后 spin_us 微秒忙等。忙等持续占用一个核约 10%，虚拟机里会和 Gazebo 抢 CPU，默认关闭
-    spin_us_ = static_cast<int>(declare_parameter<int>("spin_us", 0));
+    spin_us_ = resolveSpinUs(static_cast<int>(declare_parameter<int>("spin_us", -1)));  // -1 = 按运行环境自动选
     frame_id_ = declare_parameter<std::string>("base_frame", "base");
     const auto target_topic = declare_parameter<std::string>("target_topic", "/teleop/target_pose");
     const auto pose_topic = declare_parameter<std::string>("ee_pose_topic", "/teleop/ee_pose");
     const auto twist_topic = declare_parameter<std::string>("ee_twist_topic", "/teleop/ee_twist");
-    const auto wrench_topic = declare_parameter<std::string>("ee_wrench_topic", "");  // 阶段 3 再接
+    const auto wrench_topic = declare_parameter<std::string>("ee_wrench_topic", "");  // 空 = 不回传外力
+    wrench_timeout_s_ = declare_parameter<double>("wrench_timeout_ms", 50.0) / 1e3;
+    wrench_sign_ = declare_parameter<double>("wrench_sign", -1.0);
+    if (wrench_sign_ != 1.0 && wrench_sign_ != -1.0)
+      throw std::invalid_argument("wrench_sign 只能是 1.0 或 -1.0");
     const bool log = declare_parameter<bool>("log", true);
     const auto log_dir = declare_parameter<std::string>("log_dir", "logs");
     auto tag = declare_parameter<std::string>("tag", "");
@@ -69,16 +76,36 @@ class BridgeNode : public rclcpp::Node {
           std::lock_guard<std::mutex> lk(robot_mtx_);
           v_[0] = m->twist.linear.x; v_[1] = m->twist.linear.y; v_[2] = m->twist.linear.z;
         });
+    // 已统一符号的外力（环境作用在末端上，基座系），给探索节点用，避免每个节点各自处理符号
+    const auto wrench_out = declare_parameter<std::string>("ee_wrench_out_topic", "/teleop/ee_wrench");
     if (!wrench_topic.empty()) {
+      if (wrench_out == wrench_topic) throw std::invalid_argument("ee_wrench_out_topic 不能和 ee_wrench_topic 相同");
+      wrench_pub_ = create_publisher<geometry_msgs::msg::WrenchStamped>(wrench_out, qos);
       wrench_sub_ = create_subscription<geometry_msgs::msg::WrenchStamped>(
           wrench_topic, qos, [this](geometry_msgs::msg::WrenchStamped::ConstSharedPtr m) {
             std::lock_guard<std::mutex> lk(robot_mtx_);
-            f_[0] = m->wrench.force.x; f_[1] = m->wrench.force.y; f_[2] = m->wrench.force.z;
+            const auto& f = m->wrench.force;
+            if (!std::isfinite(f.x) || !std::isfinite(f.y) || !std::isfinite(f.z)) return;  // 等超时失效
+            // 协议约定：f_ext = 环境作用在末端上的力。来源相反时用 wrench_sign = -1 翻转
+            f_[0] = wrench_sign_ * f.x; f_[1] = wrench_sign_ * f.y; f_[2] = wrench_sign_ * f.z;
+            wrench_rx_mono_ = monoNs();
+            geometry_msgs::msg::WrenchStamped out;
+            out.header = m->header;
+            out.wrench.force.x = f_[0]; out.wrench.force.y = f_[1]; out.wrench.force.z = f_[2];
+            wrench_pub_->publish(out);
           });
     }
 
-    rx_ = std::make_unique<UdpEndpoint>("0.0.0.0", static_cast<uint16_t>(cmd_port_), "", 0);
-    tx_ = std::make_unique<UdpEndpoint>("0.0.0.0", 0, leader_ip_, static_cast<uint16_t>(state_port_));
+    rx_ = std::make_shared<UdpEndpoint>("0.0.0.0", static_cast<uint16_t>(cmd_port_), "", 0);
+    if (leader_ip_.empty()) {
+      tx_ = std::make_shared<UdpEndpoint>("0.0.0.0", 0, "", static_cast<uint16_t>(state_port_));
+    } else {
+      // 指定了树莓派 IP：由本机先发包，收发共用 cmd_port 这一个端口。
+      // 本机在 WSL / 虚拟机 NAT 后面时，树莓派的命令包靠这条映射回来，不需要端口转发
+      if (!rx_->setRemote(leader_ip_, static_cast<uint16_t>(state_port_)))
+        throw std::invalid_argument("leader_ip 格式错误：" + leader_ip_);
+      tx_ = rx_;
+    }
 
     // 日志：<log_dir>/<tag>/session_<时间>/follower_{net,track}.csv，每个 Leader 会话（每次实验）一组
     if (log) {
@@ -93,7 +120,7 @@ class BridgeNode : public rclcpp::Node {
       sessions_ = std::make_unique<SessionDirs>(dir.string());
       net_log_ = std::make_unique<SessionLogger<NetLogRow>>(sessions_.get(), "follower_net.csv");
       trk_log_ = std::make_unique<SessionLogger<FollowerLogRow>>(sessions_.get(), "follower_track.csv");
-      RCLCPP_INFO(get_logger(), "logging to %s/session_*", dir.string().c_str());
+      RCLCPP_INFO(get_logger(), "日志目录：%s/session_*", dir.string().c_str());
     }
 
     running_ = true;
@@ -101,8 +128,8 @@ class BridgeNode : public rclcpp::Node {
     tx_thread_ = std::thread([this] { txLoop(); });
     stats_timer_ = create_wall_timer(1s, [this] { printStats(); });
 
-    RCLCPP_INFO(get_logger(), "UDP cmd :%d -> %s | state -> %s:%d @ %.0f Hz | watchdog %.0f ms",
-                cmd_port_, target_topic.c_str(), leader_ip_.empty() ? "<learned>" : leader_ip_.c_str(),
+    RCLCPP_INFO(get_logger(), "UDP 命令端口 %d -> %s | 状态 -> %s:%d，%.0f Hz | 看门狗 %.0f ms",
+                cmd_port_, target_topic.c_str(), leader_ip_.empty() ? "<自动识别>" : leader_ip_.c_str(),
                 state_port_, send_rate_hz_, watchdog_s_ * 1e3);
   }
 
@@ -143,10 +170,10 @@ class BridgeNode : public rclcpp::Node {
           cmd_rx_mono_ = monoNs();
         }
       }
-      if (new_session_.exchange(false)) RCLCPP_INFO(get_logger(), "new leader session (seq %u)", cp.h.seq);
+      if (new_session_.exchange(false)) RCLCPP_INFO(get_logger(), "新的 Leader 会话（序号 %u）", cp.h.seq);
       if (acc && !tx_->hasRemote()) {
         tx_->setRemote(rx_->lastSender(), static_cast<uint16_t>(state_port_));
-        RCLCPP_INFO(get_logger(), "leader detected at %s", rx_->lastSender().c_str());
+        RCLCPP_INFO(get_logger(), "已识别 Leader：%s", rx_->lastSender().c_str());
       }
       if (net_log_) net_log_->push(NetLogRow::make(t_rx, cp.h, acc, static_cast<size_t>(n)));
       if (acc && !(cp.flags & kCmdFlagNoTarget)) publishTarget(cp);
@@ -192,7 +219,11 @@ class BridgeNode : public rclcpp::Node {
         std::copy(p_, p_ + 3, sp.p_actual);
         std::copy(q_, q_ + 4, sp.q_actual);
         std::copy(v_, v_ + 3, sp.v_actual);
-        std::copy(f_, f_ + 3, sp.f_ext);
+        // 力过期就发 0 且不置 kStatusForceValid，Leader 的 P-F 会清零并松开离合
+        if (wrench_rx_mono_ != 0 && ageSec(monoNs(), wrench_rx_mono_) <= wrench_timeout_s_) {
+          std::copy(f_, f_ + 3, sp.f_ext);
+          status |= kStatusForceValid;
+        }
       }
       if (!have_pose) status = (status & ~kStatusOk) | kStatusNoRobotState;
       sp.status = status;
@@ -221,11 +252,11 @@ class BridgeNode : public rclcpp::Node {
 
   void printStats() {
     std::lock_guard<std::mutex> lk(cmd_mtx_);
-    const char* st = !have_cmd_ ? "NO_LEADER"
-                     : (last_status_ & kStatusWatchdog) ? "WATCHDOG"
-                     : (last_status_ & kStatusNoRobotState) ? "NO_ROBOT_STATE"
-                     : (cmd_.clutch ? "ENGAGED" : "RELEASED");
-    RCLCPP_INFO(get_logger(), "cmd rx %4llu Hz | loss %.2f%% ooo %llu bad %llu | %s",
+    const char* st = !have_cmd_ ? "等待 Leader"
+                     : (last_status_ & kStatusWatchdog) ? "命令超时"
+                     : (last_status_ & kStatusNoRobotState) ? "没有机器人状态"
+                     : (cmd_.clutch ? "跟随中" : "已松开");
+    RCLCPP_INFO(get_logger(), "命令 %4llu Hz | 丢包 %.2f%% 乱序 %llu 坏包 %llu | %s",
                 (unsigned long long)rx_window_, 100.0 * tracker_.lossRate(),
                 (unsigned long long)tracker_.outOfOrder(), (unsigned long long)bad_packets_.load(), st);
     rx_window_ = 0;
@@ -235,6 +266,7 @@ class BridgeNode : public rclcpp::Node {
   int cmd_port_, state_port_;
   std::string leader_ip_, frame_id_;
   double send_rate_hz_, watchdog_s_;
+  double wrench_timeout_s_ = 0.05, wrench_sign_ = -1.0;
   int spin_us_ = 0;
 
   // ROS
@@ -242,10 +274,11 @@ class BridgeNode : public rclcpp::Node {
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_;
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr twist_sub_;
   rclcpp::Subscription<geometry_msgs::msg::WrenchStamped>::SharedPtr wrench_sub_;
+  rclcpp::Publisher<geometry_msgs::msg::WrenchStamped>::SharedPtr wrench_pub_;
   rclcpp::TimerBase::SharedPtr stats_timer_;
 
   // UDP
-  std::unique_ptr<UdpEndpoint> rx_, tx_;
+  std::shared_ptr<UdpEndpoint> rx_, tx_;  // 指定 leader_ip 时两者是同一个端点
   std::thread rx_thread_, tx_thread_;
   std::atomic<bool> running_{false};
 
@@ -262,6 +295,7 @@ class BridgeNode : public rclcpp::Node {
   // 最新机器人状态（订阅回调写，tx 线程读）
   std::mutex robot_mtx_;
   bool have_pose_ = false;
+  uint64_t wrench_rx_mono_ = 0;  // 最近一次有效外力的接收时刻，0 = 还没收到
   double p_[3] = {0, 0, 0}, q_[4] = {0, 0, 0, 1}, v_[3] = {0, 0, 0}, f_[3] = {0, 0, 0};
 
   std::unique_ptr<SessionDirs> sessions_;

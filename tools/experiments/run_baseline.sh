@@ -20,7 +20,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
-MODE=${1:?usage: run_baseline.sh local | lan <echo_host_ip>}
+MODE=${1:?用法：run_baseline.sh local | lan <echo_host_ip>}
 DURATION=${DURATION:-60}
 RATE=${RATE:-1000}
 OUT=${OUT:-logs/baseline}
@@ -31,7 +31,7 @@ SPIN_US=${SPIN_US:-}
 STAMP=$(date +%Y%m%d_%H%M%S)
 
 command -v "$BIN" >/dev/null 2>&1 || [[ -x "$BIN" ]] || {
-  echo "udp_baseline not found: $BIN (set BIN_DIR=...)" >&2; exit 1; }
+  echo "找不到 udp_baseline：$BIN（请设置 BIN_DIR=...）" >&2; exit 1; }
 
 PORT_ARGS=(--cmd_port="$CMD_PORT" --state_port="$STATE_PORT")
 CLIENT_ARGS=("${PORT_ARGS[@]}" --rate_hz="$RATE" --duration_s="$DURATION" --log_dir="$OUT")
@@ -48,20 +48,20 @@ case "$MODE" in
     sleep 0.3
     # 端口独占后，端口被占用时 echo 会立刻退出；以前它会静默和旧进程分包
     if ! kill -0 "$ECHO_PID" 2>/dev/null; then
-      echo "[baseline] echo side exited immediately (port $CMD_PORT in use?):" >&2
+      echo "[baseline] echo 端启动后立即退出（端口 $CMD_PORT 可能被占用）：" >&2
       cat "$ECHO_LOG" >&2
-      echo "[baseline] check: ss -ulpn | grep -E '$CMD_PORT|$STATE_PORT'" >&2
+      echo "[baseline] 检查命令：ss -ulpn | grep -E '$CMD_PORT|$STATE_PORT'" >&2
       exit 1
     fi
     "$BIN" --role=client --remote_ip=127.0.0.1 "${CLIENT_ARGS[@]}" --tag="$TAG"
     python3 "$REPO/tools/analysis/analyze_run.py" "$OUT/$TAG" --skip_s=1
     ;;
   lan)
-    HOST=${2:?echo host ip required}
+    HOST=${2:?需要 echo 端的 IP}
     TAG=${TAG:-lan_${RATE}hz_${STAMP}}
-    echo "[baseline] PC A must be running:  udp_baseline --role=echo --cmd_port=$CMD_PORT --state_port=$STATE_PORT"
+    echo "[baseline] PC A 上要先运行： udp_baseline --role=echo --cmd_port=$CMD_PORT --state_port=$STATE_PORT"
     "$BIN" --role=client --remote_ip="$HOST" "${CLIENT_ARGS[@]}" --tag="$TAG"
     python3 "$REPO/tools/analysis/analyze_run.py" "$OUT/$TAG" --skip_s=1
     ;;
-  *) echo "unknown mode $MODE" >&2; exit 2 ;;
+  *) echo "未知模式 $MODE" >&2; exit 2 ;;
 esac

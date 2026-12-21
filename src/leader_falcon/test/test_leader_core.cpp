@@ -1,6 +1,7 @@
 // LeaderCore 单元测试：离合状态机、映射、锚点、P-P 力、软启动、限力、看门狗
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 #include "leader_core.hpp"
 
@@ -218,6 +219,152 @@ static void testLoopStall() {
   NEAR(o.force.norm(), 0, 1e-9);
 }
 
+static LeaderParams pfParams() {
+  LeaderParams p = baseParams();
+  p.mode = 1;
+  p.pf_gain = 0.5;
+  p.pf_damping = 0;
+  p.pf_deadband = 0;
+  p.pf_filter_hz = 1000;
+  CHECK(p.validate().empty());
+  return p;
+}
+
+static LeaderInput pfInput(double t, Vec3 xm, bool btn, Vec3 ps, Vec3 f, bool f_valid = true) {
+  LeaderInput in = input(t, xm, btn, ps);
+  in.fs.f = f;
+  in.fs.f_valid = f_valid;
+  return in;
+}
+
+// P-F：方向、缩放、无 P-P 弹簧、阻尼、死区、限力
+static void testPfForce() {
+  const Vec3 p0(0.4, 0, 0.5);
+  {
+    LeaderCore c(pfParams());
+    c.step(pfInput(0, Vec3(), false, p0, Vec3()));
+    c.step(pfInput(0.01, Vec3(), true, p0, Vec3()));
+    // 自由空间：主从位置差 1 cm 也不出力（P-P 会出力）
+    auto o = c.step(pfInput(0.5, Vec3(0.01, 0, 0), true, p0, Vec3()));
+    CHECK(o.phase == LeaderPhase::Engaged);
+    NEAR(o.force.norm(), 0, 1e-12);
+    // 向下压到桌面：环境力向上 (+z) -> Falcon 力向上，阻止继续下压；x 轴按 R 翻转
+    o = c.step(pfInput(1.0, Vec3(0, 0, -0.01), true, p0, Vec3(2, 0, 6)));
+    NEAR((o.force - Vec3(-1, 0, 3)).norm(), 0, 1e-6);
+    // 很大的外力仍被限力
+    o = c.step(pfInput(1.5, Vec3(0, 0, -0.01), true, p0, Vec3(0, 0, 500)));
+    CHECK(o.force_saturated);
+    NEAR(o.force.norm(), kHardForceLimitN, 1e-9);
+  }
+  {
+    LeaderParams p = pfParams();
+    p.pf_damping = 2;
+    p.pf_deadband = 1;
+    LeaderCore c(p);
+    c.step(pfInput(0, Vec3(), false, p0, Vec3()));
+    c.step(pfInput(0.01, Vec3(), true, p0, Vec3()));
+    auto o = c.step(pfInput(0.5, Vec3(), true, p0, Vec3(0, 0, 0.9)));
+    NEAR(o.force.norm(), 0, 1e-9);  // 死区内
+    LeaderInput in = pfInput(1.0, Vec3(), true, p0, Vec3(0, 0, 5));
+    in.v_m = Vec3(0, 0, -0.1);
+    o = c.step(in);
+    NEAR(o.force.z, 0.5 * 4 + 2 * 0.1, 1e-6);  // 连续死区 + 阻尼（与速度反向）
+  }
+}
+
+static void testPfFilterAndSoftStart() {
+  LeaderParams p = pfParams();
+  p.pf_filter_hz = 30;
+  LeaderCore c(p);
+  const Vec3 p0(0.4, 0, 0.5);
+  c.step(pfInput(0, Vec3(), false, p0, Vec3()));
+  auto o = c.step(pfInput(0.001, Vec3(), false, p0, Vec3(0, 0, 10)));
+  const double expect = 10 * (1 - std::exp(-2 * M_PI * 30 * 0.001));
+  NEAR(o.f_env.z, expect, 1e-9);
+  NEAR(o.force.norm(), 0, 1e-12);  // 松开时不渲染外力
+  o = c.step(pfInput(1.0, Vec3(), true, p0, Vec3(0, 0, 10)));  // 已接触时接合：力从 0 开始
+  NEAR(o.force.norm(), 0, 1e-12);
+  o = c.step(pfInput(1.1, Vec3(), true, p0, Vec3(0, 0, 10)));
+  NEAR(o.force.z, 2.5, 1e-6);
+}
+
+// 力源失效 / NaN：立即清零并松开；恢复后要重新按 B0。P-P 不受影响
+static void testPfForceSourceLost() {
+  const Vec3 p0(0.4, 0, 0.5), f(0, 0, 6);
+  for (int nan_case = 0; nan_case < 2; ++nan_case) {
+    LeaderCore c(pfParams());
+    c.step(pfInput(0, Vec3(), false, p0, f));
+    c.step(pfInput(0.01, Vec3(), true, p0, f));
+    auto o = c.step(pfInput(0.5, Vec3(0, 0, -0.01), true, p0, f));
+    CHECK(o.force.z > 2.9);
+    const Vec3 held = o.p_target;
+    o = c.step(nan_case ? pfInput(0.501, Vec3(0, 0, -0.02), true, p0, Vec3(0, 0, NAN))
+                        : pfInput(0.501, Vec3(0, 0, -0.02), true, p0, f, false));
+    CHECK(o.force_source_lost && o.phase == LeaderPhase::Released && o.clutch == 0);
+    NEAR(o.force.norm(), 0, 1e-12);
+    NEAR((o.p_target - held).norm(), 0, 1e-12);
+    o = c.step(pfInput(0.6, Vec3(0, 0, -0.02), true, p0, f));
+    CHECK(o.phase == LeaderPhase::Released);
+    c.step(pfInput(0.7, Vec3(), false, p0, f));
+    o = c.step(pfInput(0.8, Vec3(), true, p0, f));
+    CHECK(o.phase == LeaderPhase::Engaged);
+    NEAR(o.force.norm(), 0, 1e-9);
+  }
+  LeaderCore pp(baseParams());
+  pp.step(pfInput(0, Vec3(), false, p0, f, false));
+  auto o = pp.step(pfInput(0.01, Vec3(), true, p0, f, false));
+  CHECK(o.phase == LeaderPhase::Engaged && !o.force_source_lost);
+}
+
+// 闭环仿真：手（质量-弹簧-阻尼）+ Leader + 单向时延 + 刚性墙。返回最后 3 s 手柄速度的均方根
+static double wallContactRms(bool tdpa, double delay_s, double gain) {
+  LeaderParams p = pfParams();
+  p.pf_gain = gain;
+  p.pf_filter_hz = 30;
+  p.tdpa = tdpa;
+  LeaderCore c(p);
+  const double dt = 1e-3, m = 0.25, b = 1.0, k_hand = 60, k_wall = 1500;
+  const int d = static_cast<int>(delay_s / dt);
+  std::vector<double> tq(d + 1, 0.5), fq(d + 1, 0.0);  // 目标 / 力 的延迟线
+  double x = 0, v = 0, sum = 0;
+  int n = 0;
+  for (int i = 0; i < 10000; ++i) {
+    const double t = i * dt, z = tq[i % (d + 1)];
+    const double f_env = z < 0.49 ? k_wall * (0.49 - z) : 0.0;
+    const double f_seen = fq[i % (d + 1)];
+    LeaderInput in = pfInput(t, Vec3(0, 0, x), t > 0.05, Vec3(0.4, 0, z), Vec3(0, 0, f_seen));
+    in.v_m = Vec3(0, 0, v);
+    auto o = c.step(in);
+    tq[i % (d + 1)] = o.send_command ? o.p_target.z : 0.5;
+    fq[i % (d + 1)] = f_env;
+    const double goal = t < 0.5 ? 0 : -0.02;
+    v += (o.force.z + k_hand * (goal - x) - b * v) / m * dt;
+    x += v * dt;
+    if (t > 7) { sum += v * v; ++n; }
+  }
+  return std::sqrt(sum / n);
+}
+
+static void testTdpa() {
+  const double off = wallContactRms(false, 0.05, 0.3), on = wallContactRms(true, 0.05, 0.3);
+  std::printf("单向时延 50 ms 接触刚性墙，手柄速度均方根：无 TDPA %.4f m/s，有 TDPA %.4f m/s\n", off, on);
+  CHECK(off > 0.02);        // 不开时持续振荡
+  CHECK(on < 0.5 * off);    // 打开后明显减弱
+  // 无源的自由运动：不注入阻尼，不影响手感
+  LeaderParams p = pfParams();
+  p.tdpa = true;
+  LeaderCore c(p);
+  const Vec3 p0(0.4, 0, 0.5);
+  c.step(pfInput(0, Vec3(), false, p0, Vec3()));
+  for (int i = 1; i < 1000; ++i) {
+    LeaderInput in = pfInput(i * 1e-3, Vec3(0.01 * std::sin(i * 0.01), 0, 0), true, p0, Vec3());
+    in.v_m = Vec3(0.1 * std::cos(i * 0.01), 0, 0);
+    auto o = c.step(in);
+    NEAR(o.force.norm(), 0, 1e-12);
+    NEAR(o.tdpa_damping, 0, 1e-12);
+  }
+}
+
 static void testValidate() {
   LeaderParams p;
   double bad[9] = {1, 1, 0, 0, 1, 0, 0, 0, 1};
@@ -225,7 +372,12 @@ static void testValidate() {
   CHECK(!p.validate().empty());
   LeaderParams q;
   q.mode = 1;
-  CHECK(!q.validate().empty());  // 阶段 1-2 只有 P-P
+  CHECK(q.validate().empty());
+  q.mode = 2;
+  CHECK(!q.validate().empty());
+  LeaderParams r;
+  r.pf_filter_hz = 0;
+  CHECK(!r.validate().empty());
 }
 
 int main() {
@@ -236,6 +388,10 @@ int main() {
   testWatchdog();
   testDeviceReadFailure();
   testLoopStall();
+  testPfForce();
+  testPfFilterAndSoftStart();
+  testPfForceSourceLost();
+  testTdpa();
   testValidate();
   if (failures) {
     std::printf("%d check(s) FAILED\n", failures);

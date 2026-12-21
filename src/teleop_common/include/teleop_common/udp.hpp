@@ -3,8 +3,11 @@
 // 默认后端：Boost.Asio（方案指定）。编译时 -DTELEOP_UDP_BACKEND=POSIX 可切到纯 POSIX socket，
 // 两者接口和行为一致，用于没有 Boost 的机器。
 //
-// 线程约定：一个 UdpEndpoint 只在一个线程里用。收发分开的程序（Leader、桥接节点）
-// 各用一个发送端点和一个接收端点，正好对应协议里“每个方向一个端口”。
+// 线程约定：同一个 UdpEndpoint 允许一个线程发送、另一个线程接收（操作系统的收发调用互相线程安全，
+// 目标地址由内部 mutex 保护），但不要让两个线程同时接收。
+//
+// 单端口模式（WSL / 虚拟机 NAT 用）：两端各只用一个端点收发，由电脑端先向树莓派发包。
+// NAT 会为这条连接保留映射，树莓派把包发回“来源地址 + 来源端口”就能到达 WSL / 虚拟机内部，不需要端口转发。
 #pragma once
 
 #include <cstddef>
@@ -36,6 +39,7 @@ class UdpEndpoint {
 
   bool hasRemote() const;
   std::string lastSender() const;
+  uint16_t lastSenderPort() const;  // 发送方端口；经过 NAT 时不等于对方程序绑定的端口
 
  private:
   struct Impl;

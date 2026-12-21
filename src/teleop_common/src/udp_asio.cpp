@@ -38,9 +38,9 @@ UdpEndpoint::UdpEndpoint(const std::string& bind_ip, uint16_t bind_port,
   boost::system::error_code bind_ec;
   impl_->socket.bind(local, bind_ec);
   if (bind_ec)
-    throw std::runtime_error("bind() failed on port " + std::to_string(bind_port) + ": " + bind_ec.message() +
-                             " (already in use? check for a leftover process: ss -ulpn | grep " +
-                             std::to_string(bind_port) + ")");
+    throw std::runtime_error("bind() failed：端口 " + std::to_string(bind_port) + "，" + bind_ec.message() +
+                             "。可能被占用，用此命令查找旧进程：ss -ulpn | grep " +
+                             std::to_string(bind_port));
   if (!remote_ip.empty()) {
     impl_->remote = udp::endpoint(asio::ip::make_address(remote_ip), remote_port);
     impl_->has_remote = true;
@@ -107,6 +107,11 @@ bool UdpEndpoint::hasRemote() const {
 std::string UdpEndpoint::lastSender() const {
   std::lock_guard<std::mutex> lk(impl_->mtx);
   return impl_->last_sender.address().to_string();
+}
+
+uint16_t UdpEndpoint::lastSenderPort() const {
+  std::lock_guard<std::mutex> lk(impl_->mtx);
+  return impl_->last_sender.port();
 }
 
 }  // namespace teleop

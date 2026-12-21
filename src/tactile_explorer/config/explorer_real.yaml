@@ -1,0 +1,23 @@
+# 真机参数。标 <<< 的必须实测后填写；press 部分用 experiment calibrate 的输出替换。
+explorer:
+  ros__parameters:
+    cell_size: 0.04                  # <<< 实体板格宽
+    board_origin: [0.5, 0.0, 0.10]   # <<< use_vision 为 false 时必须实测；为 true 时由视觉给出
+    board_yaw_deg: -90.0             # <<< 同上
+    probe_offset: 0.0                # <<< 末端坐标原点到探头尖端的距离 (m)
+    press:
+      contact_force: 1.0
+      release_force: 0.5
+      target_force: 5.0
+      max_depth: 8.0
+      k_soft_max: 1.0                # <<< 标定结果
+      k_hard_min: 3.0                # <<< 标定结果
+board_vision:
+  ros__parameters:
+    cell_size: 0.04                  # <<< 与上面一致
+    marker_size: 0.03                # <<< 标记黑框边长
+    marker_span: [0.26, 0.26]        # <<< 左右、上下标记中心距离
+    surface_offset: 0.0              # <<< 板面比标记平面高多少
+    extrinsics_file: camera_to_base.yaml
+    image_topic: /image_raw
+    camera_info_topic: /camera_info
