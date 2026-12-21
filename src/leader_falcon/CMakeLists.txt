@@ -102,6 +102,7 @@ if(HAVE_DHD)
     target_compile_definitions(falcon_force_test PRIVATE LEADER_DHD_HAS_WATCHDOG)
   endif()
   install(TARGETS falcon_force_test RUNTIME DESTINATION lib/${PROJECT_NAME})
+  install(TARGETS falcon_force_test RUNTIME DESTINATION bin)
 endif()
 
 # ---- 单元测试（不需要设备） ----

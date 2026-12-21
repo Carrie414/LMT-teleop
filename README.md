@@ -350,7 +350,7 @@ ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true leader_ip:=
 ### 编译（Ubuntu 24.04 + ROS 2 Jazzy；WSL、虚拟机相同）
 
 ```bash
-sudo apt install ros-jazzy-rviz2 python3-opencv python3-numpy python3-yaml
+sudo apt install build-essential cmake git usbutils libusb-1.0-0-dev python3-colcon-common-extensions ros-jazzy-rviz2 python3-opencv python3-numpy python3-yaml
 source /opt/ros/jazzy/setup.bash
 # 只用模拟板：不需要 franka_ros2
 colcon build --symlink-install --packages-up-to tactile_explorer leader_falcon --cmake-args -DDHD_ROOT=<DHD SDK 目录>
