@@ -1,6 +1,7 @@
 // udp_monitor.cpp —— 把从端的监视包（MonitorPacket）转成 ROS 2 话题
 //
 //   mock_follower / follower_panda --UDP:50003--> /teleop/ee_pose、/teleop/ee_twist、/teleop/ee_wrench、/joint_states
+//                                             --> /teleop/press（从端启用逐级加力时；字段顺序见 tactile_explorer/protocol.py）
 //
 // 只读，不参与控制。用 Gazebo 时不需要它（控制器和桥接节点已经发布同名话题）。
 #include <atomic>
@@ -15,6 +16,7 @@
 #include <geometry_msgs/msg/wrench_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 
 #include "teleop_common/protocol.hpp"
 #include "teleop_common/udp.hpp"
@@ -32,6 +34,7 @@ class UdpMonitor : public rclcpp::Node {
     pose_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>("/teleop/ee_pose", qos);
     twist_pub_ = create_publisher<geometry_msgs::msg::TwistStamped>("/teleop/ee_twist", qos);
     wrench_pub_ = create_publisher<geometry_msgs::msg::WrenchStamped>("/teleop/ee_wrench", qos);
+    press_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>("/teleop/press", qos);
     joint_pub_ = create_publisher<sensor_msgs::msg::JointState>("/joint_states", 10);
     rx_ = std::make_unique<UdpEndpoint>("0.0.0.0", static_cast<uint16_t>(port), "", 0);
     RCLCPP_INFO(get_logger(), "在端口 %d 等待从端的监视包", port);
@@ -73,6 +76,15 @@ class UdpMonitor : public rclcpp::Node {
         w.wrench.force.x = p.f_ext[0]; w.wrench.force.y = p.f_ext[1]; w.wrench.force.z = p.f_ext[2];
         wrench_pub_->publish(w);
       }
+      if (p.press_id > 0) {
+        std_msgs::msg::Float64MultiArray m;
+        m.data = {double(p.press_id), double(p.press_done_id), double(p.press_state), double(p.press_stop),
+                  double(p.press_levels), double(p.press_bounces), p.press_target, p.press_force, p.press_depth,
+                  p.press_peak, p.press_end_force, p.press_end_depth};
+        for (float v : p.press_level_force) m.data.push_back(v);
+        for (float v : p.press_level_depth) m.data.push_back(v);
+        press_pub_->publish(m);
+      }
       pose_pub_->publish(pose);
       geometry_msgs::msg::TwistStamped t;
       t.header = h;
@@ -94,6 +106,7 @@ class UdpMonitor : public rclcpp::Node {
   rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr twist_pub_;
   rclcpp::Publisher<geometry_msgs::msg::WrenchStamped>::SharedPtr wrench_pub_;
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr press_pub_;
   rclcpp::TimerBase::SharedPtr timer_;
   std::unique_ptr<UdpEndpoint> rx_;
   std::thread thread_;

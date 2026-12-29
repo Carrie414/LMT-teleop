@@ -53,6 +53,10 @@ if(TELEOP_COMMON_BUILD_TESTS)
   target_link_libraries(test_teleop_common teleop_common)
   enable_testing()
   add_test(NAME test_teleop_common COMMAND test_teleop_common)
+  add_executable(test_press_assist test/test_press_assist.cpp)
+  target_link_libraries(test_press_assist teleop_common)
+  target_compile_options(test_press_assist PRIVATE -Wall -Wextra)
+  add_test(NAME test_press_assist COMMAND test_press_assist)
 endif()
 
 # ---------------- 工具（纯 C++，两端都能用） ----------------

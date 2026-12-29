@@ -1,5 +1,7 @@
-"""不依赖 ROS 的单元测试：cd src/tactile_explorer && python3 -m pytest test"""
-import json
+"""不依赖 ROS 的单元测试：cd src/tactile_explorer && python3 -m pytest test
+
+这里是几何、标定、旧规则（A0–A2 对照）和旧按压方法；新规则见 test_rules.py。
+"""
 import math
 
 import numpy as np
@@ -11,7 +13,7 @@ from tactile_explorer.maps import load_board, random_board, verify
 from tactile_explorer.offline_sim import DEFAULT_STIFFNESS, run_once
 from tactile_explorer.planner import Action, Cell, Planner
 from tactile_explorer.press import Phase, PressDetector, PressParams
-from tactile_explorer.recorder import Recorder
+from tactile_explorer.route_planner import RoutePlanner
 from tactile_explorer.session import Session
 
 
@@ -130,64 +132,23 @@ def test_params_validation():
         PressParams.from_dict({'typo': 1})
 
 
-# ---------------- 完整探索 ----------------
-def make_session(board, policy='A0'):
-    return Session(Planner(board.start, board.goal, policy), PressDetector(PressParams()), 40.0)
+# ---------------- 旧按压方法接新规则（Gazebo 和真机接入逐级加力之前） ----------------
+def make_session(board):
+    return Session(RoutePlanner(board.start, board.goal), PressDetector(PressParams()), 40.0)
 
 
-def drive(session, board, k_of, limit=80):
-    """自动操作者：严格按建议移动和按压。"""
-    t = 0.0
-    for _ in range(limit):
-        if session.finished:
-            return
-        x, y = session.cell_center(session.advice.cell)
-        if session.advice.action is Action.MOVE:
-            for _ in range(100):
-                session.update(t, x, y, 20.0, 0.0)
-                t += 0.005
-        else:
-            for s in press_stream(k_of(session.advice.cell), x=x, y=y, t0=t, speed=10):
-                session.update(*s)
-                t = s[0] + 0.005
-    raise AssertionError('没有在限定步数内结束')
-
-
-@pytest.mark.parametrize('policy,presses', [('A0', 15), ('A1', 11), ('A2', 15)])
-def test_full_session(tmp_path, policy, presses):
-    board = load_board(2, 2, True)
-    s = make_session(board, policy)
-    drive(s, board, lambda c: 0.4 if board.is_soft(c) else 8.0)
-    assert s.advice.action is Action.DONE and len(s.presses) == presses
-    rec = Recorder(tmp_path, 'x')
-    for p in s.presses:
-        rec.press(p)
-    result = rec.finish(s, {'note': '中文'}, board)
-    assert result['correct'] and result['false_pass'] == [] and result['off_advice_presses'] == 0
-    assert json.loads((rec.dir / 'result.json').read_text(encoding='utf-8'))['total_presses'] == presses
-
-
-def test_repress_then_pending():
+def test_stream_source_still_works():
     board = load_board(2)
-    s = make_session(board)
-    first = s.advice.cell
-    x, y = s.cell_center(first)
-    for smp in press_stream(1.7, x=x, y=y):
-        s.update(*smp)
-    assert s.advice.cell == first and '复按' in s.advice_text()
-    for smp in press_stream(1.7, x=x, y=y, t0=5):
-        s.update(*smp)
-    assert s.planner.cells[first] is Cell.PENDING and len(s.presses) == 2 and s.advice.cell != first
-
-
-def test_off_advice_press_is_recorded():
-    board = load_board(2)
-    s = make_session(board)
-    x, y = s.cell_center((4, 4))
-    for smp in press_stream(8.0, x=x, y=y, speed=5):
-        s.update(*smp)
-    assert not s.presses[0].followed and s.planner.position == (0, 0)
-    assert s.planner.cells[(4, 4)] is Cell.HARD
+    s, t = make_session(board), 0.0
+    for _ in range(30):
+        if not s.target:
+            break
+        cell = s.target
+        x, y = s.cell_center(cell)
+        for smp in press_stream(0.4 if board.is_soft(cell) else 8.0, x=x, y=y, t0=t, speed=10):
+            s.update(*smp)
+            t = smp[0] + 0.005
+    assert s.route and len(s.presses) == 10
 
 
 def test_cell_mapping():

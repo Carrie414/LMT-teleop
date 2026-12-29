@@ -8,6 +8,10 @@
 //       可选一面虚拟墙（z < wall_z 时产生向上的接触力），用来体验 P-P 的“摸到东西”。
 //       或 --board_map=…：5×5 软硬实验板（见 board_sim.hpp），配合 tactile_explorer 跑完整探索流程。
 //       目标处理与真控制器一致：工作空间盒裁剪 + 限速；看门狗超时保持最后目标。
+//       有实验板时默认启用逐级加力（press_assist.hpp）；--assist=false 恢复为手直接控制下压。
+//
+// --sim_noise_mm / --sim_noise_n / --sim_bias_n / --sim_c0：给位姿和外力读数加噪声、零偏和系统变形 (mm/N)，
+//       用来检查刚度测量在接近真机的读数下是否仍然可靠。默认全为 0。
 //
 // --emu_delay_ms=D：在 mock_follower 内部模拟单向 D ms 的网络延迟（两个方向各 D ms）。
 //       只用于单机预演和测试工具链；阶段 2 的正式数据要用 tc netem 在真实网络上做。
@@ -28,6 +32,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <thread>
 
 #include "teleop_common/async_logger.hpp"
@@ -36,6 +41,7 @@
 #include "teleop_common/log_rows.hpp"
 #include "teleop_common/net_stats.hpp"
 #include "teleop_common/platform.hpp"
+#include "teleop_common/press_assist.hpp"
 #include "teleop_common/protocol.hpp"
 #include "teleop_common/session_logs.hpp"
 #include "teleop_common/time_utils.hpp"
@@ -96,10 +102,13 @@ int main(int argc, char** argv) {
   Vec3 raw_target = p;  // 收到的目标
 
   std::unique_ptr<BoardSim> board;
+  std::unique_ptr<PressAssist> assist;
   std::unique_ptr<UdpEndpoint> monitor;
   const std::string monitor_ip = cfg.getString("monitor_ip", "");
   try {
     board = std::make_unique<BoardSim>(cfg);
+    assist = std::make_unique<PressAssist>(
+        PressAssistParams::fromConfig(cfg, board->surfaceZ(), board->enabled(), vmax), p);
     if (!monitor_ip.empty())
       monitor = std::make_unique<UdpEndpoint>("0.0.0.0", 0, monitor_ip,
                                               static_cast<uint16_t>(cfg.getInt("monitor_port", 50003)));
@@ -107,6 +116,11 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[mock_follower] %s\n", e.what());
     return 2;
   }
+  const double noise_z = cfg.getDouble("sim_noise_mm", 0.0) * 1e-3, noise_f = cfg.getDouble("sim_noise_n", 0.0);
+  const double bias_f = cfg.getDouble("sim_bias_n", 0.0), sim_c0 = cfg.getDouble("sim_c0", 0.0) * 1e-3;
+  std::mt19937 rng(static_cast<unsigned>(cfg.getInt("sim_seed", 1)));
+  std::normal_distribution<double> gauss(0.0, 1.0);
+  Vec3 f_meas, p_meas = p;  // 上一周期的读数，和真机一样有一个周期的滞后
   uint32_t monitor_seq = 0;
   uint64_t last_monitor = 0;
 
@@ -206,6 +220,7 @@ int main(int argc, char** argv) {
     Vec3 clipped(clampd(raw_target.x, lo[0], hi[0]), clampd(raw_target.y, lo[1], hi[1]),
                  clampd(raw_target.z, lo[2], hi[2]));
     if ((clipped - raw_target).norm() > 1e-9) status |= kStatusTargetClipped;
+    clipped = assist->update(dt, clipped, cp.clutch != 0, fresh, force_valid, p_meas, f_meas.z);
     // 限速
     Vec3 step = clipped - target;
     double maxstep = vmax * dt;
@@ -222,16 +237,20 @@ int main(int argc, char** argv) {
     Vec3 acc = ((target - p) * K - v * D + f_contact) / mass;
     v += acc * dt;
     p += v * dt;
+    f_meas = f_contact;
+    if (board->enabled()) f_meas.z += bias_f + noise_f * gauss(rng);
+    p_meas = p;
+    p_meas.z += -f_contact.z * sim_c0 + noise_z * gauss(rng);
 
     StatePacket sp{};
     uint32_t echo_delay_us = have ? static_cast<uint32_t>(ageSec(monoNs(), rx_mono) * 1e6) : 0;
     fillHeader(sp.h, PacketType::State, ++seq, wallNs(), have ? cp.h.seq : 0,
                have ? cp.h.t_send_ns : 0, echo_delay_us);
-    p.to(sp.p_actual);
+    p_meas.to(sp.p_actual);
     std::copy(q_actual, q_actual + 4, sp.q_actual);
     v.to(sp.v_actual);
     // 外力估计的符号约定与 Franka 一致：表示环境作用在末端上的力
-    f_contact.to(sp.f_ext);
+    f_meas.to(sp.f_ext);
     sp.status = status;
     out_queue.push_back({now + emu_delay_ns, sp});
     while (!out_queue.empty() && out_queue.front().first <= monoNs()) {
@@ -243,11 +262,12 @@ int main(int argc, char** argv) {
       last_monitor = now;
       MonitorPacket mp{};
       fillHeader(mp.h, PacketType::Monitor, ++monitor_seq, wallNs(), 0, 0, 0);
-      p.to(mp.p_actual);
+      p_meas.to(mp.p_actual);
       std::copy(q_actual, q_actual + 4, mp.q_actual);
       v.to(mp.v_actual);
-      f_contact.to(mp.f_ext);
+      f_meas.to(mp.f_ext);
       mp.status = status;
+      fillPress(mp, assist->report());
       monitor->send(&mp, sizeof(mp));
     }
 
@@ -257,9 +277,9 @@ int main(int argc, char** argv) {
       r.cmd_seq = cp.h.seq;
       r.clutch = cp.clutch;
       raw_target.to(r.p_target);
-      p.to(r.p_actual);
+      p_meas.to(r.p_actual);
       v.to(r.v_actual);
-      f_contact.to(r.f_ext);
+      f_meas.to(r.f_ext);
       r.status = status;
       trk_log.push(r);
     }

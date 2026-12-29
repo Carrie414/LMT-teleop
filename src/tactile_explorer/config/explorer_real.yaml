@@ -1,10 +1,11 @@
-# 真机参数。标 <<< 的必须实测后填写；press 部分用 experiment calibrate 的输出替换。
+# 真机参数。标 <<< 的必须实测后填写；press 部分的 k_soft_max、k_hard_min、c0 用 experiment calibrate 的输出替换。
 explorer:
   ros__parameters:
     cell_size: 0.04                  # <<< 实体板格宽
     board_origin: [0.5, 0.0, 0.10]   # <<< use_vision 为 false 时必须实测；为 true 时由视觉给出
     board_yaw_deg: -90.0             # <<< 同上
     probe_offset: 0.0                # <<< 末端坐标原点到探头尖端的距离 (m)
+    press_source: stream             # 从端还没有接入逐级加力（第 5 步），暂用旧的按压判断
     press:
       contact_force: 1.0
       release_force: 0.5
@@ -12,6 +13,7 @@ explorer:
       max_depth: 8.0
       k_soft_max: 1.0                # <<< 标定结果
       k_hard_min: 3.0                # <<< 标定结果
+      c0: 0.0                        # <<< 标定结果：系统自身柔度 (mm/N)
 board_vision:
   ros__parameters:
     cell_size: 0.04                  # <<< 与上面一致

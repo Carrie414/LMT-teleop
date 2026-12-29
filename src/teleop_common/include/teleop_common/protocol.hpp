@@ -18,7 +18,7 @@
 namespace teleop {
 
 constexpr uint32_t kMagic = 0x4C4D5431;  // "LMT1"
-constexpr uint16_t kProtocolVersion = 1;
+constexpr uint16_t kProtocolVersion = 2;  // 2：监视包加入逐级加力的过程和结果（2026-12-30）
 
 enum class PacketType : uint8_t { Command = 1, State = 2, Monitor = 3 };
 
@@ -87,13 +87,28 @@ struct MonitorPacket {
   double joints[7];      // 关节角 (rad)，joints_valid = 1 时有效
   uint32_t joints_valid;
   uint32_t status;       // StatusBits
+  // 逐级加力（press_assist.hpp）。press_id 一直为 0 表示从端没有启用这个模块
+  uint32_t press_id;      // 第几次接触
+  uint32_t press_done_id; // == press_id 时，这次按压已结束并抬起，下面的结果有效
+  uint8_t press_state;    // PressState
+  uint8_t press_stop;     // PressStop
+  uint8_t press_levels;   // 已测完的级数
+  uint8_t press_bounces;  // 弹跳次数（超过 255 记 255）
+  float press_target;     // 当前一级的目标力 (N)
+  float press_force;      // 扣除零点后的法向力 (N)
+  float press_depth;      // 从零点起的压入 (mm)
+  float press_peak;       // 最大力 (N)
+  float press_end_force;  // 停止时的力 (N) 和深度 (mm)
+  float press_end_depth;
+  float press_level_force[5];  // 每级的平均力 (N) 和深度 (mm)，第 0 级是零点
+  float press_level_depth[5];
 };
 
 #pragma pack(pop)
 
 static_assert(sizeof(PacketHeader) == 36, "PacketHeader size changed: bump kProtocolVersion");
 static_assert(sizeof(CommandPacket) == 36 + 4 + 80, "CommandPacket size changed: bump kProtocolVersion");
-static_assert(sizeof(MonitorPacket) == 36 + 104 + 56 + 8, "MonitorPacket size changed: bump kProtocolVersion");
+static_assert(sizeof(MonitorPacket) == 36 + 104 + 56 + 8 + 76, "MonitorPacket size changed: bump kProtocolVersion");
 static_assert(sizeof(StatePacket) == 36 + 104 + 4, "StatePacket size changed: bump kProtocolVersion");
 static_assert(offsetof(PacketHeader, t_send_ns) == 12 && offsetof(PacketHeader, echo_t_ns) == 24,
               "PacketHeader layout changed");

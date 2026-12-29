@@ -1,7 +1,10 @@
-"""离线策略比较（方案第 3 节）。
+"""离线策略比较。
 
-  python3 -m tactile_explorer.offline_sim                       # 504 次：2 地图 × 4 方向 × 3 策略 × (1 + 20)
-  python3 -m tactile_explorer.offline_sim --random_maps 300     # 另加随机可解地图（无噪声），检查结论能否推广
+  FAST       现在使用的“最快路线”规则（route_planner.py），到达终点即完成
+  A0 A1 A2   旧规则（planner.py），只能按相邻格，要求验证最短；保留作对照
+
+  python3 -m tactile_explorer.offline_sim                       # 672 次：2 地图 × 4 方向 × 4 规则 × (1 + 20)
+  python3 -m tactile_explorer.offline_sim --random_maps 1000 --n_soft 8   # 另加随机地图（无噪声）
 
 噪声：每次按压从标定范围（对数正态）里采样刚度，按“地图、种子、格子、复按序号”配对，
 所以同一条件下不同策略按同一格得到相同读数，差异只来自策略。
@@ -15,10 +18,13 @@ import statistics
 import zlib
 from pathlib import Path
 
-from .calibration import compute_thresholds, read_presses
+from .calibration import compute_thresholds, read_c0, read_presses
 from .maps import MAPS, load_board, random_board, verify
 from .planner import Action, Cell, FINISHED, POLICIES, Planner
 from .press import PressParams, classify
+from .route_planner import RoutePlanner
+
+RULES = POLICIES + ('FAST',)
 
 # 假设值：类别 -> (刚度中位数 N/mm, 对数标准差)
 DEFAULT_STIFFNESS = {'hard': (8.0, 0.35), 'soft': (0.4, 0.35), 'soft_edge': (0.7, 0.35)}
@@ -36,8 +42,47 @@ def sample_stiffness(model, label, key):
     return median * math.exp(random.Random(zlib.crc32(repr(key).encode())).gauss(0, sigma))
 
 
+def read_cell(board, cell, seed, model, params):
+    """模拟按一格，不确定时复测一次。返回 (判断, 按压次数)。"""
+    label = label_of(board, cell)
+    for attempt in (1, 2):
+        if seed is None:
+            verdict = Cell.HARD if label == 'hard' else Cell.SOFT
+        else:
+            verdict = classify(sample_stiffness(model, label, (board.name, seed, cell, attempt)), params)
+        if verdict is not Cell.UNKNOWN:
+            break
+    return verdict, attempt
+
+
+def run_fast(board, seed, model, params):
+    """最快路线规则，每次都按首选。correct = 路线上没有误判的软格。"""
+    planner, probe, presses, travel = RoutePlanner(board.start, board.goal), board.start, 0, 0.0
+    while True:
+        path = planner.hard_path()
+        options = [] if path else planner.options(probe, limit=1)
+        if not options:
+            break
+        cell = options[0].cell
+        travel += math.dist(cell, probe)
+        probe = cell
+        again = planner.cells[cell] is Cell.PENDING
+        verdict, n = read_cell(board, cell, seed, model, params)
+        presses += n
+        planner.cells[cell] = Cell.PENDING if verdict is Cell.UNKNOWN else verdict
+        if again and verdict is Cell.UNKNOWN:
+            planner.exhausted.add(cell)
+    _, false_pass, false_block = verify(board, planner.cells, ())
+    return dict(board=board.name, policy='FAST', seed='' if seed is None else seed,
+                outcome='done' if path else 'no_path',
+                correct=int(bool(path) and not any(board.is_soft(c) for c in path)), false_pass=len(false_pass),
+                false_block=len(false_block), presses=presses, moves=round(travel, 2), backtracks=0)
+
+
 def run_once(board, policy, seed, model, params):
     """seed = None 表示无噪声。"""
+    if policy == 'FAST':
+        return run_fast(board, seed, model, params)
     planner = Planner(board.start, board.goal, policy)
     presses = moves = backtracks = 0
     backtracking = False
@@ -52,16 +97,8 @@ def run_once(board, policy, seed, model, params):
             backtracking = True
             continue
         backtracking = False
-        label = label_of(board, advice.cell)
-        for attempt in (1, 2):
-            presses += 1
-            if seed is None:
-                verdict = Cell.HARD if label == 'hard' else Cell.SOFT
-            else:
-                verdict = classify(sample_stiffness(model, label, (board.name, seed, advice.cell, attempt)),
-                                   params)
-            if verdict is not Cell.UNKNOWN:
-                break
+        verdict, n = read_cell(board, advice.cell, seed, model, params)
+        presses += n
         if verdict is Cell.HARD:
             moves += 1
         planner.record(advice.cell, Cell.PENDING if verdict is Cell.UNKNOWN else verdict)
@@ -75,7 +112,7 @@ def summarize(rows):
     """每种策略的汇总，以及相对 A0 的配对差异。"""
     base = {(r['board'], r['seed']): r['presses'] for r in rows if r['policy'] == 'A0'}
     out = []
-    for policy in POLICIES:
+    for policy in RULES:
         mine = [r for r in rows if r['policy'] == policy]
         if not mine:
             continue
@@ -100,7 +137,8 @@ def print_summary(title, rows):
 
 
 def model_from_calibration(path):
-    rows = read_presses(path)
+    c0 = read_c0(path) or 0.0
+    rows = read_presses(path, c0)
     soft_max, hard_min = compute_thresholds(rows)
     model = {}
     for label in DEFAULT_STIFFNESS:
@@ -116,6 +154,7 @@ def main(argv=None):
                                  epilog=f'默认刚度假设（中位数 N/mm，对数标准差）：{DEFAULT_STIFFNESS}')
     ap.add_argument('--seeds', type=int, default=20, help='噪声种子数')
     ap.add_argument('--random_maps', type=int, default=0, help='额外的随机可解地图数量（无噪声）')
+    ap.add_argument('--n_soft', type=int, default=8, help='随机地图的软格数')
     ap.add_argument('--calibration', help='标定 CSV；不给则使用假设值')
     ap.add_argument('--out', default='logs/offline', help='输出目录')
     args = ap.parse_args(argv)
@@ -127,14 +166,14 @@ def main(argv=None):
         print('注意：没有给标定数据，噪声使用假设的刚度分布，结果只用于开发')
 
     rows = [run_once(load_board(m, k), policy, seed, model, params)
-            for m in MAPS for k in range(4) for seed in [None, *range(args.seeds)] for policy in POLICIES]
+            for m in MAPS for k in range(4) for seed in [None, *range(args.seeds)] for policy in RULES]
     print(f'固定地图共 {len(rows)} 次')
     print_summary('无噪声', [r for r in rows if r['seed'] == ''])
     print_summary('有噪声', [r for r in rows if r['seed'] != ''])
     if args.random_maps:
-        extra = [run_once(random_board(i), p, None, model, params) for i in range(args.random_maps)
-                 for p in POLICIES]
-        print_summary(f'随机地图 {args.random_maps} 张（无噪声）', extra)
+        extra = [run_once(random_board(i, args.n_soft), p, None, model, params) for i in range(args.random_maps)
+                 for p in RULES]
+        print_summary(f'随机地图 {args.random_maps} 张，每张 {args.n_soft} 个软格（无噪声）', extra)
         rows += extra
 
     out = Path(args.out)

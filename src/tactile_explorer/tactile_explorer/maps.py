@@ -66,6 +66,25 @@ def random_board(seed, n_soft=8):
             return board
 
 
+def make_board(name, seed=0, n_soft=8, quarter_turns=0, swap=False):
+    """name：固定地图编号，或 'random'（由 seed 和软格数决定，相同参数得到同一张）。"""
+    if str(name) == 'random':
+        if not 1 <= int(n_soft) <= 15:
+            raise ValueError('随机地图的软格数应在 1–15 之间')
+        board = random_board(int(seed), int(n_soft))
+        return Board(board.rows, name=f'random{seed}_soft{n_soft}').rotated(quarter_turns, swap)
+    if int(name) not in MAPS:
+        raise ValueError(f'没有地图 {name}，可选 {sorted(MAPS)} 或 random')
+    return load_board(name, quarter_turns, swap)
+
+
+def verify_run(board, planner_cells, car_trail, reached):
+    """新规则的核验：返回 (是否安全到达, 误通行格列表, 误封锁格列表)。不要求最短。"""
+    _, false_pass, false_block = verify(board, planner_cells, ())
+    ok = reached and tuple(car_trail[-1]) == board.goal and not any(board.is_soft(c) for c in car_trail)
+    return ok, false_pass, false_block
+
+
 def verify(board, planner_cells, path):
     """实验后核验：返回 (最短路是否正确, 误通行格列表, 误封锁格列表)。"""
     false_pass = [c for c, s in planner_cells.items() if s is Cell.HARD and board.is_soft(c)]

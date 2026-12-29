@@ -45,10 +45,15 @@ class BoardSim {
     k_hard_ = c.getDouble("board_k_hard", 8000.0);  // N/m
     k_soft_ = c.getDouble("board_k_soft", 400.0);
     damping_ = c.getDouble("board_damping", 20.0);  // N·s/m
-    if (cell_ <= 0 || k_hard_ <= 0 || k_soft_ <= 0) throw std::runtime_error("board_* 参数必须 > 0");
+    // 硬格上盖一层海绵：先按 board_k_cover 压 board_cover_mm，再碰到硬块。0 = 没有海绵，硬格是单一弹簧
+    cover_ = c.getDouble("board_cover_mm", 0.0) * 1e-3;
+    k_cover_ = c.getDouble("board_k_cover", k_soft_);
+    if (cell_ <= 0 || k_hard_ <= 0 || k_soft_ <= 0 || k_cover_ <= 0 || cover_ < 0)
+      throw std::runtime_error("board_* 参数必须 > 0");
   }
 
   bool enabled() const { return !rows_.empty(); }
+  double surfaceZ() const { return origin_.z; }
 
   // 环境作用在探头上的力（基座系）；没接触时为 0
   Vec3 force(const Vec3& p, const Vec3& v) const {
@@ -58,14 +63,19 @@ class BoardSim {
     const int col = static_cast<int>(std::floor(bx / cell_ + 2.5));
     const int row = static_cast<int>(std::floor(2.5 - by / cell_));
     if (row < 0 || row > 4 || col < 0 || col > 4) return Vec3();
-    const double k = rows_[row][col] == '1' ? k_soft_ : k_hard_;
-    return Vec3(0, 0, std::max(0.0, k * (origin_.z - p.z) - damping_ * v.z));  // 只推不拉
+    const double d = origin_.z - p.z;
+    double f;
+    if (rows_[row][col] == '1') f = k_soft_ * d;
+    else if (d < cover_) f = k_cover_ * d;
+    else f = k_cover_ * cover_ + k_hard_ * (d - cover_);
+    return Vec3(0, 0, std::max(0.0, f - damping_ * v.z));  // 只推不拉
   }
 
  private:
   std::vector<std::string> rows_;
   Vec3 origin_;
   double cos_ = 1, sin_ = 0, cell_ = 0.04, k_hard_ = 8000, k_soft_ = 400, damping_ = 20;
+  double cover_ = 0, k_cover_ = 400;
 };
 
 }  // namespace teleop

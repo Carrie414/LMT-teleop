@@ -34,6 +34,7 @@ teleop_ws/
 
 | 部分 | 状态 |
 |---|---|
+| 逐级加力、刚度判定、最快路线、小车和评分（2026-12-30，`feature/step-press`） | C++ 和 Python 单元测试通过；mock_follower 端到端通过（真机增益 + 噪声）。**ROS 节点只用替身模块检查过，没有在 ROS 2 里编译和运行；Gazebo、真机从端还没有接入逐级加力** |
 | P-F、TDPA、单端口通信（2026-12-21） | 单元测试、mock 全链路、NAT 网络、32 / 64 位 ARM 模拟器通过；**真实 Falcon、树莓派未测** |
 | tactile_explorer（2026-12-21） | ROS 2 Jazzy 里自动操作者跑完整流程通过，RViz 画面已检查（软件渲染）；视觉只用合成图像测过；软硬板在 Gazebo 里单独测过，**和 fr3 一起未测** |
 | follower_panda（2026-12-21） | 用 libfranka 0.9.2 编译通过，安全逻辑有单元测试；**从未连接过真机** |
@@ -339,7 +340,11 @@ ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true leader_ip:=
 
 ## 3d. 完整探索流程（tactile_explorer）
 
-推荐按压位置 → 按压 → 判断软硬 → 更新数字孪生 → 重新推荐，直到验证最短路。三种从端共用同一套探索程序：
+玩家选格、接触 → 从端逐级加力并测刚度 → 更新数字孪生 → 推荐最快的路线 → 小车到达终点。规则见方案 v3。
+
+> **协议版本已升到 2**（监视包加入逐级加力数据）。树莓派和电脑必须用同一版代码重新编译，否则互相收不到包。
+
+三种从端共用同一套探索程序：
 
 | 从端 | 启动命令 | 用途 |
 |---|---|---|
@@ -359,12 +364,23 @@ colcon build --symlink-install --cmake-args -DDHD_ROOT=<DHD SDK 目录>
 source install/setup.bash
 ```
 
+### 第 0 步：不装 ROS，直接在终端里玩
+
+```bash
+tools/setup/build_leader.sh                                   # 编译 mock_follower 和 leader_falcon
+cd src/tactile_explorer
+python3 -m tactile_explorer.mock_game play --auto             # 自动操作者玩地图 2：应按 10 次到达终点
+python3 -m tactile_explorer.mock_game play --auto --realistic --map random --seed 7 --n_soft 8
+python3 -m tactile_explorer.mock_game play                    # 用 Falcon 玩：另开终端运行 leader_falcon（P-F 配置）
+python3 -m tactile_explorer.mock_game collect --reps 5 --realistic   # 每格 5 次，共 125 次，约 12 分钟
+```
+
 ### 第 1 步：不接 Falcon，自动跑一遍
 
 ```bash
 ros2 launch tactile_explorer explore_mock.launch.py auto:=true
 ```
-自动操作者按推荐完成一次探索，终端最后应显示“核验正确”。
+自动操作者按推荐完成一次探索，终端最后应显示“核验通过”和总分。
 
 ### 第 2 步：接 Falcon（没有树莓派时，主从都在本机）
 
@@ -386,27 +402,33 @@ leader_falcon --config=src/leader_falcon/config/leader_stage3_pf.conf --pf_gain=
 看 Leader 打印的 `循环`：USB 转接（WSL、虚拟机）可能达不到 1000 Hz。之前实测约 205 Hz，频率低时接触更容易振荡，
 要用更小的 `pf_gain`；仍不稳定就换原生 Ubuntu。
 
-操作：按住 B0 跟随；按终端里的中文提示移动和按压。RViz 里 S / G 是起点 / 终点，白 = 未知、绿 = 硬、红 = 软、黄 = 待确认，
-蓝箭头 = 按压、橙箭头 = 只移动。重新开始：`ros2 service call /explore/reset std_srvs/srv/Trigger`。
+操作：按住 B0 跟随，移到推荐格上方，往下压到接触后**保持不动**，程序会自动加力；提示“请抬起”后抬手，再去下一格。
+提前抬手（手柄上移超过 5 mm）或松开 B0 会中止这次按压，算一次无效。测完后机械臂自动抬起 10 mm 等手，手抬到同样高度才恢复跟随。
+RViz 里 S / G 是起点 / 终点，白 = 未知、绿 = 硬、红 = 软、黄 = 待确认，深蓝圆 = 首选、浅蓝圆 = 备选，橙色方块 = 小车。
+热力图和实时曲线在第 4 步加入。
+重新开始：`ros2 service call /explore/reset std_srvs/srv/Trigger`。
 
 ### 常用参数
 
-`policy:=A0|A1|A2`，`map:=1|2`，`quarter_turns:=0..3 swap:=true|false`（布局），`log_dir:=…`，`trial_name:=…`。
-每次探索保存到 `logs/explore/<名字>/`：`presses.csv`（每次按压）、`trajectory.csv`（轨迹和力）、`result.json`（结果和核验）。
+`map:=1|2|random`，`seed:=…  n_soft:=6|8|10`（随机地图），`quarter_turns:=0..3 swap:=true|false`（布局），`log_dir:=…`，`trial_name:=…`。
+每次探索保存到 `logs/explore/<名字>/`：`presses.csv`（每次按压）、`levels.csv`（每一级的力和深度）、`trajectory.csv`（轨迹和力）、`result.json`（结果、核验和评分）。
+
+逐级加力的参数在从端（mock_follower）用 `--assist_*` 设置，默认值就是方案 v3 的数值，全部列在
+`teleop_common/press_assist.hpp`。标定后 `--assist_k_hard`、`--assist_c0` 必须与 `explorer_*.yaml` 的 `k_hard_min`、`c0` 一致。
+`--assist=false` 恢复为手直接控制下压。
 
 ### 离线实验、标定和汇总（不需要 ROS）
 
 ```bash
 cd src/tactile_explorer
-python3 -m tactile_explorer.offline_sim                      # 方案里的 504 次
+python3 -m tactile_explorer.offline_sim                      # 固定地图 672 次；FAST 是现在的规则，A0–A2 是旧规则对照
 python3 -m tactile_explorer.offline_sim --random_maps 1000   # 另加随机地图，检查结论能否推广
-python3 -m tactile_explorer.experiment schedule --policies A0 A1 --reps 3   # 真机交错顺序
-python3 -m tactile_explorer.experiment calibrate calib.csv --out press.yaml # 由标定数据算阈值
+python3 -m tactile_explorer.experiment calibrate calib.csv --out press.yaml # 由标定数据算阈值和 c0
 python3 -m tactile_explorer.experiment blind blind.csv --params press.yaml  # 盲测统计
 python3 -m tactile_explorer.experiment summary <log_dir>
 python3 -m pytest test                                       # 单元测试
 ```
-`calib.csv` 用 `presses.csv` 填好 `label` 列（hard / soft / soft_edge）即可。
+`calib.csv` 用 `presses.csv` 填好 `label` 列（steel = 厚钢块，用来求系统柔度 c0；hard / soft / soft_edge）即可。
 
 ### TDPA
 

@@ -1,28 +1,54 @@
-"""标定：由已知软硬的按压数据确定分类阈值，并统计盲测结果。
+"""标定：由已知软硬的按压数据确定系统柔度 c0 和分类阈值，并统计盲测结果。
 
-CSV 需要的列：label（hard / soft / soft_edge）、effective_stiffness；可选 stiffness。
-soft_edge = 紧邻硬块的软区，按软处理。
+CSV 直接用记录目录里的 presses.csv，填好 label 列：
+  steel（厚钢块，用来求 c0）/ hard / soft / soft_edge（紧邻硬块的软区，按软处理）
+有 compliance 列（逐级加力）时，刚度用新的 c0 重新计算；否则用 stiffness 或 effective_stiffness 列。
 """
 import csv
 import math
+import statistics
 
 from .planner import Cell
 from .press import PressParams, classify
 
 LABELS = ('hard', 'soft', 'soft_edge')
+STEEL = 'steel'
 
 
-def read_presses(path):
-    rows = []
+def _rows(path):
     with open(path, encoding='utf-8-sig', newline='') as f:
         for line, row in enumerate(csv.DictReader(f), start=2):
             label = (row.get('label') or '').strip()
-            if label not in LABELS:
-                raise ValueError(f'{path} 第 {line} 行：label 必须是 {LABELS}，现在是 {label!r}')
-            text = (row.get('stiffness') or '').strip() or (row.get('effective_stiffness') or '').strip()
-            if not text:
-                raise ValueError(f'{path} 第 {line} 行：没有刚度数据')
-            rows.append((label, float(text)))
+            if label not in LABELS + (STEEL,):
+                raise ValueError(f'{path} 第 {line} 行：label 必须是 {LABELS + (STEEL,)}，现在是 {label!r}')
+            if (row.get('quality') or '').strip() in ('invalid', 'fault'):
+                continue  # 无效按压不参与标定
+            yield line, label, {k: (v or '').strip() for k, v in row.items() if k}
+
+
+def read_c0(path):
+    """厚钢块上测得的总柔度中位数 (mm/N)；没有 steel 数据时返回 None。"""
+    values = [float(row['compliance']) for _, label, row in _rows(path) if label == STEEL and row.get('compliance')]
+    if not values:
+        return None
+    if len(values) < 3:
+        raise ValueError('厚钢块至少需要 3 次有效按压')
+    return max(0.0, statistics.median(values))
+
+
+def read_presses(path, c0=0.0, k_max=PressParams.k_max):
+    rows = []
+    for line, label, row in _rows(path):
+        if label == STEEL:
+            continue
+        if row.get('compliance'):
+            own = float(row['compliance']) - c0
+            rows.append((label, k_max if own * k_max < 1 else 1 / own))
+            continue
+        text = row.get('stiffness') or row.get('effective_stiffness')
+        if not text:
+            raise ValueError(f'{path} 第 {line} 行：没有刚度数据')
+        rows.append((label, float(text)))
     return rows
 
 

@@ -1,14 +1,18 @@
-"""实验记录：每次探索一个目录，写 presses.csv、trajectory.csv 和 result.json。"""
+"""实验记录：每次探索一个目录，写 presses.csv、levels.csv、trajectory.csv 和 result.json。"""
 import csv
 import json
 import time
 from pathlib import Path
 
-from .maps import verify
+from .maps import verify_run
+from .scoring import Reference, score
+from .session import Outcome
 
 PRESS_COLUMNS = ['index', 't', 'row', 'col', 'recommended_row', 'recommended_col', 'followed', 'attempt',
                  'decision', 'reason', 'stiffness', 'effective_stiffness', 'r2', 'end_force', 'end_depth',
-                 'peak_force', 'speed', 'duration', 'slip', 'label']
+                 'peak_force', 'speed', 'duration', 'slip', 'quality', 'stop', 'capped', 'compliance',
+                 'bounces', 'label']
+LEVEL_COLUMNS = ['press', 'row', 'col', 'level', 'force', 'depth']
 
 
 class Recorder:
@@ -23,6 +27,9 @@ class Recorder:
         self._press_file = open(self.dir / 'presses.csv', 'w', encoding='utf-8', newline='')
         self._press = csv.writer(self._press_file)
         self._press.writerow(PRESS_COLUMNS)
+        self._level_file = open(self.dir / 'levels.csv', 'w', encoding='utf-8', newline='')
+        self._level = csv.writer(self._level_file)
+        self._level.writerow(LEVEL_COLUMNS)
         self._track_file = open(self.dir / 'trajectory.csv', 'w', encoding='utf-8', newline='')
         self._track = csv.writer(self._track_file)
         self._track.writerow(['t', 'x_mm', 'y_mm', 'height_mm', 'normal_force'])
@@ -33,37 +40,46 @@ class Recorder:
         self._press.writerow([rec.index, f'{rec.t:.4f}', *cell, *adv, int(rec.followed), rec.attempt,
                               rec.decision.name, r.reason, *(_num(v) for v in (
                                   r.stiffness, r.effective_stiffness, r.r2, r.end_force, r.end_depth,
-                                  r.peak_force, r.speed, r.duration, r.slip)), label])
+                                  r.peak_force, r.speed, r.duration, r.slip)),
+                              r.quality.value, r.stop.name, int(r.capped), _num(r.compliance), r.bounces, label])
+        for i, (force, depth) in enumerate(r.levels):
+            self._level.writerow([rec.index, *cell, i, f'{force:.4f}', f'{depth:.4f}'])
         self._press_file.flush()
+        self._level_file.flush()
 
     def track(self, t, x, y, h, f):
         self._track.writerow([f'{t:.4f}', f'{x:.3f}', f'{y:.3f}', f'{h:.3f}', f'{f:.4f}'])
 
     def finish(self, session, meta=None, truth=None):
-        """写 result.json。truth（真值板）只在这里用于核验。"""
-        path = session.advice.path
+        """写 result.json。truth（真值板）只在这里用于核验和评分。"""
+        reached = session.outcome is Outcome.DONE
         result = {
             **(meta or {}),
-            'policy': session.planner.policy,
             'start': session.planner.start, 'goal': session.planner.goal,
-            'outcome': session.advice.action.value if session.finished else 'aborted',
-            'total_presses': len(session.presses),
-            'moves': session.moves, 'backtracks': session.backtracks,
-            'duration_s': (session.t_end - session.t_start) if session.t_end is not None else None,
+            'outcome': session.outcome.value if session.finished else 'aborted',
+            'total_presses': len(session.presses), 'invalid_presses': session.invalid,
+            'bounces': sum(p.result.bounces for p in session.presses), 'fault': session.fault,
+            'car_steps': session.car_steps, 'duration_s': session.seconds,
             'off_advice_presses': sum(not p.followed for p in session.presses),
-            'path': path,
+            'path': session.route or [], 'car_trail': session.car_trail,
             'cells': {f'{r},{c}': s.name for (r, c), s in session.planner.cells.items()},
         }
         if truth is not None:
-            ok, false_pass, false_block = verify(truth, session.planner.cells, path)
-            result.update(correct=ok, false_pass=false_pass, false_block=false_block,
-                          true_length=truth.shortest_length(), board=truth.name)
+            ok, false_pass, false_block = verify_run(truth, session.planner.cells, session.car_trail, reached)
+            result.update(correct=ok, false_pass=false_pass, false_block=false_block, board=truth.name,
+                          truth=truth.rows, score=None)
+            # 陷车、超时、没有路线或保护中止：本轮无成绩
+            if ok and not session.fault:
+                ref = Reference.of(truth, session.planner.times)
+                result.update(score=score(session.seconds, len(session.presses), session.invalid, ref).to_dict(),
+                              reference={'presses': ref.presses, 'seconds': round(ref.seconds, 1)})
         (self.dir / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
         self.close()
         return result
 
     def close(self):
         self._press_file.close()
+        self._level_file.close()
         self._track_file.close()
 
 

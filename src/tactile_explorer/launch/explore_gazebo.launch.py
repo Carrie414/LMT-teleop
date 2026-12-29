@@ -20,7 +20,7 @@ from common import common_arguments, explorer, get, layout, rviz  # noqa: E402
 def setup(context):
     board = layout(context)
     if board is None:
-        raise RuntimeError('Gazebo 需要 map:=1 或 map:=2')
+        raise RuntimeError('Gazebo 需要 map:=1、map:=2 或 map:=random')
     path = os.path.join(tempfile.mkdtemp(prefix='tactile_board_'), 'board.sdf')
     with open(path, 'w', encoding='utf-8') as f:
         f.write(make_sdf(board))
@@ -31,7 +31,7 @@ def setup(context):
     spawn = Node(package='ros_gz_sim', executable='create', output='screen',
                  arguments=['-file', path, '-name', 'tactile_board'])
     return [teleop, TimerAction(period=6.0, actions=[spawn]),
-            explorer(context, 'explorer_gazebo.yaml', base_frame='fr3_link0')]
+            explorer(context, 'explorer_gazebo.yaml', base_frame='fr3_link0', simulated=True)]
 
 
 def generate_launch_description():
