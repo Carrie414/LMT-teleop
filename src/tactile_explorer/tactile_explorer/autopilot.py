@@ -19,7 +19,7 @@ class Autopilot:
         if goal is None:
             return tuple(self.target)
         up = goal[2] + self.hover
-        if state in (AssistState.UNLOAD, AssistState.WAIT_HAND):
+        if state in (AssistState.UNLOAD, AssistState.WAIT_HAND, AssistState.HOLD_COMM, AssistState.HOLD_SENSOR):
             self._lifting = True
         dx, dy = goal[0] - x, goal[1] - y
         far = math.hypot(dx, dy)

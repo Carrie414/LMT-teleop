@@ -1,7 +1,8 @@
-"""最快路线推荐（方案 v4 第 5 页）。
+"""最快路线推荐（方案 v5 第 5 页）。
 
   1. 开局列出起点到终点所有不重复经过格子的路线；测到软格或待确认格，移除经过它的路线
-  2. 每条路线估算剩余用时 = 未知格 × 每次按压 + 步数 × 小车每步 + 探头移动
+  2. 每条路线按时间推演一遍，估算剩余用时（假设路线上的未知格都是硬格）：
+     探头每次去按离它最近的未知格；小车同时从当前位置沿已确认的硬格前进，换路线时只退回到岔路口
   3. 首选用时最短的路线；并列时选所含格子在其他快路线中出现最多的一条，遇到软格更容易改道
   4. 推荐首选路线上离探头最近的未知格，另给最多两条“下一格不同”的备选
 
@@ -12,9 +13,11 @@ from functools import lru_cache
 
 import numpy as np
 
-from .planner import Cell, DIRECTIONS, N, shortest_path
+from .planner import Cell, DIRECTIONS, N, bfs, shortest_path
 
 NEAR_FASTEST = 2.0  # 秒；与最快路线相差不到这么多的路线都算“快路线”
+_ROWS, _COLS = np.divmod(np.arange(N * N), N)
+DISTANCE = np.hypot(_ROWS[:, None] - _ROWS, _COLS[:, None] - _COLS)   # 格心距离，单位：格
 
 
 @dataclass(frozen=True)
@@ -33,13 +36,13 @@ class Times:
 class Option:
     cell: tuple      # 建议按的格子
     route: tuple     # 对应的路线
-    seconds: float   # 估算的剩余用时
+    seconds: float   # 若不再遇到软格，小车到达终点还要多久
     unknown: int     # 路线上还有几格没测
 
 
 @lru_cache(maxsize=16)
 def all_routes(start, goal):
-    """返回 (路线列表, 路线×格子 的布尔矩阵, 每条路线的步数)。"""
+    """返回 (路线列表, 路线×格子 的布尔矩阵, 每条路线依次经过的格子编号，用 -1 补齐)。"""
     routes, path, seen = [], [start], {start}
 
     def walk(cell):
@@ -60,7 +63,11 @@ def all_routes(start, goal):
     for i, route in enumerate(routes):
         member[i, [r * N + c for r, c in route]] = True
     member.setflags(write=False)
-    return routes, member, member.sum(1) - 1
+    sequence = np.full((len(routes), member.sum(1).max()), -1)
+    for i, route in enumerate(routes):
+        sequence[i, :len(route)] = [r * N + c for r, c in route]
+    sequence.setflags(write=False)
+    return routes, member, sequence
 
 
 class RoutePlanner:
@@ -75,7 +82,7 @@ class RoutePlanner:
         self.cells = {(r, c): Cell.UNKNOWN for r in range(N) for c in range(N)}
         self.cells[start] = Cell.HARD
         self.exhausted = set()  # 额外补测后仍不能确认的格子，不再推荐
-        self._routes, self._member, self._steps = all_routes(start, goal)
+        self._routes, self._member, self._sequence = all_routes(start, goal)
 
     def is_hard(self, cell):
         return self.cells[cell] is Cell.HARD
@@ -85,10 +92,47 @@ class RoutePlanner:
         source = source or self.start
         return shortest_path(source, self.goal, lambda c: self.is_hard(c) or c == source)
 
-    def options(self, probe, limit=3):
-        """按预计用时排序的建议。没有可走的路线时返回空列表。
+    def _estimate(self, state, index, probe, car):
+        """推演 index 里的每条路线。返回 (剩余用时, 第一个要按的格子编号, 未知格数)。"""
+        t, n, rows_ = self.times, len(index), np.arange(len(index))
+        todo = self._member[index] & (state != Cell.HARD.value)
+        count = todo.sum(1)
+        at = np.full(n, probe[0] * N + probe[1])      # 探头位置
+        clock = np.zeros(n)
+        ready = np.zeros((n, N * N))                  # 每个格子何时确认为硬；已确认的为 0
+        first = np.full(n, -1)
+        while todo.any():
+            distance = np.where(todo, DISTANCE[at], np.inf)
+            cell, busy = distance.argmin(1), todo.any(1)
+            clock[busy] += distance[rows_, cell][busy] * t.travel + t.press
+            ready[rows_[busy], cell[busy]] = clock[busy]
+            todo[rows_[busy], cell[busy]] = False
+            first = np.where((first < 0) & busy, cell, first)
+            at = np.where(busy, cell, at)
+        # 小车从当前位置沿已确认硬格直接开过去所需的时间（包括折返）
+        direct = np.full(N * N + 1, np.inf)
+        for (r, c), steps in bfs(car, self.is_hard).items():
+            direct[r * N + c] = steps * t.car
+        arrive = np.full(n, np.inf)                   # 小车到达路线上当前这一格的最早时刻
+        joined = np.ones(n, bool)                     # 路线从起点到这一格是否全部已确认
+        for cells in self._sequence[index].T:
+            on = cells >= 0
+            joined &= ~on | (ready[rows_, cells] == 0)
+            step = np.maximum(arrive, ready[rows_, cells]) + t.car   # 确认之后才能开进去
+            # 小车只能在“从起点起连续确认”的一段上接入新路线，也就是退回到岔路口，不必回起点
+            arrive = np.where(on, np.where(joined, np.minimum(step, direct[cells]), step), arrive)
+        return arrive, first, count
 
-        只剩经过待确认格的路线时，把还能补测的待确认格当作未知格。
+    def slowest(self):
+        """整块板上最慢的一条路线从头走完要多久（逐格按压，全是硬格）。与真实布局无关。"""
+        state = np.zeros(N * N, int)
+        state[self.start[0] * N + self.start[1]] = Cell.HARD.value
+        return float(self._estimate(state, np.arange(len(self._routes)), self.start, self.start)[0].max())
+
+    def options(self, probe, car=None, limit=3):
+        """按预计剩余用时排序的建议。probe、car：探头和小车现在的格子（car 默认在起点）。
+
+        没有可走的路线时返回空列表。只剩经过待确认格的路线时，把还能补测的待确认格当作未知格。
         """
         state = np.array([self.cells[(r, c)].value for r in range(N) for c in range(N)])
         blocked = (state == Cell.SOFT.value) | (state == Cell.PENDING.value)
@@ -101,45 +145,71 @@ class RoutePlanner:
             if not alive.any():
                 return []
         index = np.flatnonzero(alive)
+        seconds, first, count = self._estimate(state, index, probe, car or self.start)
         member = self._member[index]
-        todo = member & (state != Cell.HARD.value)
-        count = todo.sum(1)
-        rows, cols = np.divmod(np.arange(N * N), N)
-        distance = np.hypot(rows - probe[0], cols - probe[1])
-        reach = np.where(todo, distance, np.inf)
-        nearest = reach.argmin(1)
-        first = np.where(count > 0, reach.min(1), 0.0)
-        t = self.times
-        # 探头用时按“先到最近的未知格，再逐格相邻移动”估算
-        seconds = count * t.press + self._steps[index] * t.car + (first + np.maximum(count - 1, 0)) * t.travel
         near = seconds <= seconds.min() + NEAR_FASTEST
-        shared = member[near].mean(0)
-        flexible = (member * shared).sum(1)
+        flexible = (member * member[near].mean(0)).sum(1)
         order = np.lexsort((index, -flexible.round(9), seconds.round(9)))
         found, used = [], set()
         for i in order:
-            if count[i] == 0 or nearest[i] in used:
+            if count[i] == 0 or first[i] in used:
                 continue
-            used.add(nearest[i])
-            found.append(Option(tuple(int(v) for v in divmod(nearest[i], N)), self._routes[index[i]],
+            used.add(first[i])
+            found.append(Option(tuple(int(v) for v in divmod(first[i], N)), self._routes[index[i]],
                                 float(seconds[i]), int(count[i])))
             if len(found) == limit:
                 break
         return found
 
 
+class CarSim:
+    """离线推演小车：在给定的时间里沿首选路线上已确认的一段前进，需要时折返。规则与 session.py 相同。"""
+
+    def __init__(self, planner):
+        self.planner, self.cell, self._budget = planner, planner.start, 0.0
+
+    def advance(self, route, seconds):
+        p, goal = self.planner, self.planner.start
+        for cell in route:
+            if not p.is_hard(cell):
+                break
+            goal = cell
+        path = shortest_path(self.cell, goal, p.is_hard)
+        self._budget += seconds
+        steps = min(int(self._budget / p.times.car + 1e-9), len(path) - 1)
+        self.cell = path[steps]
+        self._budget = self._budget - steps * p.times.car if steps < len(path) - 1 else 0.0
+
+    def finish(self):
+        """路线打通后开到终点还要多久。"""
+        return (len(self.planner.hard_path(self.cell)) - 1) * self.planner.times.car
+
+
+def best_run(board, times=Times()):
+    """事先知道布局、直接走最快可走路线时的（按压次数, 总用时）。评分的满分标准，只在评估端使用。"""
+    planner = RoutePlanner(board.start, board.goal, times)
+    for cell in planner.cells:
+        if board.is_soft(cell):
+            planner.cells[cell] = Cell.SOFT
+    options = planner.options(board.start, board.start, limit=1)
+    if not options:
+        raise ValueError(f'{board.name} 没有可走的路线')
+    return options[0].unknown, options[0].seconds
+
+
 def reference_run(board, times=Times()):
-    """判断全对、每次都按首选时的（按压次数, 预计总用时, 小车步数）。评分的参考值，只在评估端使用。"""
-    planner, probe, presses, travel = RoutePlanner(board.start, board.goal, times), board.start, 0, 0.0
+    """不知道布局、判断全对、每次都按首选时的（按压次数, 总用时, 路线步数）。用来核对推荐规则。"""
+    planner = RoutePlanner(board.start, board.goal, times)
+    probe, presses, clock, car = board.start, 0, 0.0, CarSim(planner)
     while True:
         path = planner.hard_path()
         if path:
-            steps = len(path) - 1
-            return presses, presses * times.press + travel * times.travel + steps * times.car, steps
-        options = planner.options(probe, limit=1)
+            return presses, clock + car.finish(), len(path) - 1
+        options = planner.options(probe, car.cell, limit=1)
         if not options:
             raise ValueError(f'{board.name} 没有可走的路线')
         cell = options[0].cell
-        travel += float(np.hypot(cell[0] - probe[0], cell[1] - probe[1]))
-        presses, probe = presses + 1, cell
+        spent = float(np.hypot(cell[0] - probe[0], cell[1] - probe[1])) * times.travel + times.press
+        car.advance(options[0].route, spent)
+        clock, presses, probe = clock + spent, presses + 1, cell
         planner.cells[cell] = Cell.SOFT if board.is_soft(cell) else Cell.HARD

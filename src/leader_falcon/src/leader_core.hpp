@@ -93,6 +93,7 @@ struct LeaderOutput {
   Vec3 x_s_hat;               // Follower 位置映射回设备坐标系（调试用）
   Vec3 f_env;                 // P-F：低通 + 死区后的外力（基座系，N）
   bool force_source_lost = false;  // P-F 且力源无效
+  bool fault = false;              // 因断流、力源失效、卡顿或设备故障而松开（写进命令包，从端据此区分玩家松手）
   double tdpa_energy = 0;     // 无源观测器：操作者端口累计吸收的能量 (J)，< 0 表示系统在产生能量
   double tdpa_damping = 0;    // 本周期 PC 注入的阻尼 (N·s/m)
 };

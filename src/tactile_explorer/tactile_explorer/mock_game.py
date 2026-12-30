@@ -78,7 +78,7 @@ class Link:
 
     def frames(self, goal_of):
         """逐帧产出 (时间, x, y, 高度 mm, 法向力, PressTelemetry)。goal_of() 返回要按的格子或 None。"""
-        dt, tick, heard = 0.002, time.monotonic(), time.monotonic()
+        dt, tick, heard, quiet = 0.002, time.monotonic(), time.monotonic(), False
         while True:
             if self.process.poll() is not None:
                 raise RuntimeError(f'mock_follower 已退出（代码 {self.process.returncode}），检查端口是否被占用')
@@ -89,8 +89,15 @@ class Link:
                 heard, self.state = time.monotonic(), m.press.state
                 x, y, h = (float(v) * 1e3 for v in self.frame.to_board(m.position))
                 yield heard, x, y, h, self.frame.normal_force(m.force), m.press
-            if time.monotonic() - heard > 3:
-                raise RuntimeError('3 秒没有收到 mock_follower 的监视包')
+            silence = time.monotonic() - heard
+            if silence > 1 and not quiet:
+                quiet = True
+                print('从端数据中断，已暂停：恢复后自动继续（计时不停）')
+            elif silence < 1 and quiet:
+                quiet = False
+                print('从端数据已恢复，继续')
+            if silence > 30:
+                raise RuntimeError('30 秒没有收到 mock_follower 的监视包')
             if self.pilot:
                 for data in self._drain(self.state_sock):
                     parsed = parse_state(data)
@@ -156,7 +163,9 @@ def play(board, params, link, recorder, times=Times(), say=print, choose=None):
         say(session.advice_text())
     if result.get('score'):
         s = result['score']
-        say(f"用时 {session.seconds:.1f} s，总分 {s['total']}（速度 {s['speed']}，按压 {s['presses']}）")
+        say(f"用时 {session.seconds:.1f} s，总分 {s['total']}（速度 {s['speed']}/75，按压 {s['presses']}/25）")
+        r = result['reference']
+        say(f"满分标准：{r['seconds']} s、{r['presses']} 次（事先知道布局的最快走法）")
     return session, result
 
 

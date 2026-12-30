@@ -57,12 +57,14 @@ class Recorder:
             **(meta or {}),
             'start': session.planner.start, 'goal': session.planner.goal,
             'outcome': session.outcome.value if session.finished else 'aborted',
-            'total_presses': len(session.presses), 'invalid_presses': session.invalid,
+            'total_presses': session.press_count,
+            'lost_presses': len(session.presses) - session.press_count, 'time_limit': round(session.time_limit, 1),
+            'invalid_presses': session.invalid,
             'operator_mistakes': session.mistakes, 'faults': session.faults,
             'passed_soft': session.passed_soft,
             'bounces': sum(p.result.bounces for p in session.presses),
             'car_steps': session.car_steps, 'duration_s': session.seconds,
-            'off_advice_presses': sum(not p.followed for p in session.presses),
+            'off_advice_presses': sum(p.counted and not p.followed for p in session.presses),
             'path': session.route or [], 'car_trail': session.car_trail,
             'cells': {f'{r},{c}': s.name for (r, c), s in session.planner.cells.items()},
         }
@@ -73,7 +75,7 @@ class Recorder:
             # 没有安全到达终点：本轮无成绩。单次按压失败只体现在用时和次数里
             if ok:
                 ref = Reference.of(truth, session.planner.times)
-                result.update(score=score(session.seconds, len(session.presses), ref).to_dict(),
+                result.update(score=score(session.seconds, session.press_count, ref, session.time_limit).to_dict(),
                               reference={'presses': ref.presses, 'seconds': round(ref.seconds, 1)})
         (self.dir / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
         self.close()

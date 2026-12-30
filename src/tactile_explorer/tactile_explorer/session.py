@@ -7,11 +7,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from .planner import Cell, N, shortest_path
-from .press import PAUSE_STOPS, AssistState, AssistTracker, Phase, Quality, Stop
+from .press import HOLD_REASONS, PAUSE_STOPS, AssistState, AssistTracker, Phase, Quality, Stop, lost_press
 from .route_planner import Option, RoutePlanner
 
 LIFT_MESSAGE = '测量完成，请抬起'
 ABORT_MESSAGE = '本次按压已中止，请抬起'
+TIME_SLACK = 1.2   # 时间上限 = 整块板上最慢路线的用时 × 它
 CHECK_LIMIT = 3   # 连续这么多次异常（超力、测量异常、设备故障），就提示停下来检查
 
 
@@ -36,6 +37,7 @@ class PressRecord:
     attempt: int        # 这个格子的第几次按压
     result: object      # PressResult
     decision: Cell      # 记录后该格的状态
+    counted: bool = True  # 是否计入按压次数；显示端断线造成的作废按压不计
 
 
 @dataclass
@@ -43,13 +45,13 @@ class Session:
     planner: RoutePlanner
     detector: object            # PressDetector；从端有逐级加力时只用它的参数
     cell_size: float            # mm
-    time_limit: float = 300.0   # s
+    time_limit: float = None    # s；None = 按最慢路线自动计算
     hazard: object = None       # 函数 cell -> 是否真的是软格。只有仿真评估端提供，推荐不使用
     presses: list = field(default_factory=list)
     invalid: int = 0            # 无效按压
     mistakes: int = 0           # 其中由操作造成的，只作统计
     faults: int = 0             # 设备或控制故障，恢复后继续
-    paused: str = None          # 暂停原因；从端恢复正常后清空。计时、地图、路线和小车都保留
+    paused: str = None          # 暂停原因；从端恢复正常后清空。期间小车不动，计时不停，地图和路线都保留
     car: tuple = None
     car_trail: list = None
     passed_soft: list = field(default_factory=list)   # 走过之后才确认是软格的格子
@@ -58,6 +60,8 @@ class Session:
     outcome: Outcome = Outcome.RUNNING
 
     def __post_init__(self):
+        if self.time_limit is None:
+            self.time_limit = self.planner.slowest() * TIME_SLACK
         self.car = self.planner.start
         self.car_trail = [self.car]
         self.probe = self.planner.start  # 推荐以上一次按压的格子为探头位置，移动过程中建议不会来回变
@@ -71,6 +75,10 @@ class Session:
         self._refresh()
 
     # ---------------- 查询 ----------------
+    @property
+    def press_count(self):
+        return sum(p.counted for p in self.presses)
+
     @property
     def finished(self):
         return self.outcome is not Outcome.RUNNING
@@ -109,9 +117,14 @@ class Session:
         if self.t_start is None:
             self.t_start = self._car_time = t
         messages = self._stream(t, x, y, height, force) if press is None else self._assisted(t, x, y, press)
-        messages += self._drive(t)
-        if not self.finished and t - self.t_start >= self.time_limit:
-            self._finish(t, Outcome.TIMEOUT)
+        # 从中止的那一刻就停车，不等卸载完成、结果送到
+        aborting = press is not None and press.stop in PAUSE_STOPS and press.state in (
+            AssistState.UNLOAD, AssistState.WAIT_HAND)
+        if self.paused or aborting:
+            self._car_time = t      # 暂停：小车不动，计时不停；恢复后重新等满一步
+        else:
+            self._drive(t)
+        self.tick(t)
         return messages
 
     def _stream(self, t, x, y, height, force):
@@ -126,13 +139,16 @@ class Session:
         if press.stop is Stop.ROBOT_STOP:
             self.robot_stop(t)
             return []
-        resumed = self._resume(press)
+        resumed = self._resume(press) + self._hold(press)
         lift, result = self._tracker.update(t, x, y, press)
+        for _ in range(self._tracker.lost):
+            self._press_cell = None
+            resumed += self._on_press(t, lost_press(), counted=False)
         messages = resumed + ([LIFT_MESSAGE if press.stop in (Stop.HARD, Stop.DEPTH, Stop.MAX_FORCE) else ABORT_MESSAGE]
                               if lift else [])
         if result is not None:
-            self._press_cell = self.cell_at(*self._tracker.origin)
-            messages += self._on_press(t, result)
+            self._press_cell = self.cell_at(*self._tracker.origin) if self._tracker.origin else None
+            messages += self._on_press(t, result, counted=self._tracker.origin is not None)
         return messages
 
     def _resume(self, press):
@@ -142,16 +158,29 @@ class Session:
         self.paused = None
         return ['已恢复正常，可以重新按压']
 
+    def _hold(self, press):
+        """不在按压时断流或数据失效：从端已暂停，这里只提示。"""
+        if press.state not in HOLD_REASONS or self.paused is not None:
+            return []
+        self.paused = f'设备故障：{HOLD_REASONS[press.state]}'
+        self.faults += 1
+        return [f'{self.paused}；已暂停，请检查设备']
+
+    def tick(self, t):
+        """没有从端数据时也要计时：只检查时间限制。"""
+        if not self.finished and self.t_start is not None and t - self.t_start >= self.time_limit:
+            self._finish(t, Outcome.TIMEOUT)
+
     def robot_stop(self, t):
         """机械臂碰撞保护或急停：终止本局，不允许直接重按。"""
         if not self.finished:
             self._finish(t, Outcome.FAULT)
 
     # ---------------- 按压结果 ----------------
-    def _on_press(self, t, result):
+    def _on_press(self, t, result, counted=True):
         cell, advised = self._press_cell, self.target
         index = len(self.presses) + 1
-        self.invalid += result.quality is Quality.INVALID
+        self.invalid += counted and result.quality is Quality.INVALID
         self.mistakes += result.mistake
         self.faults += result.quality is Quality.FAULT
         bad = result.quality in (Quality.INVALID, Quality.FAULT) and not result.mistake
@@ -159,8 +188,8 @@ class Session:
         if result.stop in PAUSE_STOPS:
             self.paused = result.reason
         if cell is None:
-            self.presses.append(PressRecord(index, t, None, advised, False, 0, result, Cell.UNKNOWN))
-            return ['按在板外，已计入总次数']
+            self.presses.append(PressRecord(index, t, None, advised, False, 0, result, Cell.UNKNOWN, counted))
+            return ['按在板外，已计入总次数' if counted else f'{result.reason}。不计次数，请重新按压']
         attempt = self._attempts[cell] = self._attempts.get(cell, 0) + 1
         message = self._learn(cell, result)
         self.probe = cell
@@ -244,7 +273,7 @@ class Session:
         if self.route:   # 路线虽已打通，也要先弄清走过的格子
             self.options, self.route = [Option(doubt, tuple(self.route), 0.0, 1)], None
             return
-        self.options = self.planner.options(self.probe)
+        self.options = self.planner.options(self.probe, self.car)
         cell = doubt or self._retest
         if cell is not None and (not self.options or self.options[0].cell != cell):
             # 需要复测的格子排在最前。借用经过它的备选路线；没有则沿用首选路线
@@ -270,27 +299,31 @@ class Session:
         return last
 
     def _drive(self, t):
+        if self.finished:   # 本帧刚被急停、误通行等终止：小车不能再动
+            return
         if not self.route and not self.options:
             self._finish(t, Outcome.NO_PATH)
-            return []
+            return
         if t - self._car_time < self.planner.times.car:
-            return []
+            return
         self._car_time = t
         goal = self._car_goal()
         if goal == self.car:
-            return []
+            return
         path = shortest_path(self.car, goal, lambda c: self.planner.is_hard(c) or c == self.car)
         if path is None:
-            return []
+            return
         self.car = path[1]
         self.car_trail.append(self.car)
         if self.hazard and self.hazard(self.car):
             self._finish(t, Outcome.STUCK)
         elif self.car == self.planner.goal and self.route:
             self._finish(t, Outcome.DONE)
-        return []
 
     def _finish(self, t, outcome):
+        """唯一设置结局的地方。结局一旦确定就不再改变。"""
+        if self.finished:
+            return
         self.outcome, self.t_end = outcome, t
 
     @property
@@ -298,7 +331,7 @@ class Session:
         return len(self.car_trail) - 1
 
     def advice_text(self):
-        texts = {Outcome.DONE: f'到达终点：按压 {len(self.presses)} 次，小车走了 {self.car_steps} 步',
+        texts = {Outcome.DONE: f'到达终点：按压 {self.press_count} 次，小车走了 {self.car_steps} 步',
                  Outcome.NO_PATH: '结束：没有找到可走的路线',
                  Outcome.STUCK: f'陷车：{fmt(self.car)} 其实是软格，本轮失败',
                  Outcome.FALSE_PASS: f'本轮失败：小车走过的 {"、".join(map(fmt, self.passed_soft))} '

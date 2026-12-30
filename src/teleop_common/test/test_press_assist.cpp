@@ -22,6 +22,17 @@ static int failures = 0;
     }                                                              \
   } while (0)
 
+// 真实读数总有微小变化；这里给不带噪声的测试加上，避免被当成读数卡死
+struct Assist : PressAssist {
+  using PressAssist::PressAssist;
+  long n = 0;
+  Vec3 update(double dt, const Vec3& cmd, bool engaged, bool fresh, bool valid, Vec3 p, double f, bool fault = false) {
+    const double e = 1e-9 * (++n % 2);
+    p.z += e;
+    return PressAssist::update(dt, cmd, engaged, fresh, valid, p, f + e, fault);
+  }
+};
+
 struct Plant {
   double k_top = 8, cover = 0, k_low = 8;  // N/mm；压过 cover mm 之后变成 k_low
   double K = 200, D = 30, m = 3;           // 真机参数
@@ -43,7 +54,7 @@ static Result run(const Plant& q, PressAssistParams a, const Hand& hand, unsigne
   std::normal_distribution<double> n(0, 1);
   const double dt = 0.001;
   Vec3 p(0.5, 0, 0.42), v, cmd = p;
-  PressAssist s(a, p);
+  Assist s(a, p);
   Result out;
   Vec3 last = p;
   double contact_xy = -1;
@@ -153,7 +164,7 @@ static void testAbortAndUnsettled() {
   PressAssistParams a;
   a.enabled = true;
   a.surface_z = 0.4;
-  PressAssist s(a, Vec3(0.5, 0, 0.41));
+  Assist s(a, Vec3(0.5, 0, 0.41));
   const Vec3 cmd(0.5, 0, 0.30);
   Vec3 p(0.5, 0, 0.3995);
   for (int i = 0; i < 5000 && s.report().state != PressState::Load; ++i) s.update(0.001, cmd, true, true, true, p, 1.1);
@@ -162,7 +173,7 @@ static void testAbortAndUnsettled() {
   CHECK(s.report().stop == PressStop::ForceAbort, "stop=%d", int(s.report().stop));
 
   // 一直弹跳：重试一次后判为不稳定，不会无限试
-  PressAssist u(a, Vec3(0.5, 0, 0.41));
+  Assist u(a, Vec3(0.5, 0, 0.41));
   for (int i = 0; i < 20000 && u.report().done_id == 0; ++i) {
     const bool touch = (i / 40) % 2 == 0;
     const Vec3 out = u.update(0.001, cmd, true, true, true, p, touch && p.z < 0.4 ? 1.5 : 0.0);
@@ -178,7 +189,7 @@ static void testWaitHandAndRepeat() {
   a.enabled = true;
   a.surface_z = 0.4;
   Vec3 p(0.5, 0, 0.42), v, cmd = p, last = p;
-  PressAssist s(a, p);
+  Assist s(a, p);
   double jump = 0, min_wait = 1;
   double t_wait = 0;
   for (double t = 0; t < 30 && s.report().done_id < 2; t += 0.001) {
@@ -205,7 +216,7 @@ static void testWaitHandAndRepeat() {
 
 static void testDisabledAndParams() {
   PressAssistParams a;
-  PressAssist s(a, Vec3());
+  Assist s(a, Vec3());
   const Vec3 c(0.1, 0.2, 0.3);
   CHECK((s.update(0.001, c, true, true, true, Vec3(), 99) - c).norm() == 0, "关闭时应直接透传");
   bool threw = false;
@@ -271,7 +282,7 @@ static void testBadMeasurement() {
   a = PressAssistParams();
   a.enabled = true;
   a.surface_z = 0.4;
-  PressAssist s(a, Vec3(0.5, 0, 0.41));
+  Assist s(a, Vec3(0.5, 0, 0.41));
   const Vec3 cmd(0.5, 0, 0.30);
   const Vec3 p(0.5, 0, 0.3995), bad(0.5, 0, std::nan(""));
   for (int i = 0; i < 5000 && s.report().state != PressState::Load; ++i) s.update(0.001, cmd, true, true, true, p, 1.1);
@@ -281,20 +292,8 @@ static void testBadMeasurement() {
   Vec3 up = p;
   for (int i = 0; i < 1000; ++i) up = s.update(0.001, cmd, true, true, true, up, 0.0);
   CHECK(s.report().done_id == 1, "位置恢复后没有结束");
-  // 加载中位置读数卡死：力照样上升，但不能当成极硬
-  for (bool frozen : {false, true}) {
-    PressAssist z(a, Vec3(0.5, 0, 0.41));
-    Vec3 q2(0.5, 0, 0.3995);
-    for (int i = 0; i < 20000 && z.report().stop == PressStop::None; ++i) {
-      const PressReport& r = z.report();
-      if (!frozen) q2.z = 0.3995 + 1e-9 * (i % 2);
-      z.update(0.001, cmd, true, true, true, q2, r.state == PressState::Load ? r.target_force : 1.1);
-    }
-    CHECK(z.report().stop == (frozen ? PressStop::BadData : PressStop::Hard), "卡死=%d stop=%d", frozen,
-          int(z.report().stop));
-  }
   // 一开始位置就无效：不下压
-  PressAssist w(a, Vec3(0.5, 0, 0.45));
+  Assist w(a, Vec3(0.5, 0, 0.45));
   Vec3 out;
   for (int i = 0; i < 5000; ++i) out = w.update(0.001, cmd, true, true, true, bad, 0.0);
   CHECK(out.finite() && out.z > a.surface_z && w.report().press_id == 0, "位置无效时仍下压到 %.4f", out.z);
@@ -308,7 +307,7 @@ static void testRecovery() {
     a.enabled = true;
     a.surface_z = 0.4;
     Vec3 p(0.5, 0, 0.42), v, cmd = p;
-    PressAssist s(a, p);
+    Assist s(a, p);
     double t_fault = -1, t_clear = -1, t_free = -1, z_low = 1;
     for (double t = 0; t < 30 && s.report().done_id < 2; t += 0.001) {
       const auto st = s.report().state;
@@ -334,9 +333,10 @@ static void testRecovery() {
 
 // ---- 停止逻辑的边界情况：直接给定位置和力，逐个条件检查 ----
 struct Bench {
-  PressAssist s;
+  Assist s;
   Vec3 cmd{0.5, 0, 0.30}, p{0.5, 0, 0.3995}, out;
   double t = 0;
+  void track() { p.z += std::max(-0.001, std::min(0.001, std::max(0.3995, out.z) - p.z)); }  // 机械臂跟随目标
   static PressAssistParams params() {
     PressAssistParams a;
     a.enabled = true;
@@ -345,7 +345,6 @@ struct Bench {
   }
   Bench() : s(params(), Vec3(0.5, 0, 0.41)) {}
   void step(double f) {
-    p.z += 1e-9 * ((int(t * 1000) % 2) ? 1 : -1);  // 读数总有微小变化
     out = s.update(0.001, cmd, true, true, true, p, f);
     t += 0.001;
   }
@@ -384,7 +383,7 @@ static void testStopLogic() {
     double touch = 0;
     b.until(20, [&] { return b.s.report().stop != PressStop::None; }, [&] {
       if (!b.s.report().retried) return b.t < 0.05 ? 1.5 : 0.0;
-      b.p.z = std::max(0.3995, b.out.z);          // 跟着目标抬起，再慢慢放下
+      b.track();          // 跟着目标抬起，再慢慢放下
       if (b.p.z > 0.3996 || touch > 0.05) return 0.0;
       touch += 0.001;
       return 1.5;
@@ -397,7 +396,7 @@ static void testStopLogic() {
     b.until(20, [&] { return b.s.report().done_id == 1; }, [&] {
       if (!b.s.report().retried) return b.t < 0.05 ? 1.5 : 0.0;
       if (b.in(PressState::Load)) return b.s.report().target_force;
-      b.p.z = std::max(0.3995, b.out.z);
+      b.track();
       return b.p.z > 0.3996 ? 0.0 : 1.1;
     });
     CHECK(b.s.report().stop == PressStop::Hard && b.s.report().retried, "重试没有成功 stop=%d", int(b.s.report().stop));
@@ -413,7 +412,10 @@ static void testStopLogic() {
     Bench c;
     c.toLoad(1);
     for (int i = 0; i < 60; ++i) c.step(0.0);  // 先失去接触，还在 0.25 s 以内
-    c.p.z = 0.3995 - 0.0085;                  // 再超过 8 mm
+    for (int i = 0; i < 10; ++i) {            // 再降到零点以下 8.5 mm
+      c.p.z -= 0.00085;
+      c.step(0.0);
+    }
     for (int i = 0; i < 3 && c.in(PressState::Load); ++i) c.step(0.0);
     CHECK(c.s.report().stop == PressStop::LostContact && c.s.report().n_levels == 1, "stop=%d state=%d",
           int(c.s.report().stop), int(c.s.report().state));
@@ -466,7 +468,103 @@ static void testStopLogic() {
   }
 }
 
+// 数据失效和断流：在按压中、悬空和接近时各种情况
+static void testDataLoss() {
+  const PressAssistParams a = Bench::params();
+  // 读数卡死 0.1 s：加载中停下；悬空时暂停
+  for (bool force : {true, false}) {
+    PressAssist s(a, Vec3(0.5, 0, 0.41));
+    const Vec3 cmd(0.5, 0, 0.30);
+    double t_stuck = -1, t = 0, f = 1.1;
+    Vec3 p(0.5, 0, 0.3995);
+    for (; t < 10 && s.report().stop == PressStop::None; t += 0.001) {
+      const PressReport& r = s.report();
+      if (t_stuck < 0 && r.n_levels >= 1) t_stuck = t;
+      const double e = 1e-9 * (int(t * 1000 + 0.5) % 2 + 1);
+      if (!(t_stuck >= 0 && force)) f = (r.state == PressState::Load ? r.target_force : 1.1) + e;
+      if (!(t_stuck >= 0 && !force)) p.z = 0.3995 + e;
+      s.update(0.001, cmd, true, true, true, p, f);
+    }
+    CHECK(s.report().stop == (force ? PressStop::ForceInvalid : PressStop::BadData) && t - t_stuck < 0.12,
+          "卡死 force=%d stop=%d %.3f s", force, int(s.report().stop), t - t_stuck);
+    PressAssist h(a, Vec3(0.5, 0, 0.45));
+    int n = 0;
+    for (; n < 300; ++n) h.update(0.001, Vec3(0.5, 0, 0.45), true, true, true, Vec3(0.5, 0, 0.45 + 1e-9 * (force ? n % 2 : 0)),
+                                  force ? 0.2 : 1e-9 * (n % 2));
+    CHECK(h.report().state == PressState::HoldSensor, "悬空卡死 force=%d state=%d", force, int(h.report().state));
+  }
+  // 加载中位置突跳 20 mm：不能当成压得很深而判软
+  {
+    Bench b;
+    b.toLoad(1);
+    b.p.z -= 0.02;
+    b.step(1.5);
+    CHECK(b.s.report().stop == PressStop::BadData, "突跳 stop=%d", int(b.s.report().stop));
+  }
+  // 力信号有抖动但不随下压上升：及时停下，不靠 6 s 超时
+  {
+    Bench b;
+    b.toLoad(1);
+    const double t = b.until(6, [&] { return !b.in(PressState::Load); }, [] { return 1.2; });
+    CHECK(b.s.report().stop == PressStop::ForceInvalid && b.p.z - b.out.z < 0.03, "stop=%d t=%.2f 目标多压 %.1f mm",
+          int(b.s.report().stop), t, (b.p.z - b.out.z) * 1e3);
+  }
+  // 顶住硬板却没有力，或者力的方向相反：接近时就暂停
+  for (double f : {0.0, -1.5}) {
+    Bench b;
+    b.p.z = 0.4;
+    b.step(0.0);
+    double low = 1;
+    b.until(8, [&] { return b.in(PressState::HoldSensor); }, [&] {
+      b.p.z = std::max(0.4, b.out.z);
+      low = std::min(low, b.out.z);
+      return b.p.z > 0.4 ? 0.0 : f;
+    });
+    CHECK(b.in(PressState::HoldSensor) && b.s.report().press_id == 0 && low > 0.4 - 0.0115, "f=%.1f state=%d 最低 %.4f", f,
+          int(b.s.report().state), low);
+  }
+  // 悬空时断流 / 主端报告故障 / 力失效：暂停在原处；恢复 0.5 s 并且手抬到探头高度后才继续
+  for (int kind = 0; kind < 3; ++kind) {
+    Assist s(a, Vec3(0.5, 0, 0.42));
+    Vec3 p(0.5, 0, 0.42), cmd = p, out;
+    auto tick = [&](int n, bool bad) {
+      for (int i = 0; i < n; ++i) {
+        out = s.update(0.001, cmd, true, !(bad && kind == 0), !(bad && kind == 2), p, 0.0, bad && kind == 1);
+        p = out;
+      }
+    };
+    tick(200, false);
+    CHECK(s.report().state == PressState::Free, "kind=%d", kind);
+    cmd = Vec3(0.55, 0, 0.36);  // 断流期间手已经移开并压低
+    tick(1000, true);
+    CHECK(s.report().state == (kind == 2 ? PressState::HoldSensor : PressState::HoldComm), "kind=%d state=%d", kind,
+          int(s.report().state));
+    CHECK(std::fabs(out.x - 0.5) < 0.012 && out.z > 0.4035, "暂停时仍在移动 x=%.3f z=%.4f", out.x, out.z);
+    const double x = out.x;
+    tick(400, false);
+    CHECK(s.report().state >= PressState::HoldComm && out.x == x, "0.4 s 就恢复了 kind=%d", kind);
+    tick(2000, false);
+    CHECK(s.report().state == PressState::WaitHand && s.report().press_id == 0, "手还压低着就恢复跟随 kind=%d", kind);
+    cmd.z = 0.43;
+    tick(500, false);
+    CHECK(s.report().state == PressState::Free, "手抬起后没有恢复 kind=%d state=%d", kind, int(s.report().state));
+  }
+  // 正常松开 B0、启动时还没有主端：都不是故障
+  Assist s(a, Vec3(0.5, 0, 0.42));
+  const Vec3 p(0.5, 0, 0.42);
+  for (int i = 0; i < 500; ++i) s.update(0.001, p, false, false, true, p, 0.0);
+  CHECK(s.report().state == PressState::Free, "启动时 state=%d", int(s.report().state));
+  for (int i = 0; i < 500; ++i) s.update(0.001, p, false, true, true, p, 0.0);
+  CHECK(s.report().state == PressState::Free, "松开 B0 state=%d", int(s.report().state));
+  // 按压中主端报告故障：按断流处理，不算玩家抬手
+  Bench b;
+  b.toLoad(1);
+  b.s.update(0.001, b.cmd, false, true, true, b.p, 2.0, true);
+  CHECK(b.s.report().stop == PressStop::CommLost, "主端故障 stop=%d", int(b.s.report().stop));
+}
+
 int main() {
+  testDataLoss();
   testStopLogic();
   testRecovery();
   testSharedCases();

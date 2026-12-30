@@ -38,6 +38,7 @@ enum StatusBits : uint32_t {
 // CommandPacket::flags 标志位
 enum CommandFlags : uint16_t {
   kCmdFlagNoTarget = 1u << 0,  // 目标无效（Leader 还在等第一个状态包）：Follower 只回状态、不更新目标
+  kCmdFlagFault = 1u << 1,     // Leader 因断流、力源失效、卡顿或设备故障而松开离合，不是操作者松手
 };
 
 // 按 4 字节对齐：字段偏移和总长度与 pack(1) 完全相同（下面有 static_assert），线上格式不变；

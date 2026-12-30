@@ -31,6 +31,7 @@ from .session import ABORT_MESSAGE, LIFT_MESSAGE, Outcome, Session, fmt
 
 COLORS = {Cell.UNKNOWN: (0.95, 0.95, 0.95), Cell.HARD: (0.25, 0.75, 0.35),
           Cell.SOFT: (0.90, 0.25, 0.25), Cell.PENDING: (0.98, 0.80, 0.15)}
+PRESS_TIMEOUT = 0.3   # /teleop/press 超过这么久没有更新就算数据中断 (s)
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
@@ -58,7 +59,7 @@ class ExplorerNode(Node):
         self.press_source = p('press_source', 'assist').value
         if self.press_source not in ('assist', 'stream'):
             raise ValueError('press_source 只能是 assist（从端逐级加力）或 stream（旧方法）')
-        self.time_limit = float(p('time_limit', 300.0).value)
+        self.time_limit = float(p('time_limit', 0.0).value) or None   # 0 = 按最慢路线自动计算
         self.times = Times(*(float(p(f'times.{k}', getattr(Times, k)).value) for k in ('press', 'car', 'travel')))
         self.meta = {'layout': {'quarter_turns': turns, 'swap': swap}, 'press_source': self.press_source}
         defaults = PressParams().to_dict()
@@ -74,7 +75,7 @@ class ExplorerNode(Node):
         self.session = self.recorder = None
         self.force, self.force_time = None, 0.0
         self.press, self.press_time = None, 0.0
-        self.last_t = self.stamp = 0.0
+        self.last_t = self.stamp = self.last_ok = 0.0
         self.silent = False          # 从端数据中断
         self.tip = None
         self.trail = deque(maxlen=1500)
@@ -197,14 +198,17 @@ class ExplorerNode(Node):
         now = time.monotonic()
         if self.robot_stopped() and now - self.press_time > 1.0:
             self.press = None   # 通知早已发完又有了位姿：从端已重新启动
-        if self.silent:
-            self.silent = False
-            self.get_logger().info('从端数据已恢复，继续')
-            if self.session is not None and not self.session.finished:
-                self.set_text(self.session.advice_text())
         if self.session is None or self.frame is None or now - self.last_t < 1.0 / self.max_rate:
             return
         self.last_t = now
+        if self.press_source == 'assist' and (self.press is None or now - self.press_time > PRESS_TIMEOUT):
+            return   # 只有位姿、没有按压状态：不能用旧状态继续，由 draw() 提示数据中断
+        self.last_ok = now
+        if self.silent:
+            self.silent = False
+            self.get_logger().info('从端数据已恢复，继续')
+            if not self.session.finished:
+                self.set_text(self.session.advice_text())
         p = msg.pose
         tip = (p.position.x, p.position.y, p.position.z)
         if self.probe_offset:
@@ -231,10 +235,7 @@ class ExplorerNode(Node):
         fn = self.frame.normal_force(self.force) if self.force is not None else 0.0
         stamp = self.stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9 or now
         count = len(self.session.presses)
-        press = None
-        if self.press_source == 'assist':
-            # 第一次接触之前从端不发 /teleop/press，用空状态代替
-            press = self.press or PressTelemetry.from_values([0] * 22)
+        press = self.press if self.press_source == 'assist' else None
         messages = self.session.update(stamp, x, y, h, fn, press)
         self.recorder.track(stamp, x, y, h, fn)
         if not self.trail or sum((a - b) ** 2 for a, b in zip(self.trail[-1], tip)) > 1e-6:
@@ -271,7 +272,12 @@ class ExplorerNode(Node):
     def draw(self):
         if self.session is None or self.frame is None:
             return
-        if self.last_t and not self.silent and not self.session.finished and time.monotonic() - self.last_t > 1.0:
+        if self.silent and not self.session.finished:   # 断线期间计时不停
+            self.session.tick(self.stamp + time.monotonic() - self.last_ok)
+            if self.session.finished:
+                self.announce()
+                self.finish()
+        if self.last_ok and not self.silent and not self.session.finished and time.monotonic() - self.last_ok > 1.0:
             self.silent = True
             text = '从端数据中断，已暂停：请检查从端程序和网络，恢复后自动继续（计时不停）'
             self.get_logger().warn(text)
@@ -341,7 +347,7 @@ class ExplorerNode(Node):
         hint = (s.outcome.value.upper() if s.finished else 'PAUSED' if s.paused or self.silent else
                 'LIFT' if lifting else
                 f'PRESS>{fmt(s.target)}' if s.target else 'DRIVE')
-        lines = [hint, f'presses={len(s.presses)}', f'car={fmt(s.car)}',
+        lines = [hint, f'presses={s.press_count}', f'car={fmt(s.car)}',
                  f'depth={p.depth if p else s.detector.depth:.1f}mm']
         if p and p.state is AssistState.LOAD:
             lines.append(f'load={p.target:.0f}N')

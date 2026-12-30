@@ -51,7 +51,8 @@ def test_bad_depth_never_becomes_passable(tmp_path, extra, word):
 
 
 @pytest.mark.parametrize('fault,word', [('force_spike', '力超过保护值'), ('force_lost', '力信号失效'),
-                                        ('comm_lost', '通信中断')])
+                                        ('force_frozen', '力信号失效'), ('pose_frozen', '数据异常'),
+                                        ('pose_jump', '数据异常'), ('comm_lost', '通信中断')])
 def test_game_continues_after_recovery(tmp_path, fault, word):
     """第 2 次按压时注入 2 s 故障：故障期间不能再按，恢复后接着玩完并有成绩。"""
     said = []
@@ -60,8 +61,26 @@ def test_game_continues_after_recovery(tmp_path, fault, word):
     text = '\n'.join(said)
     assert word in text and '已暂停' in text and '已恢复正常' in text
     assert result['outcome'] == 'done' and result['correct'] and result['total_presses'] == 11
-    assert session.presses[2].t - session.presses[1].t > 2.0    # 故障期间没有新的按压
-    assert result['score']['presses'] == pytest.approx(25 * 10 / 11, abs=0.1) and session.paused is None
+    if fault != 'pose_jump':                                    # 突跳只有一瞬间
+        assert session.presses[2].t - session.presses[1].t > 2.0    # 故障期间没有新的按压
+    assert result['score']['presses'] == pytest.approx(25 * 13 / 16, abs=0.1) and session.paused is None
+
+
+@pytest.mark.parametrize('fault,word', [('comm_lost', '通信中断'), ('force_frozen', '数据失效'), ('pose_frozen', '数据失效')])
+def test_fault_while_moving_pauses_and_resumes(tmp_path, fault, word):
+    said, extra = [], [f'--sim_fault={fault}', '--sim_fault_air=true', '--sim_fault_s=2']
+    with Link(load_board(2), FOLLOWER, True, 54041, REALISTIC + extra) as link:
+        session, result = play(load_board(2), PressParams(c0=SIM_C0), link, Recorder(tmp_path), say=said.append)
+    assert any(word in m and '已暂停' in m for m in said) and '已恢复正常，可以重新按压' in said
+    assert result['outcome'] == 'done' and result['correct'] and result['total_presses'] == 10 and session.faults == 1
+
+
+def test_display_link_lost_during_a_press(tmp_path):
+    """显示端 3 s 收不到数据，期间按压还在继续：不崩溃，也不会记错格子。"""
+    with Link(load_board(2), FOLLOWER, True, 54051, REALISTIC + ['--sim_fault=monitor_lost', '--sim_fault_s=3']) as link:
+        session, result = play(load_board(2), PressParams(c0=SIM_C0), link, Recorder(tmp_path), say=lambda *_: None)
+    assert result['outcome'] == 'done' and result['correct'] and result['false_block'] == []
+    assert result['total_presses'] + result['lost_presses'] == len(session.presses) and result['total_presses'] <= 10
 
 
 def test_robot_stop_ends_the_game(tmp_path):

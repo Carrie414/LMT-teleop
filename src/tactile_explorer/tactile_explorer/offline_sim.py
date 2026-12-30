@@ -22,7 +22,7 @@ from .calibration import compute_thresholds, read_c0, read_presses
 from .maps import MAPS, load_board, random_board, verify
 from .planner import Action, Cell, FINISHED, POLICIES, Planner
 from .press import PressParams, classify
-from .route_planner import RoutePlanner
+from .route_planner import CarSim, RoutePlanner
 
 RULES = POLICIES + ('FAST',)
 
@@ -58,17 +58,20 @@ def read_cell(board, cell, seed, model, params):
 def run_fast(board, seed, model, params):
     """最快路线规则，每次都按首选。correct = 路线上没有误判的软格。"""
     planner, probe, presses, travel = RoutePlanner(board.start, board.goal), board.start, 0, 0.0
+    car = CarSim(planner)
     while True:
         path = planner.hard_path()
-        options = [] if path else planner.options(probe, limit=1)
+        options = [] if path else planner.options(probe, car.cell, limit=1)
         if not options:
             break
         cell = options[0].cell
-        travel += math.dist(cell, probe)
+        distance = math.dist(cell, probe)
+        travel += distance
         probe = cell
         again = planner.cells[cell] is Cell.PENDING
         verdict, n = read_cell(board, cell, seed, model, params)
         presses += n
+        car.advance(options[0].route, distance * planner.times.travel + n * planner.times.press)
         planner.cells[cell] = Cell.PENDING if verdict is Cell.UNKNOWN else verdict
         if again and verdict is Cell.UNKNOWN:
             planner.exhausted.add(cell)

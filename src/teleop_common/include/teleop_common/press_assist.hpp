@@ -16,6 +16,8 @@
 //     控制柜碰撞检测、急停按钮。默认参数只是仿真初值，真机必须逐项确认（见 requireRealParams）
 //   * 加载、卸载期间水平位置冻结，不会被手带着横向滑
 //   * 超力、力源失效、断流或数据异常中止后，要连续 0.5 s 恢复正常（力有效且接近 0、命令新鲜、离合接合）才允许再按
+//   * 不在按压时断流或传感器失效：进入 Hold，水平不动，退到板面以上；恢复正常 0.5 s 后，手抬到探头高度才继续
+//   * 数据失效不只看“无效”标志：无效数字、读数卡死 0.1 s、位置突跳、力的方向相反、压下去却没有力，都算失效
 //   * 抬起后停在 lift 高度，等手柄也抬到这个高度才恢复跟随，避免跳动
 //   * 板面近似水平：按压方向固定为基座 -z，环境对末端的力向上为正（与 Franka 的约定一致）
 //   * 不分配内存，不加锁，可以放在实时回调里
@@ -35,7 +37,10 @@
 
 namespace teleop {
 
-enum class PressState : uint8_t { Free = 0, Approach = 1, Settle = 2, Load = 3, Unload = 4, WaitHand = 5 };
+enum class PressState : uint8_t { Free = 0, Approach = 1, Settle = 2, Load = 3, Unload = 4, WaitHand = 5,
+  HoldComm = 6,    // 不在按压时主端断流：暂停
+  HoldSensor = 7,  // 不在按压时力或位置数据失效：暂停
+};
 
 // 停止原因。数值写进监视包，与 tactile_explorer/press.py 的 Stop 一致，改动时两边一起改
 enum class PressStop : uint8_t {
@@ -217,24 +222,40 @@ class PressAssist {
   const PressReport& report() const { return r_; }
   bool pressing() const { return r_.state == PressState::Settle || r_.state == PressState::Load; }
 
+  // leader_fault：主端报告自己因故障松开（kCmdFlagFault），按断流处理，不算玩家抬手
   // cmd：主端目标；engaged：离合接合；fresh：命令没有过期；p：末端实际位置；fz：环境对末端的竖直力
-  Vec3 update(double dt, const Vec3& cmd, bool engaged, bool fresh, bool force_valid, const Vec3& measured, double fz) {
+  Vec3 update(double dt, const Vec3& cmd, bool engaged, bool fresh, bool force_valid, const Vec3& measured, double fz,
+              bool leader_fault = false) {
     if (!p_.enabled) return cmd;
-    pose_ok_ = measured.finite();
-    if (pose_ok_) last_p_ = measured;  // 位置不是有效数字：沿用上一次的有效值，且不允许按压
+    fresh = fresh && !leader_fault;
+    checkPose(dt, measured);
+    if (pose_ok_) last_p_ = measured;  // 位置无效：沿用上一次的有效值，且不允许按压
     const Vec3 p = last_p_;
-    force_valid = force_valid && std::isfinite(fz);
+    same_f_t_ = fz == prev_f_ ? same_f_t_ + dt : 0.0;
+    prev_f_ = fz;
+    force_valid = force_valid && std::isfinite(fz) && same_f_t_ < kFrozen;
+    const bool sensors_ok = force_valid && pose_ok_;
+    seen_fresh_ = seen_fresh_ || fresh;
+    seen_sensors_ = seen_sensors_ || sensors_ok;
+    if (r_.state == PressState::Free || r_.state == PressState::Approach ||
+        (r_.state == PressState::WaitHand && !recover_)) {
+      bad_t_ = seen_sensors_ && !sensors_ok ? bad_t_ + dt : 0.0;
+      if (seen_fresh_ && !fresh) hold(PressState::HoldComm);
+      else if (bad_t_ >= kBadSensor || noForce(dt)) hold(PressState::HoldSensor);
+    }
     const double height = (p.z - p_.surface_z) * 1e3;
     if (force_valid) filterForce(dt, fz, height);
     // 快速中止：滤波会让 8 N 的判断晚十几毫秒，所以同时看未滤波的力。要求持续 2 ms，单个尖峰不算
     raw_over_t_ = force_valid && fz - bias_ >= p_.abort_force ? raw_over_t_ + dt : 0.0;
     switch (r_.state) {
       case PressState::Free:
-      case PressState::Approach: follow(dt, cmd, engaged && fresh, force_valid && pose_ok_, p, height); break;
+      case PressState::Approach: follow(dt, cmd, engaged && fresh, sensors_ok, p, height); break;
       case PressState::Settle:
       case PressState::Load: press(dt, cmd, engaged, fresh, force_valid, p); break;
-      case PressState::Unload: unload(dt, p, force_valid && pose_ok_); break;
-      case PressState::WaitHand: waitHand(dt, cmd, engaged && fresh, force_valid && pose_ok_, p); break;
+      case PressState::HoldComm:
+      case PressState::HoldSensor: holding(dt, engaged && fresh && sensors_ok); break;
+      case PressState::Unload: unload(dt, p, sensors_ok); break;
+      case PressState::WaitHand: waitHand(dt, cmd, engaged && fresh, sensors_ok, p); break;
     }
     return out_;
   }
@@ -242,9 +263,46 @@ class PressAssist {
  private:
   static double clamp(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+  void checkPose(double dt, const Vec3& m) {
+    const bool finite = m.finite();
+    const bool same = finite && have_raw_ && m.x == raw_p_.x && m.y == raw_p_.y && m.z == raw_p_.z;
+    same_p_t_ = same ? same_p_t_ + dt : 0.0;
+    const bool jump = finite && have_raw_ && (m - raw_p_).norm() > kPoseJump;
+    if (finite) {
+      raw_p_ = m;
+      have_raw_ = true;
+    }
+    pose_ok_ = finite && !jump && same_p_t_ < kFrozen;
+  }
+
+  // 接近板面时已经顶住或已低于板面，却读不到接触力；或者力的方向相反
+  bool noForce(double dt) {
+    const double above = (out_.z - p_.surface_z) * 1e3, height = (last_p_.z - p_.surface_z) * 1e3;
+    const bool blocked = (last_p_.z - out_.z) * 1e3 > kBlockedLead || height < -p_.max_depth;
+    const bool bad = above <= p_.near_mm && r_.force < p_.contact_force && (blocked || r_.force <= -p_.contact_force);
+    no_force_t_ = bad ? no_force_t_ + dt : 0.0;
+    return no_force_t_ >= kNoForce;
+  }
+
+  void hold(PressState why) {
+    r_.state = why;
+    normal_t_ = no_force_t_ = bad_t_ = 0;
+  }
+
+  void holding(double dt, bool normal) {
+    const double safe = p_.surface_z + p_.near_mm * 1e-3;  // 离开板面；已经更高就不动
+    if (out_.z < safe) out_.z = std::min(safe, std::max(out_.z, last_p_.z - 1e-3) + p_.lift_speed * 1e-3 * dt);
+    normal_t_ = normal && std::fabs(r_.force) < p_.release_force ? normal_t_ + dt : 0.0;
+    if (normal_t_ < kRecover) return;
+    lift_z_ = std::min(out_.z, p_.surface_z + p_.lift_mm * 1e-3);
+    recover_ = false;
+    r_.state = PressState::WaitHand;  // 手抬到探头高度才恢复跟随，不会一恢复就往下压
+  }
+
   void filterForce(double dt, double fz, double height) {
     // 悬空时跟踪零点；读数过大说明碰到了东西，不能当零点
-    const bool air = (r_.state == PressState::Free || r_.state == PressState::WaitHand) && height > kTareHeight;
+    const bool air = (r_.state == PressState::Free || r_.state == PressState::WaitHand ||
+                      r_.state == PressState::HoldComm || r_.state == PressState::HoldSensor) && height > kTareHeight;
     if (air && std::fabs(fz) < kMaxBias) bias_ += (fz - bias_) * std::min(1.0, dt / kTareTau);
     r_.force += (fz - bias_ - r_.force) * std::min(1.0, dt / kForceTau);
   }
@@ -354,13 +412,11 @@ class PressAssist {
     r_.target_force = p_.contact_force + p_.force_step * r_.n_levels;
     hold_t_ = sum_f_ = sum_z_ = lost_t_ = 0;
     count_ = 0;
-    moved_ = false;
+    lead0_ = last_p_.z - out_.z;
   }
 
   void load(double dt, const Vec3& p) {
     load_t_ += dt;
-    moved_ = moved_ || p.z != prev_z_;
-    prev_z_ = p.z;
     r_.depth = (base_z_ - p.z) * 1e3;
     if (r_.force < p_.release_force) {  // 加载中弹跳：本级重测，期间不移动目标
       if (lost_t_ == 0) ++r_.bounces;
@@ -386,8 +442,6 @@ class PressAssist {
       count_ = 0;
     }
     if (hold_t_ >= p_.hold_s && count_ > 0) {
-      // 力升了一级而位置读数一位都没变：读数卡死，不是极硬（再硬的板读数也有微小变化）
-      if (r_.n_levels > 0 && !moved_) return stop(PressStop::BadData, p);
       const double z = sum_z_ / count_;
       if (r_.n_levels == 0) base_z_ = z;  // 零点 = 1 N 那一级的平均高度
       r_.levels[r_.n_levels++] = {sum_f_ / count_, (base_z_ - z) * 1e3};
@@ -397,6 +451,8 @@ class PressAssist {
       startLevel();
     }
     if (r_.n_levels > 0 && r_.depth >= p_.max_depth) return stop(PressStop::Depth, p);
+    // 目标已经多压了很多，力却没有跟着上升：力的读数不可信
+    if ((p.z - out_.z - lead0_) * 1e3 > kBlockedRise) return stop(PressStop::ForceInvalid, p);
     // 方向装反时 max_depth 不起作用，靠这一条及时停下
     if (r_.n_levels > 0 && r_.depth < -kReverseLimit) return stop(PressStop::DepthReversed, p);
     if (load_t_ >= p_.load_timeout_s) stop(PressStop::Timeout, p);
@@ -461,6 +517,12 @@ class PressAssist {
   static constexpr double kSlowTau = 0.2;         // 接近时的减速时间常数 (s)
   static constexpr double kRetryLift = 0.005;     // m
   static constexpr double kRetrySearch = 6.0;     // s
+  static constexpr double kFrozen = 0.1;          // 读数一位不变多久算卡死；真实读数总有微小变化 (s)
+  static constexpr double kPoseJump = 0.003;      // 一个周期内位置最多变化多少 (m)
+  static constexpr double kBadSensor = 0.02;      // 不在按压时，数据失效多久就暂停 (s)
+  static constexpr double kNoForce = 0.1;         // 顶住却没有力持续多久就暂停 (s)
+  static constexpr double kBlockedLead = 10.0;    // 目标领先实际位置多少算顶住 (mm)
+  static constexpr double kBlockedRise = 15.0;    // 一级之内目标多压多少仍不到位算力失效 (mm)
   static constexpr double kRetractTimeout = 1.0;  // 自动退回 5 mm 的时限 (s)
   static constexpr double kRawAbort = 0.002;      // 未滤波的力持续超限多久就中止 (s)
   static constexpr double kZeroForce = 0.05;      // 力连续归零多久才算卸载完成 (s)
@@ -470,9 +532,11 @@ class PressAssist {
   PressAssistParams p_;
   PressReport r_;
   Vec3 out_, last_p_;
-  double prev_z_ = 0;
+  Vec3 raw_p_;
+  double prev_f_ = std::nan(""), same_f_t_ = 0, same_p_t_ = 0, bad_t_ = 0, no_force_t_ = 0, lead0_ = 0;
+  bool have_raw_ = false, seen_fresh_ = false, seen_sensors_ = false;
   double normal_t_ = 0, retract_t_ = 0, raw_over_t_ = 0, zero_t_ = 0;
-  bool pose_ok_ = true, moved_ = false, recover_ = false;
+  bool pose_ok_ = true, recover_ = false;
   double bias_ = 0;
   double cmd_low_ = 0, contact_z_ = 0, base_z_ = 0, lift_z_ = 0;
   double search_speed_ = 0, settle_t_ = 0, stable_t_ = 0, lost_t_ = 0;

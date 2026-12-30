@@ -70,6 +70,8 @@ class AssistState(IntEnum):
     LOAD = 3
     UNLOAD = 4
     WAIT_HAND = 5
+    HOLD_COMM = 6    # 不在按压时主端断流，暂停
+    HOLD_SENSOR = 7  # 不在按压时力或位置数据失效，暂停
 
 
 class Stop(IntEnum):
@@ -100,6 +102,7 @@ MEASURE_STOPS = {Stop.DEPTH_REVERSED: '力增加但探头反向移动，请检�
                  Stop.OVER_CORRECTED: '扣除系统柔度后位移为负，请检查 c0 标定',
                  Stop.BAD_DATA: '力或位移数据异常'}
 PAUSE_STOPS = {*ABORT_STOPS, *FAULT_STOPS, Stop.BAD_DATA}   # 从端确认恢复正常后才允许再按
+HOLD_REASONS = {AssistState.HOLD_COMM: '主端通信中断', AssistState.HOLD_SENSOR: '力或位置数据失效'}
 MIN_LEVEL_FORCE = 0.3   # 相邻两级力差小于它，刚度没有意义 (N)；与 press_assist.hpp 的 kMinLevelForce 一致
 
 
@@ -233,34 +236,52 @@ def judge_levels(levels, stop, params, end=(0.0, 0.0), peak=0.0, bounces=0, slip
 
 
 class AssistTracker:
-    """从实时状态里取出每次按压的结果。逐帧调用 update()。"""
+    """从实时状态里取出每次按压的结果。逐帧调用 update()。
+
+    显示端可能断线：按的是哪一格，只认亲眼看到的接触位置。断线期间开始的按压不知道位置，结果作废；
+    断线期间整次错过的按压计入 lost，由调用者记为无效。
+    """
 
     def __init__(self, params):
         self.params = params
-        self.origin = None           # 接触瞬间的 (x, y)
+        self.origin = None           # 接触瞬间的 (x, y)；没有看到接触时为 None
+        self.lost = 0                # 本帧发现的、没有收到结果的按压次数
         self._id = self._done = None
         self._lifted = True
         self._slip = self._t = 0.0
 
     def update(self, t, x, y, p):
         """返回 (是否刚测完、该抬手了, PressResult 或 None)。"""
+        self.lost = 0
         if self._id is None:         # 第一帧：之前的按压不算
             self._id = self._done = p.press_id
+        if p.press_id < self._id or p.done_id < self._done:   # 编号变小：从端重启过，重新从 0 计
+            self.lost = int(self._done != self._id)
+            self._id = self._done = 0
         if p.press_id != self._id:
-            self._id, self._lifted = p.press_id, False
-            self.origin, self._slip, self._t = (x, y), 0.0, t
+            self.lost += p.press_id - self._id - 1 + (self._done != self._id)
+            self._id, self._done, self._lifted = p.press_id, p.press_id - 1, False
+            seen = p.state in (AssistState.SETTLE, AssistState.LOAD)   # 这期间水平位置冻结
+            self.origin, self._slip, self._t = (x, y) if seen else None, 0.0, t
         if self._done == self._id:
             return False, None
         lift = False
         if p.state in (AssistState.SETTLE, AssistState.LOAD):
-            self._slip = max(self._slip, ((x - self.origin[0]) ** 2 + (y - self.origin[1]) ** 2) ** 0.5)
+            if self.origin is not None:
+                self._slip = max(self._slip, ((x - self.origin[0]) ** 2 + (y - self.origin[1]) ** 2) ** 0.5)
         elif not self._lifted:
             lift = self._lifted = True
         if p.done_id != self._id:
             return lift, None
         self._done = p.done_id
+        if self.origin is None:
+            return lift, lost_press(p.stop)
         return lift, judge_levels(p.levels, p.stop, self.params, (p.end_force, p.end_depth), p.peak, p.bounces,
                                   self._slip, t - self._t)
+
+
+def lost_press(stop=Stop.NONE):
+    return PressResult(Cell.UNKNOWN, '测量无效：按压时显示端断线，不能确定按的是哪一格', quality=Quality.INVALID, stop=stop)
 
 
 class Phase(Enum):

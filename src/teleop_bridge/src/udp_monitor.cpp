@@ -1,7 +1,7 @@
 // udp_monitor.cpp —— 把从端的监视包（MonitorPacket）转成 ROS 2 话题
 //
 //   mock_follower / follower_panda --UDP:50003--> /teleop/ee_pose、/teleop/ee_twist、/teleop/ee_wrench、/joint_states
-//                                             --> /teleop/press（从端启用逐级加力时；字段顺序见 tactile_explorer/protocol.py）
+//                                             --> /teleop/press（逐级加力状态，每包都发；字段顺序见 tactile_explorer/protocol.py）
 //
 // 只读，不参与控制。用 Gazebo 时不需要它（控制器和桥接节点已经发布同名话题）。
 #include <atomic>
@@ -18,7 +18,6 @@
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 
-#include "teleop_common/press_assist.hpp"
 #include "teleop_common/protocol.hpp"
 #include "teleop_common/udp.hpp"
 
@@ -77,8 +76,8 @@ class UdpMonitor : public rclcpp::Node {
         w.wrench.force.x = p.f_ext[0]; w.wrench.force.y = p.f_ext[1]; w.wrench.force.z = p.f_ext[2];
         wrench_pub_->publish(w);
       }
-      // 机械臂碰撞保护或急停的通知：没有启用逐级加力时也要转发
-      if (p.press_id > 0 || p.press_stop == static_cast<uint8_t>(PressStop::RobotStop)) {
+      // 每包都发：探索节点靠它判断从端数据有没有中断，机械臂保护停止也由它通知
+      {
         std_msgs::msg::Float64MultiArray m;
         m.data = {double(p.press_id), double(p.press_done_id), double(p.press_state), double(p.press_stop),
                   double(p.press_levels), double(p.press_bounces), p.press_target, p.press_force, p.press_depth,

@@ -146,7 +146,7 @@ static void testWatchdog() {
   CHECK(o.force.norm() > 0.1);
   Vec3 tgt = o.p_target;
   o = c.step(input(0.6, Vec3(0.02, 0, 0), true, p0, 0.08));  // 80 ms 没有状态包
-  CHECK(o.phase == LeaderPhase::CommLost && o.force.norm() == 0 && o.clutch == 0);
+  CHECK(o.phase == LeaderPhase::CommLost && o.force.norm() == 0 && o.clutch == 0 && o.fault);
   NEAR((o.p_target - tgt).norm(), 0, 1e-12);  // 目标保持
   o = c.step(input(0.7, Vec3(0.02, 0, 0), true, p0, 0.001));  // 通信恢复，但 B0 一直按着
   CHECK(o.phase == LeaderPhase::Released && o.clutch == 0);
@@ -300,7 +300,7 @@ static void testPfForceSourceLost() {
     const Vec3 held = o.p_target;
     o = c.step(nan_case ? pfInput(0.501, Vec3(0, 0, -0.02), true, p0, Vec3(0, 0, NAN))
                         : pfInput(0.501, Vec3(0, 0, -0.02), true, p0, f, false));
-    CHECK(o.force_source_lost && o.phase == LeaderPhase::Released && o.clutch == 0);
+    CHECK(o.force_source_lost && o.phase == LeaderPhase::Released && o.clutch == 0 && o.fault);
     NEAR(o.force.norm(), 0, 1e-12);
     NEAR((o.p_target - held).norm(), 0, 1e-12);
     o = c.step(pfInput(0.6, Vec3(0, 0, -0.02), true, p0, f));
@@ -313,7 +313,7 @@ static void testPfForceSourceLost() {
   LeaderCore pp(baseParams());
   pp.step(pfInput(0, Vec3(), false, p0, f, false));
   auto o = pp.step(pfInput(0.01, Vec3(), true, p0, f, false));
-  CHECK(o.phase == LeaderPhase::Engaged && !o.force_source_lost);
+  CHECK(o.phase == LeaderPhase::Engaged && !o.force_source_lost && !o.fault);
 }
 
 // 闭环仿真：手（质量-弹簧-阻尼）+ Leader + 单向时延 + 刚性墙。返回最后 3 s 手柄速度的均方根

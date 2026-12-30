@@ -129,6 +129,16 @@ def test_robot_stop_and_lost_data(node_module, tmp_path, monkeypatch, source):
     feed(fake.idle(0.1))
     assert '请按压' in node.published['/explore/text'][-1].data
 
+    if source == 'assist':                # 位姿还在、按压状态断了：同样算数据中断
+        stamp = clock[0]
+        for i in range(30):
+            clock[0] = stamp + i * 0.05
+            node.on_pose(Msg(pose=Msg(position=Msg(x=.5, y=0., z=.45), orientation=Msg(x=0., y=0., z=0., w=1.)),
+                             header=Msg(stamp=Msg(sec=1, nanosec=0))))
+            node.draw()
+        assert '数据中断' in node.published['/explore/text'][-1].data
+        clock[0] = stamp
+
     s = node.session
     node.on_press(Msg(data=[0, 0, 0, 14] + [0] * 18))      # 急停通知，之后不再有位姿
     assert s.outcome.value == 'fault' and node.saved
@@ -139,3 +149,14 @@ def test_robot_stop_and_lost_data(node_module, tmp_path, monkeypatch, source):
     node.on_pose(Msg(pose=Msg(position=Msg(x=.5, y=0., z=.45), orientation=Msg(x=0., y=0., z=0., w=1.)),
                      header=Msg(stamp=Msg(sec=1, nanosec=0))))
     assert node.on_reset(None, Msg()).success and node.session is not s
+
+
+def test_time_limit_counts_while_data_is_lost(node_module, tmp_path, monkeypatch):
+    node, fake, clock, feed = make_node(node_module, tmp_path, monkeypatch, time_limit=10.0)
+    feed(fake.idle(0.1))
+    clock[0] += 2.0
+    node.draw()
+    assert not node.session.finished
+    clock[0] += 10.0
+    node.draw()
+    assert node.session.outcome.value == 'timeout' and node.saved

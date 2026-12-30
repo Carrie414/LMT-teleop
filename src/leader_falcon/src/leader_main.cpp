@@ -398,7 +398,7 @@ int main(int argc, char** argv) {
     fillHeader(cp.h, PacketType::Command, ++cmd_seq, t_send, echo_seq, echo_t, echo_delay_us);
     cp.mode = params.mode;
     cp.clutch = out.clutch;
-    cp.flags = out.send_command ? 0 : kCmdFlagNoTarget;
+    cp.flags = static_cast<uint16_t>((out.send_command ? 0 : kCmdFlagNoTarget) | (out.fault ? kCmdFlagFault : 0));
     out.p_target.to(cp.p_target);
     std::copy(out.q_target, out.q_target + 4, cp.q_target);
     out.v_target.to(cp.v_target);

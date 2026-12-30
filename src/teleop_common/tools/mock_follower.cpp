@@ -11,10 +11,11 @@
 //       有实验板时默认启用逐级加力（press_assist.hpp）；--assist=false 恢复为手直接控制下压。
 //
 // --sim_noise_mm / --sim_noise_n / --sim_bias_n / --sim_c0：给位姿和外力读数加噪声、零偏和系统变形 (mm/N)，
-//       用来检查刚度测量在接近真机的读数下是否仍然可靠。默认全为 0。
+//       用来检查刚度测量在接近真机的读数下是否仍然可靠。默认全为 0，只留极小的抖动（真实读数不会一位不变）。
 //
-// --sim_fault=force_spike|force_lost|comm_lost|robot_stop：第 --sim_fault_press 次按压加载时注入一次故障，
+// --sim_fault=force_spike|force_lost|force_frozen|pose_frozen|pose_jump|comm_lost|monitor_lost|robot_stop：第 --sim_fault_press 次按压加载时注入一次故障，
 //       持续 --sim_fault_s 秒（robot_stop 模拟碰撞保护或急停：发出通知后退出）。用来测试中止和恢复。
+//       --sim_fault_air=true：改为在这次按压之前、探头悬空移动时注入。
 //
 // --emu_delay_ms=D：在 mock_follower 内部模拟单向 D ms 的网络延迟（两个方向各 D ms）。
 //       只用于单机预演和测试工具链；阶段 2 的正式数据要用 tc netem 在真实网络上做。
@@ -36,7 +37,9 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "teleop_common/async_logger.hpp"
 #include "teleop_common/board_sim.hpp"
@@ -126,11 +129,14 @@ int main(int argc, char** argv) {
   std::normal_distribution<double> gauss(0.0, 1.0);
   Vec3 f_meas, p_meas = p;  // 上一周期的读数，和真机一样有一个周期的滞后
   const std::string fault = cfg.getString("sim_fault", "");
-  if (!fault.empty() && fault != "force_spike" && fault != "force_lost" && fault != "comm_lost" && fault != "robot_stop") {
-    std::fprintf(stderr, "[mock_follower] sim_fault 只能是 force_spike、force_lost、comm_lost 或 robot_stop\n");
+  const std::vector<std::string> kinds{"", "force_spike", "force_lost", "force_frozen", "pose_frozen", "pose_jump",
+                                       "comm_lost", "monitor_lost", "robot_stop"};
+  if (std::find(kinds.begin(), kinds.end(), fault) == kinds.end()) {
+    std::fprintf(stderr, "[mock_follower] sim_fault 不能是 %s，可选项见文件开头\n", fault.c_str());
     return 2;
   }
   const uint32_t fault_press = static_cast<uint32_t>(cfg.getInt("sim_fault_press", 2));
+  const bool fault_air = cfg.getBool("sim_fault_air", false);
   const double fault_s = cfg.getDouble("sim_fault_s", 2.0);
   double fault_t = -1;  // < 0：还没有触发
   int exit_code = 0;
@@ -209,8 +215,10 @@ int main(int argc, char** argv) {
     const uint64_t now = monoNs();
     if (duration_s > 0 && (now - t0) * 1e-9 >= duration_s) break;
     if (fault_t >= 0) fault_t += dt;
-    else if (!fault.empty() && assist->report().press_id == fault_press && assist->report().state == PressState::Load &&
-             assist->report().n_levels > 0) {
+    else if (!fault.empty() &&
+             (fault_air ? assist->report().done_id + 1 == fault_press && assist->report().state == PressState::Free
+                        : assist->report().press_id == fault_press && assist->report().state == PressState::Load &&
+                              assist->report().n_levels > 0)) {
       fault_t = 0;
       if (fault == "robot_stop") {
         MonitorPacket mp{};
@@ -251,7 +259,8 @@ int main(int argc, char** argv) {
     Vec3 clipped(clampd(raw_target.x, lo[0], hi[0]), clampd(raw_target.y, lo[1], hi[1]),
                  clampd(raw_target.z, lo[2], hi[2]));
     if ((clipped - raw_target).norm() > 1e-9) status |= kStatusTargetClipped;
-    clipped = assist->update(dt, clipped, cp.clutch != 0, fresh, force_ok, p_meas, f_meas.z);
+    clipped = assist->update(dt, clipped, cp.clutch != 0, fresh, force_ok, p_meas, f_meas.z,
+                             (cp.flags & kCmdFlagFault) != 0);
     // 限速
     Vec3 step = clipped - target;
     double maxstep = vmax * dt;
@@ -268,11 +277,16 @@ int main(int argc, char** argv) {
     Vec3 acc = ((target - p) * K - v * D + f_contact) / mass;
     v += acc * dt;
     p += v * dt;
+    const Vec3 f_before = f_meas, p_before = p_meas;
     f_meas = f_contact;
+    f_meas.z += 1e-6 * gauss(rng);
     if (board->enabled()) f_meas.z += bias_f + noise_f * gauss(rng);
     if (faulty && fault == "force_spike") f_meas.z += 12.0;
     p_meas = p;
-    p_meas.z += -f_contact.z * sim_c0 + noise_z * gauss(rng);
+    p_meas.z += -f_contact.z * sim_c0 + (noise_z + 1e-9) * gauss(rng);
+    if (faulty && fault == "force_frozen") f_meas = f_before;
+    if (faulty && fault == "pose_frozen") p_meas = p_before;
+    if (faulty && fault == "pose_jump" && fault_t < 0.01) p_meas.z -= 0.02;
 
     StatePacket sp{};
     uint32_t echo_delay_us = have ? static_cast<uint32_t>(ageSec(monoNs(), rx_mono) * 1e6) : 0;
@@ -290,7 +304,7 @@ int main(int argc, char** argv) {
       out_queue.pop_front();
     }
 
-    if (monitor && now - last_monitor >= 5'000'000ULL) {
+    if (monitor && !(faulty && fault == "monitor_lost") && now - last_monitor >= 5'000'000ULL) {
       last_monitor = now;
       MonitorPacket mp{};
       fillHeader(mp.h, PacketType::Monitor, ++monitor_seq, wallNs(), 0, 0, 0);

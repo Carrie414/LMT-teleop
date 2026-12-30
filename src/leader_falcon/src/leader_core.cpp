@@ -175,6 +175,7 @@ LeaderOutput LeaderCore::step(const LeaderInput& in) {
   }
   button_prev_ = in.button;
   out.phase = phase_;
+  out.fault = unsafe || phase_ == LeaderPhase::CommLost || need_release_;
 
   if (phase_ == LeaderPhase::WaitFirstState) {
     out.send_command = false;
