@@ -14,7 +14,7 @@ from launch_ros.actions import Node
 
 SHARE = get_package_share_directory('tactile_explorer')
 sys.path.insert(0, os.path.join(SHARE, 'launch'))
-from common import common_arguments, explorer, is_true, rviz  # noqa: E402
+from common import common_arguments, dashboard, explorer, is_true, rviz  # noqa: E402
 
 
 def setup(context):
@@ -31,5 +31,6 @@ def generate_launch_description():
              parameters=[os.path.join(SHARE, 'config', 'explorer_real.yaml'), {'base_frame': 'panda_link0'}],
              condition=IfCondition(LaunchConfiguration('use_vision'))),
         OpaqueFunction(function=setup),
+        dashboard(),
         rviz('panda_link0'),
     ])

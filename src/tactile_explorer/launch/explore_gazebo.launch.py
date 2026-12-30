@@ -14,7 +14,7 @@ from launch_ros.actions import Node
 from tactile_explorer.gazebo_board import make_sdf
 
 sys.path.insert(0, os.path.join(get_package_share_directory('tactile_explorer'), 'launch'))
-from common import common_arguments, explorer, get, layout, rviz  # noqa: E402
+from common import common_arguments, dashboard, explorer, get, layout, rviz  # noqa: E402
 
 
 def setup(context):
@@ -38,5 +38,6 @@ def generate_launch_description():
     return LaunchDescription(common_arguments(truth_map=2) + [
         DeclareLaunchArgument('leader_ip', default_value='127.0.0.1', description='Leader 所在机器的 IP'),
         OpaqueFunction(function=setup),
+        dashboard(),
         rviz('fr3_link0'),
     ])

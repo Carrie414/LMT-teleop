@@ -1,54 +1,49 @@
-"""百分制总分：速度 75，按压次数 25。
+"""时间效率评分：得分 = 100 × min(1, 理想用时 / 实际用时)。
 
-满分标准是这张地图的最快走法：事先知道布局，直接沿最快的可走路线逐格按过去。玩家不知道布局，按到软格就会超出标准，
-所以一直照推荐走一般拿不到满分。
-  速度：超过标准用时 10% 以内不扣分，之后均匀减分，到时间上限为 0 分
-  按压：每超出标准次数一次，均匀减分，按满全部 24 格为 0 分
-路线长短和无效按压不单独扣分，代价已体现在用时和次数里。
+理想用时：事先知道真实布局，沿最短可通行路线逐格按过去，小车同时跟进，不按错也不重复。每张地图单独计算。
+按压次数、无效次数和路线长度只作统计，代价已经包含在实际用时里。
+
+本模块读取真值地图，只能由记录和核验端调用，不能传给在线推荐（route_planner、session）。
 """
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 from .planner import N
-from .route_planner import Times, best_run
+from .route_planner import Times, all_routes
 
-SPEED, PRESSES = 75, 25
-GRACE = 0.10              # 用时超过标准多少以内不扣分
-FULL_SCAN = N * N - 1     # 除起点外全部按一遍
+SCORING_VERSION = 'time_efficiency_v1'
 
 
 @dataclass(frozen=True)
 class Reference:
-    presses: int      # 标准按压次数
-    seconds: float    # 标准用时
-
-    @classmethod
-    def of(cls, board, times=Times()):
-        return cls(*best_run(board, times))
+    path: tuple      # 最短可通行路线，含起点和终点
+    length: int      # 步数
+    presses: int     # 理想按压次数：除起点外每格一次
+    seconds: float   # 理想完成时间
 
 
-@dataclass(frozen=True)
-class Score:
-    speed: float
-    presses: float
-
-    @property
-    def total(self):
-        return round(self.speed + self.presses)
-
-    def to_dict(self):
-        return {**{k: round(v, 1) for k, v in asdict(self).items()}, 'total': self.total}
+def simulate_route(route, times):
+    """沿一条全是硬格的路线逐格按过去要多久。小车与探头同时动：一格确认之后、前一格已到达，才开进去。"""
+    confirmed = arrived = 0.0
+    for a, b in zip(route, route[1:]):
+        confirmed += abs(a[0] - b[0]) * times.travel + abs(a[1] - b[1]) * times.travel + times.press
+        arrived = max(arrived, confirmed) + times.car
+    return arrived
 
 
-def _fade(value, full, zero):
-    """value <= full 得 1，之后均匀下降，到 zero 为 0。"""
-    if value <= full:
-        return 1.0
-    return max(0.0, (zero - value) / (zero - full)) if zero > full else 0.0
+def optimal_reference(board, times=Times()):
+    """真实地图上的最短路线基准。等长的最短路线有多条时，取模拟用时最短的一条。"""
+    length = board.shortest_length()
+    if length < 0:
+        raise ValueError(f'{board.name} 没有可走的路线')
+    routes, member, _ = all_routes(board.start, board.goal)
+    soft = [r * N + c for r in range(N) for c in range(N) if board.is_soft((r, c))]
+    fits = (member.sum(1) == length + 1) & ~member[:, soft].any(1)
+    seconds, path = min((simulate_route(routes[i], times), routes[i]) for i in fits.nonzero()[0])
+    return Reference(path, length, length, seconds)
 
 
-def score(seconds, presses, reference, limit):
-    """只对成功到达的一局计分，由调用者判断。limit：本局的时间上限。"""
-    if seconds <= 0 or presses <= 0:
-        raise ValueError('用时和按压次数必须 > 0')
-    return Score(SPEED * _fade(seconds, reference.seconds * (1 + GRACE), limit),
-                 PRESSES * _fade(presses, reference.presses, FULL_SCAN))
+def time_score(actual, optimal):
+    """百分制，1 位小数。只对安全到达终点的一局计分，由调用者判断。"""
+    if not (actual > 0 and optimal > 0):
+        raise ValueError('用时必须 > 0')
+    return round(100 * min(1.0, optimal / actual), 1)

@@ -25,11 +25,13 @@ from .maps import make_board
 from .press import AssistState, AssistTracker, PressDetector, PressParams
 from .protocol import pack_command, parse_monitor, parse_state
 from .recorder import Recorder
-from .route_planner import RoutePlanner, Times
+from .route_planner import RouteStats, RoutePlanner, Times
 from .session import PressRecord, Session, fmt
+from .view import CurveBuffer, snapshot
 
 ORIGIN, YAW, CELL = (0.5, 0.0, 0.40), -90.0, 0.04   # 与 mock_follower 的 board_* 默认值一致
 SIM_C0 = 0.05
+NO_ROUTES = RouteStats(0, 0, 0, 0)   # 批量采集不规划路线
 REALISTIC = ['--stiffness=200', '--damping=30', '--max_target_speed=0.1', '--sim_noise_mm=0.05', '--sim_noise_n=0.1',
              '--sim_bias_n=0.3', f'--sim_c0={SIM_C0}', f'--assist_c0={SIM_C0}']
 
@@ -130,13 +132,13 @@ class Link:
         self.close()
 
 
-def play(board, params, link, recorder, times=Times(), say=print, choose=None):
-    """玩一局，返回 (Session, 结果字典)。choose(session) 可以代替首选格，模拟玩家自己选格。"""
+def play(board, params, link, recorder, times=Times(), say=print, choose=None, window=None):
+    """玩一局，返回 (Session, 结果字典)。choose(session) 可以代替首选格，模拟玩家自己选格。window：WindowProcess。"""
     session = Session(RoutePlanner(board.start, board.goal, times), PressDetector(params), CELL * 1e3,
                       hazard=board.is_soft)
     choose = choose or (lambda s: s.target)
     say(f'>>> {session.advice_text()}')
-    pick = {'n': -1, 'cell': None}
+    pick, curve, shown = {'n': -1, 'cell': None}, CurveBuffer(), 0.0
 
     def goal():
         if pick['n'] != len(session.presses):
@@ -148,8 +150,12 @@ def play(board, params, link, recorder, times=Times(), say=print, choose=None):
             count = len(session.presses)
             messages = session.update(*frame)
             recorder.track(*frame[:5])
-            for rec in session.presses[count:]:
-                recorder.press(rec)
+            recorder.sync(session)
+            t, x, y, height, _, press = frame
+            curve.feed_assist(press, height, _name(session, x, y))
+            if window and t - shown >= 0.1:
+                shown = t
+                window.send(snapshot(session, t, press, press.force, press.depth, curve))
             for m in messages:
                 say(m)
             if len(session.presses) > count and not session.finished:
@@ -159,14 +165,19 @@ def play(board, params, link, recorder, times=Times(), say=print, choose=None):
     except KeyboardInterrupt:
         say('已中断')
     result = recorder.finish(session, truth=board)
+    if window:
+        window.send(snapshot(session, time.monotonic(), curve=curve, result=result))
     if session.finished:
         say(session.advice_text())
-    if result.get('score'):
-        s = result['score']
-        say(f"用时 {session.seconds:.1f} s，总分 {s['total']}（速度 {s['speed']}/75，按压 {s['presses']}/25）")
-        r = result['reference']
-        say(f"满分标准：{r['seconds']} s、{r['presses']} 次（事先知道布局的最快走法）")
+    if result['score'] is not None:
+        say(f"得分 {result['score']:.1f}：用时 {result['actual_time']:.1f} s，理想用时 {result['optimal_time']:.1f} s，"
+            f"多用 {result['extra_time']:.1f} s")
     return session, result
+
+
+def _name(session, x, y):
+    cell = session.cell_at(x, y)
+    return fmt(cell) if cell else '板外'
 
 
 def collect(board, params, link, recorder, reps, seed, say=print):
@@ -181,7 +192,8 @@ def collect(board, params, link, recorder, reps, seed, say=print):
             continue
         cell = order[len(records)]
         attempt = 1 + sum(r.cell == cell for r in records)
-        records.append(PressRecord(len(records) + 1, t, cell, cell, True, attempt, result, result.verdict))
+        records.append(PressRecord(len(records) + 1, t, cell, cell, True, attempt, result, result.verdict,
+                                   routes=NO_ROUTES))
         label = 'hard' if not board.is_soft(cell) else 'soft'
         recorder.press(records[-1], label)
         if len(records) % 25 == 0:
@@ -214,6 +226,7 @@ def main(argv=None):
     ap.add_argument('--seed', type=int, default=0, help='随机地图编号；collect 时也决定按压顺序')
     ap.add_argument('--n_soft', type=int, default=8)
     ap.add_argument('--auto', action='store_true', help='自动操作者（collect 总是自动）')
+    ap.add_argument('--window', action='store_true', help='打开游戏窗口（需要 python3-matplotlib 和 python3-tk）')
     ap.add_argument('--reps', type=int, default=5)
     ap.add_argument('--realistic', action='store_true')
     ap.add_argument('--follower')
@@ -229,7 +242,11 @@ def main(argv=None):
         if a.command == 'play':
             if not auto:
                 print('等待 leader_falcon（P-F 配置见 leader_stage3_pf.conf）……')
-            play(board, params, link, recorder)
+            window = None
+            if a.window:
+                from .dashboard import WindowProcess   # 只有要窗口时才需要 matplotlib
+                window = WindowProcess()
+            play(board, params, link, recorder, window=window)
         else:
             records = collect(board, params, link, recorder, a.reps, a.seed)
             report(board, records)
@@ -237,6 +254,9 @@ def main(argv=None):
                 {'board': board.name, 'truth': board.rows, 'reps': a.reps, 'seed': a.seed, 'follower': options},
                 ensure_ascii=False, indent=2), encoding='utf-8')
     print(f'记录目录：{recorder.dir}')
+    if a.command == 'play' and window:
+        print('关闭窗口后退出')
+        window.wait()
 
 
 if __name__ == '__main__':

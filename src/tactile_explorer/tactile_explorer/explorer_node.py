@@ -3,10 +3,14 @@
 订阅：/teleop/ee_pose、/teleop/ee_wrench（环境作用在末端上的力，基座系）
       /teleop/press（从端逐级加力的状态和结果，press_source = assist 时必需）
       /board/pose、/board/start_goal（use_vision:=true 时由 vision_node 发布）
-发布：/explore/markers（RViz）、/explore/advice（JSON）、/explore/text（中文提示）
+发布：/explore/markers（RViz）、/explore/state（整局快照 JSON，dashboard 窗口用）、
+      /explore/advice（JSON）、/explore/text（中文提示）
 服务：/explore/reset（保存当前记录并重新开始）
 
-真值地图（truth_map）只用于核验、评分，以及仿真里判断小车是否陷车，不参与推荐。
+真值地图（truth_map）只用于核验、评分，以及仿真里判断小车是否陷车，不参与推荐；结束之后才公布。
+
+时间：位姿、力、按压状态各自记录收到的时刻，游戏计时也用同一个本机单调时钟 time.monotonic()，不用消息里的时间戳
+（来自别的机器或仿真时钟，速度可能不同）。需要的数据有一项过期就暂停，由独立的定时器继续计时和判断超时。
 """
 import json
 import time
@@ -22,16 +26,17 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from .geometry import BoardFrame
 from .maps import make_board
-from .planner import Cell, N
+from .planner import N
 from .press import AssistState, Phase, PressDetector, PressParams, Stop
 from .protocol import PressTelemetry
 from .recorder import Recorder
 from .route_planner import RoutePlanner, Times
 from .session import ABORT_MESSAGE, LIFT_MESSAGE, Outcome, Session, fmt
+from .view import RAMP, ROUTE_STYLE, CurveBuffer, cell_view, snapshot
 
-COLORS = {Cell.UNKNOWN: (0.95, 0.95, 0.95), Cell.HARD: (0.25, 0.75, 0.35),
-          Cell.SOFT: (0.90, 0.25, 0.25), Cell.PENDING: (0.98, 0.80, 0.15)}
-PRESS_TIMEOUT = 0.3   # /teleop/press 超过这么久没有更新就算数据中断 (s)
+POSE_TIMEOUT = PRESS_TIMEOUT = 0.3   # 超过这么久没有更新就算中断 (s)；力用参数 wrench_timeout_ms
+WARN_AFTER = 1.0      # 中断持续这么久才提示，短暂抖动只暂停不提示 (s)
+DISPLAY_PERIOD = 0.1  # RViz 和窗口的刷新周期 (s)
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
@@ -73,17 +78,22 @@ class ExplorerNode(Node):
 
         self.frame = None if self.use_vision else BoardFrame.from_yaw(origin, yaw)
         self.session = self.recorder = None
-        self.force, self.force_time = None, 0.0
-        self.press, self.press_time = None, 0.0
-        self.last_t = self.stamp = self.last_ok = 0.0
-        self.silent = False          # 从端数据中断
+        self.force = self.press = None
+        # 各路数据最近一次收到的时刻；None = 还没有收到过
+        self.pose_time = self.force_time = self.press_time = None
+        self.last_t = 0.0
+        self.missing_since = None    # 数据从什么时候开始不全
+        self.silent = False          # 已提示数据中断
+        self.curve = CurveBuffer()
+        self.result = None
+        self.clear_markers = True
         self.tip = None
         self.trail = deque(maxlen=1500)
         self.saved = False
-        self.no_force_warned = False
 
         self.markers = self.create_publisher(MarkerArray, '/explore/markers', LATCHED)
         self.advice_pub = self.create_publisher(String, '/explore/advice', LATCHED)
+        self.state_pub = self.create_publisher(String, '/explore/state', LATCHED)
         self.text_pub = self.create_publisher(String, '/explore/text', LATCHED)
         self.create_subscription(WrenchStamped, '/teleop/ee_wrench', self.on_wrench, qos_profile_sensor_data)
         self.create_subscription(Float64MultiArray, '/teleop/press', self.on_press, qos_profile_sensor_data)
@@ -94,7 +104,8 @@ class ExplorerNode(Node):
             self.get_logger().info('等待 vision_node 给出板的位姿和起终点')
         self.vision_cells = None
         self.create_service(Trigger, '/explore/reset', self.on_reset)
-        self.create_timer(0.05, self.draw)
+        self.create_timer(0.05, self.watch)
+        self.create_timer(DISPLAY_PERIOD, self.draw)
         if not self.use_vision:
             self.begin()
 
@@ -104,8 +115,10 @@ class ExplorerNode(Node):
                                self.cell * 1e3, self.time_limit,
                                self.truth.is_soft if self.simulated and self.truth else None)
         self.recorder = Recorder(self.log_dir, self.name)
-        self.saved = False
+        self.saved, self.result = False, None
         self.trail.clear()
+        self.curve.clear()
+        self.clear_markers = True    # 清掉上一局留下的标记
         self.get_logger().info(f'开始探索，记录目录 {self.recorder.dir}')
         self.announce()
 
@@ -132,13 +145,14 @@ class ExplorerNode(Node):
         if self.saved or self.recorder is None:
             return
         self.saved = True
-        r = self.recorder.finish(self.session, self.meta, self.truth)
-        line = f"已保存：按压 {r['total_presses']} 次，无效 {r['invalid_presses']} 次，小车 {r['car_steps']} 步"
+        r = self.result = self.recorder.finish(self.session, self.meta, self.truth)
+        line = f"已保存：按压 {r['actual_presses']} 次，无效 {r['invalid_presses']} 次，小车 {r['car_steps']} 步"
         if r['outcome'] == 'aborted':
             line += '（未完成，记为 aborted）'
         elif 'correct' in r:
             line += f"，核验{'通过' if r['correct'] else '未通过'}，误通行 {len(r['false_pass'])} 格"
-            line += f"，总分 {r['score']['total']}" if r['score'] else '，本轮无成绩'
+            line += '，本轮无成绩' if r['score'] is None else (
+                f"，得分 {r['score']:.1f}（用时 {r['actual_time']:.1f} s，理想 {r['optimal_time']:.1f} s）")
         if not self.context.ok():  # Ctrl+C 之后 ROS 已关闭，只能直接打印
             print(f'[explorer] {line}', flush=True)
             return
@@ -187,62 +201,87 @@ class ExplorerNode(Node):
     def on_press(self, msg):
         self.press, self.press_time = PressTelemetry.from_values(msg.data), time.monotonic()
         if self.robot_stopped() and self.session is not None and not self.session.finished:
-            self.session.robot_stop(self.stamp)   # 之后不会再有位姿，在这里直接结束
+            self.session.robot_stop(self.press_time)   # 之后不会再有位姿，在这里直接结束
             self.announce()
             self.finish()
 
     def robot_stopped(self):
         return self.press is not None and self.press.stop is Stop.ROBOT_STOP
 
+    # ---------------- 数据是否齐全 ----------------
+    def missing(self, now):
+        """现在缺哪几路数据。逐级加力时力由从端判断并随按压状态上报，所以不要求单独的力话题。"""
+        needed = [('位姿', self.pose_time, POSE_TIMEOUT)]
+        if self.press_source == 'assist':
+            needed.append(('按压状态', self.press_time if self.press else None, PRESS_TIMEOUT))
+        else:
+            needed.append(('力', self.force_time, self.wrench_timeout))
+        return [name for name, at, limit in needed if at is None or now - at > limit]
+
+    def watch(self):
+        """定时检查，不依赖任何一路数据到达：计时、超时，以及数据中断时的暂停。"""
+        s, now = self.session, time.monotonic()
+        if s is None or s.finished:
+            return
+        names = self.missing(now)
+        if names:
+            if self.missing_since is None:
+                self.missing_since = now
+            if s.interrupt(now):
+                self.get_logger().warn(f"{'、'.join(names)}数据中断，本次按压作废，请抬起后重按")
+            seen = self.pose_time or self.force_time or self.press_time
+            if seen and not self.silent and now - self.missing_since > WARN_AFTER:
+                self.silent = True
+                text = f"从端数据中断（{'、'.join(names)}），已暂停：请检查从端程序和网络，恢复后自动继续（计时不停）"
+                self.get_logger().warn(text)
+                self.set_text(text)
+        else:
+            s.tick(now)
+        if s.finished:
+            self.announce()
+            self.finish()
+
+    def recovered(self):
+        if self.silent:
+            self.get_logger().info('从端数据已恢复，继续')
+            if not self.session.finished:
+                self.set_text(self.session.advice_text())
+        self.silent, self.missing_since = False, None
+
     def on_pose(self, msg):
         now = time.monotonic()
+        self.pose_time = now
         if self.robot_stopped() and now - self.press_time > 1.0:
             self.press = None   # 通知早已发完又有了位姿：从端已重新启动
         if self.session is None or self.frame is None or now - self.last_t < 1.0 / self.max_rate:
             return
         self.last_t = now
-        if self.press_source == 'assist' and (self.press is None or now - self.press_time > PRESS_TIMEOUT):
-            return   # 只有位姿、没有按压状态：不能用旧状态继续，由 draw() 提示数据中断
-        self.last_ok = now
-        if self.silent:
-            self.silent = False
-            self.get_logger().info('从端数据已恢复，继续')
-            if not self.session.finished:
-                self.set_text(self.session.advice_text())
         p = msg.pose
         tip = (p.position.x, p.position.y, p.position.z)
         if self.probe_offset:
             q = (p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w)
             tip = tuple(BoardFrame.from_pose(tip, q).to_base((0, 0, self.probe_offset)))
         self.tip = tip
-        if self.force is None or now - self.force_time > self.wrench_timeout:
-            # 力数据中断：放弃当前按压，不用旧力判断软硬
-            if self.press_source == 'assist':
-                pass  # 从端自己会中止并上报“力信号失效”
-            elif self.session.detector.phase is not Phase.AIR:
-                self.session.detector.reset()
-                self.get_logger().warn('力数据中断，本次按压作废，请抬起后重按')
-            elif not self.no_force_warned:
-                self.no_force_warned = True
-                self.get_logger().warn('没有收到 /teleop/ee_wrench，暂时不能判断软硬')
-            if self.press_source == 'stream':
-                return
-        else:
-            self.no_force_warned = False
+        if self.missing(now):
+            self.watch()         # 位姿还在，但力或按压状态断了：不能用旧数据继续
+            return
+        self.recovered()
         if self.session.finished:
             return
         x, y, h = (float(v) * 1e3 for v in self.frame.to_board(tip))
-        fn = self.frame.normal_force(self.force) if self.force is not None else 0.0
-        stamp = self.stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9 or now
-        count = len(self.session.presses)
         press = self.press if self.press_source == 'assist' else None
-        messages = self.session.update(stamp, x, y, h, fn, press)
-        self.recorder.track(stamp, x, y, h, fn)
+        fn = press.force if press else self.frame.normal_force(self.force)
+        messages = self.session.update(now, x, y, h, fn, press)
+        self.recorder.sync(self.session)
+        self.recorder.track(now, x, y, h, fn)
+        cell = self.session.cell_at(x, y)
+        name = fmt(cell) if cell else '板外'
+        if press:
+            self.curve.feed_assist(press, h, name)
+        else:
+            self.curve.feed_stream(self.session.detector, len(self.session.presses), fn, name)
         if not self.trail or sum((a - b) ** 2 for a, b in zip(self.trail[-1], tip)) > 1e-6:
             self.trail.append(tip)
-        if len(self.session.presses) > count:
-            rec = self.session.presses[-1]
-            self.recorder.press(rec)
         if messages:
             if messages in ([LIFT_MESSAGE], [ABORT_MESSAGE]):
                 self.get_logger().info(messages[0])
@@ -272,60 +311,20 @@ class ExplorerNode(Node):
     def draw(self):
         if self.session is None or self.frame is None:
             return
-        if self.silent and not self.session.finished:   # 断线期间计时不停
-            self.session.tick(self.stamp + time.monotonic() - self.last_ok)
-            if self.session.finished:
-                self.announce()
-                self.finish()
-        if self.last_ok and not self.silent and not self.session.finished and time.monotonic() - self.last_ok > 1.0:
-            self.silent = True
-            text = '从端数据中断，已暂停：请检查从端程序和网络，恢复后自动继续（计时不停）'
-            self.get_logger().warn(text)
-            self.set_text(text)
-        s, arr = self.session, MarkerArray()
-        q = self.frame.quat()
-        stiffness = s.stiffness()
-        for (r, c), state in s.planner.cells.items():
-            i = r * N + c
-            m = self.marker('cells', i, Marker.CUBE, COLORS[state], (self.cell * 0.94, self.cell * 0.94, 0.004),
-                            self.cell_point((r, c), -0.002), 0.9)
-            o = m.pose.orientation
-            o.x, o.y, o.z, o.w = (float(v) for v in q)
-            arr.markers.append(m)
-            label = 'S' if (r, c) == s.planner.start else 'G' if (r, c) == s.planner.goal else ''
-            if (r, c) in stiffness:  # RViz 三维文字没有“≥”，用 >
-                k = stiffness[(r, c)].stiffness_text().replace('≥', '>')
-                label = f'{label}:{k}' if label else k
-            t = self.marker('labels', i, Marker.TEXT_VIEW_FACING, (0.05, 0.05, 0.05), (0, 0, self.cell * 0.3),
-                            self.cell_point((r, c), 0.008))
-            if label:
-                t.text = label
-            else:
-                t.action = Marker.DELETE  # 空白文字会让 RViz 崩溃（顶点数为 0），没有标签就不画
-            arr.markers.append(t)
-        # 建议按的格子：首选为蓝色、备选为浅蓝色的圆片
-        for i in range(3):
-            option = s.options[i] if i < len(s.options) else None
-            m = self.marker('next', i, Marker.CYLINDER, (0.1, 0.35, 0.95) if i == 0 else (0.45, 0.70, 0.98),
-                            (self.cell * 0.3, self.cell * 0.3, 0.002),
-                            self.cell_point(option.cell, 0.003) if option else None)
-            if option is None:
-                m.action = Marker.DELETE
-            arr.markers.append(m)
-        # 当前首选路线（打通后为最终路线）和小车
-        route = s.route or (s.options[0].route if s.options else ())
-        path = self.marker('path', 0, Marker.LINE_STRIP, (0.1, 0.3, 0.9), (self.cell * (0.15 if s.route else 0.05), 0, 0))
-        if len(route) > 1:
-            path.points = [Point(x=v[0], y=v[1], z=v[2]) for v in (self.cell_point(c, 0.012) for c in route)]
-        else:
-            path.action = Marker.DELETE
-        arr.markers.append(path)
-        color = (0.8, 0.1, 0.1) if s.outcome in (Outcome.STUCK, Outcome.FALSE_PASS, Outcome.CUT_OFF, Outcome.FAULT) else (0.95, 0.55, 0.1)
-        arr.markers.append(self.marker('car', 0, Marker.CUBE, color, (self.cell * 0.4, self.cell * 0.4, 0.008),
-                                       self.cell_point(s.car, 0.006)))
+        s, arr, now = self.session, MarkerArray(), time.monotonic()
+        if self.clear_markers:       # 新的一局：先清空，不留旧路线和旧文字
+            self.clear_markers = False
+            arr.markers.append(self.marker('', 0, Marker.CUBE, (0, 0, 0), (0, 0, 0)))
+            arr.markers[-1].action = Marker.DELETEALL
+        self.draw_cells(arr)
+        self.draw_routes(arr)
+        bad = s.finished and s.outcome is not Outcome.DONE
+        arr.markers.append(self.marker('car', 0, Marker.CUBE, (0.8, 0.1, 0.1) if bad else (0.95, 0.55, 0.1),
+                                       (self.cell * 0.4, self.cell * 0.4, 0.008), self.cell_point(s.car, 0.006)))
+        self.line(arr, 'car_trail', 0, s.car_trail, (0.95, 0.55, 0.1), 0.06, 0.010, shift=-0.06)
         if self.tip is not None:
             arr.markers.append(self.marker('probe', 0, Marker.SPHERE, (0.15, 0.15, 0.2), (0.012,) * 3, self.tip))
-            fresh = self.force is not None and time.monotonic() - self.force_time < self.wrench_timeout
+            fresh = self.force is not None and now - self.force_time < self.wrench_timeout
             size = sum(v * v for v in self.force) ** 0.5 if fresh else 0.0
             force = self.marker('force', 0, Marker.ARROW, (0.85, 0.1, 0.6), (0.005, 0.011, 0.012))
             if size > 0.2:  # 10 mm / N
@@ -347,20 +346,104 @@ class ExplorerNode(Node):
         hint = (s.outcome.value.upper() if s.finished else 'PAUSED' if s.paused or self.silent else
                 'LIFT' if lifting else
                 f'PRESS>{fmt(s.target)}' if s.target else 'DRIVE')
-        lines = [hint, f'presses={s.press_count}', f'car={fmt(s.car)}',
-                 f'depth={p.depth if p else s.detector.depth:.1f}mm']
+        depth = p.depth if p else s.detector.depth
+        lines = [hint, f'routes={s.routes.remaining}/{s.routes.total}', f'presses={s.press_count}', f'car={fmt(s.car)}',
+                 f'time={s.elapsed(now):.0f}/{s.time_limit:.0f}s', f'depth={depth:.1f}mm']
+        if s.finished and self.result:
+            lines[1:] = ['score=--' if self.result['score'] is None else f"score={self.result['score']:.1f}", *lines[1:]]
         if p and p.state is AssistState.LOAD:
             lines.append(f'load={p.target:.0f}N')
-        else:
-            arr.markers.append(self.marker('status', 4, Marker.TEXT_VIEW_FACING, (0, 0, 0), (0, 0, 0.01)))
-            arr.markers[-1].action = Marker.DELETE
-        for i, line in enumerate(lines):
-            size = self.cell * (0.45 if i == 0 else 0.32)
-            text = self.marker('status', i, Marker.TEXT_VIEW_FACING, (0.05, 0.1, 0.3), (0, 0, size),
-                               self.frame.to_base((self.cell * (N / 2 + 1.6), self.cell * (2.0 - 0.7 * i), 0.01)))
-            text.text = line
-            arr.markers.append(text)
+        for i, o in enumerate(s.options):
+            lines.append(f'{i + 1:02d}>{fmt(o.cell)}|{o.unknown}todo|{o.steps}steps|{o.seconds:.0f}s')
+        colors = [(0.05, 0.1, 0.3)] * (len(lines) - len(s.options)) + list(ROUTE_STYLE[:len(s.options)])
+        for i in range(12):          # 固定的编号：用不到的一律删除，不会残留
+            line = lines[i] if i < len(lines) else None
+            size = self.cell * (0.45 if i == 0 else 0.30)
+            text = self.marker('status', i, Marker.TEXT_VIEW_FACING, colors[i] if line else (0, 0, 0), (0, 0, size),
+                               self.frame.to_base((self.cell * (N / 2 + 1.9), self.cell * (2.2 - 0.48 * i), 0.01)))
+            self.keep(arr, text, line is not None)
+            text.text = line or ''
         self.markers.publish(arr)
+        force = p.force if p else self.frame.normal_force(self.force) if self.force is not None else None
+        self.state_pub.publish(String(data=json.dumps(
+            snapshot(s, now, p, force, depth, self.curve, self.silent, self.result), ensure_ascii=False)))
+
+    @staticmethod
+    def keep(arr, m, visible):
+        """加入标记；不需要显示时改为删除，避免残留。"""
+        if not visible:
+            m.action = Marker.DELETE
+        arr.markers.append(m)
+
+    def line(self, arr, ns, mid, cells, color, width, height, shift=0.0, kind=None, size=0.0):
+        """沿格心画折线；kind 不为 None 时改为在格心画形状。width、size、shift 以格宽为单位。"""
+        k = self.cell
+        scale = (width * k, 0, 0) if kind is None else (size * k, size * k, size * k * 0.3)
+        m = self.marker(ns, mid, Marker.LINE_STRIP if kind is None else kind, color, scale)
+        points = []
+        for r, c in cells or ():
+            x, y = (c - (N - 1) / 2 + shift) * k, ((N - 1) / 2 - r - shift) * k
+            if kind == Marker.TRIANGLE_LIST:    # 每个格子一个三角形
+                h = size * k / 2
+                m.scale.x = m.scale.y = m.scale.z = 1.0
+                points += [(x, y + h), (x - h, y - h), (x + h, y - h)]
+            else:
+                points.append((x, y))
+        m.points = [Point(x=float(v[0]), y=float(v[1]), z=float(v[2])) for v in
+                    (self.frame.to_base((x, y, height)) for x, y in points)]
+        self.keep(arr, m, len(points) > 1 or (kind is not None and len(points) > 0))
+
+    def draw_cells(self, arr):
+        s, k, readings = self.session, self.cell, self.session.stiffness()
+        q = [float(v) for v in self.frame.quat()]
+        truth = self.truth if s.finished and self.result and 'correct' in self.result else None
+        for (r, c) in s.planner.cells:
+            i, v = r * N + c, cell_view(s, (r, c), readings)
+            m = self.marker('cells', i, Marker.CUBE, v['color'], (k * 0.94, k * 0.94, 0.004),
+                            self.cell_point((r, c), -0.002), 0.95)
+            o = m.pose.orientation
+            o.x, o.y, o.z, o.w = q
+            arr.markers.append(m)
+            x, y = (c - (N - 1) / 2) * k, ((N - 1) / 2 - r) * k
+            ink = (1.0, 1.0, 1.0) if sum(v['color']) < 1.35 else (0.05, 0.05, 0.05)
+            ends = {s.planner.start: '(S)', s.planner.goal: '(G)'}
+            # RViz 三维文字没有中文，不能有空格，也不能是空字符串（会崩溃）
+            for ns, text, dy, size in (('name', v['name'] + ends.get((r, c), ''), 0.32, 0.17),
+                                       ('labels', v['text'], 0.0, 0.26), ('count', f"x{v['count']}", -0.32, 0.17)):
+                t = self.marker(ns, i, Marker.TEXT_VIEW_FACING, ink, (0, 0, k * size),
+                                self.frame.to_base((x, y + dy * k, 0.008)))
+                t.text = text
+                arr.markers.append(t)
+            hatch = self.marker('pending', i, Marker.LINE_LIST, (0.35, 0.25, 0.0), (k * 0.03, 0, 0))
+            for a, b in (((-.45, 0), (0, .45)), ((-.45, -.45), (.45, .45)), ((0, -.45), (.45, 0))):
+                hatch.points += [Point(x=float(w[0]), y=float(w[1]), z=float(w[2])) for w in
+                                 (self.frame.to_base((x + u * k, y + w * k, 0.002)) for u, w in (a, b))]
+            self.keep(arr, hatch, v['pending'])
+            # 结束后公布真实布局：每格右上角一个小方块，绿 = 硬，红 = 软
+            real = self.marker('truth', i, Marker.CUBE, RAMP[4] if truth and not truth.is_soft((r, c)) else (0.85, 0.1, 0.1),
+                               (k * 0.16, k * 0.16, 0.006), self.frame.to_base((x + 0.36 * k, y + 0.36 * k, 0.004)))
+            self.keep(arr, real, truth is not None)
+
+    def draw_routes(self, arr):
+        s, k = self.session, self.cell
+        shapes = (Marker.SPHERE_LIST, Marker.CUBE_LIST, Marker.TRIANGLE_LIST)
+        showing = not s.finished and not s.route
+        for i in range(3):           # 三条路线错开画，形状和颜色都不同；失效的立即删除
+            o = s.options[i] if showing and i < len(s.options) else None
+            shift = (i - 1) * 0.10
+            self.line(arr, 'route', i, o and o.route, ROUTE_STYLE[i], 0.05, 0.008 + 0.002 * i, shift)
+            self.line(arr, 'route_mark', i, o and o.route, ROUTE_STYLE[i], 0, 0.009 + 0.002 * i, shift, shapes[i], 0.16)
+        box = self.marker('next', 0, Marker.LINE_STRIP, ROUTE_STYLE[0], (k * 0.07, 0, 0))
+        if s.target and not s.finished:
+            x, y = (s.target[1] - (N - 1) / 2) * k, ((N - 1) / 2 - s.target[0]) * k
+            box.points = [Point(x=float(w[0]), y=float(w[1]), z=float(w[2])) for w in
+                          (self.frame.to_base((x + u * k, y + v * k, 0.007))
+                           for u, v in ((-.44, -.44), (.44, -.44), (.44, .44), (-.44, .44), (-.44, -.44)))]
+        self.keep(arr, box, bool(box.points))
+        # 已确认的完整路线：未到终点前是计划，到达后是最终通行路线
+        self.line(arr, 'path', 0, s.route, (0.04, 0.48, 0.29), 0.17, 0.007)
+        best = self.result.get('optimal_path') if s.finished and self.result else None
+        self.line(arr, 'optimal', 0, best, (0.1, 0.1, 0.1), 0.05, 0.014, 0.12)
 
 
 def main():

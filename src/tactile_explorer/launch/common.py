@@ -20,6 +20,7 @@ def common_arguments(truth_map):
         DeclareLaunchArgument('quarter_turns', default_value='0', description='板顺时针转几个 90°'),
         DeclareLaunchArgument('swap', default_value='false', description='是否交换起终点'),
         DeclareLaunchArgument('rviz', default_value='true'),
+        DeclareLaunchArgument('dashboard', default_value='true', description='游戏窗口：热力图、曲线、信息栏、结束画面'),
         DeclareLaunchArgument('log_dir', default_value='logs/explore'),
         DeclareLaunchArgument('trial_name', default_value=''),
     ]
@@ -53,6 +54,11 @@ def explorer(context, config, **extra):
         params.update(start=list(board.start), goal=list(board.goal))
     return Node(package='tactile_explorer', executable='explorer', name='explorer', output='screen',
                 parameters=[os.path.join(SHARE, 'config', config), params])
+
+
+def dashboard():
+    return Node(package='tactile_explorer', executable='dashboard', output='screen',
+                condition=IfCondition(LaunchConfiguration('dashboard')))
 
 
 def rviz(frame):

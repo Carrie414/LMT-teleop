@@ -58,7 +58,8 @@ def node_module(monkeypatch):
         return m
 
     marker = type('Marker', (Msg,), dict(CUBE=1, CYLINDER=3, SPHERE=2, ARROW=0, LINE_STRIP=4, TEXT_VIEW_FACING=9,
-                                         ADD=0, DELETE=2))
+                                         ADD=0, DELETE=2, DELETEALL=3, LINE_LIST=5,
+                                         CUBE_LIST=6, SPHERE_LIST=7, TRIANGLE_LIST=11))
     module('rclpy')
     module('rclpy.node', Node=FakeNode)
     module('rclpy.qos', DurabilityPolicy=types.SimpleNamespace(TRANSIENT_LOCAL=1), QoSProfile=lambda **k: k,
@@ -100,6 +101,38 @@ def make_node(node_module, tmp_path, monkeypatch, **extra):
     return node, fake, clock, feed
 
 
+def wait(node, clock, seconds):
+    """时间过去，只有定时器在运行。"""
+    for _ in range(round(seconds / 0.05)):
+        clock[0] += 0.05
+        node.watch()
+    node.draw()
+
+
+def pose(x=.5, y=0., z=.45):
+    # 消息自带的时间戳故意乱写：节点不能用它计时
+    return Msg(pose=Msg(position=Msg(x=x, y=y, z=z), orientation=Msg(x=0., y=0., z=0., w=1.)),
+               header=Msg(stamp=Msg(sec=7, nanosec=0)))
+
+
+def wrench(z):
+    return Msg(wrench=Msg(force=Msg(x=0.0, y=0.0, z=z)))
+
+
+def visible(node):
+    """按 RViz 的规则累计全部标记消息，返回现在还看得到的 {(ns, id)}。"""
+    shown = {}
+    for msg in node.published['/explore/markers']:
+        for m in msg.markers:
+            if m.action == 3:
+                shown.clear()
+            elif m.action == 2:
+                shown.pop((m.ns, m.id), None)
+            else:
+                shown[(m.ns, m.id)] = m
+    return shown
+
+
 def test_full_game_through_node(node_module, tmp_path, monkeypatch):
     node, fake, _, feed = make_node(node_module, tmp_path, monkeypatch)
     s = node.session
@@ -110,11 +143,13 @@ def test_full_game_through_node(node_module, tmp_path, monkeypatch):
     feed(fake.idle(3))
     assert s.outcome.value == 'done'
     assert json.loads(node.published['/explore/advice'][-1].data)['action'] == 'finished'
-    assert any('总分' in line for line in node.lines)
+    assert any('得分' in line for line in node.lines)
     result = json.loads(next(tmp_path.glob('*/result.json')).read_text(encoding='utf-8'))
-    assert result['correct'] and result['score']['total'] > 0
+    assert result['correct'] and 0 < result['score'] <= 100
     texts = [m.text for m in node.published['/explore/markers'][-1].markers if m.ns == 'labels' and m.action == 0]
-    assert any('>15' in t for t in texts)
+    assert '>=15' in texts
+    state = json.loads(node.published['/explore/state'][-1].data)
+    assert state['final']['score'] == result['score'] and state['final']['truth'] == list(node.truth.rows)
     assert node.on_reset(None, Msg()).success and node.session is not s
 
 
@@ -122,8 +157,7 @@ def test_full_game_through_node(node_module, tmp_path, monkeypatch):
 def test_robot_stop_and_lost_data(node_module, tmp_path, monkeypatch, source):
     node, fake, clock, feed = make_node(node_module, tmp_path, monkeypatch, press_source=source)
     feed(fake.idle(0.1))
-    clock[0] += 2.0                       # 从端数据中断：暂停；恢复后同一局继续
-    node.draw()
+    wait(node, clock, 2.0)                # 从端数据中断：暂停；恢复后同一局继续
     assert '数据中断' in node.published['/explore/text'][-1].data and not node.session.finished
     fake.t += 2.0
     feed(fake.idle(0.1))
@@ -135,7 +169,7 @@ def test_robot_stop_and_lost_data(node_module, tmp_path, monkeypatch, source):
             clock[0] = stamp + i * 0.05
             node.on_pose(Msg(pose=Msg(position=Msg(x=.5, y=0., z=.45), orientation=Msg(x=0., y=0., z=0., w=1.)),
                              header=Msg(stamp=Msg(sec=1, nanosec=0))))
-            node.draw()
+            node.watch()
         assert '数据中断' in node.published['/explore/text'][-1].data
         clock[0] = stamp
 
@@ -154,9 +188,99 @@ def test_robot_stop_and_lost_data(node_module, tmp_path, monkeypatch, source):
 def test_time_limit_counts_while_data_is_lost(node_module, tmp_path, monkeypatch):
     node, fake, clock, feed = make_node(node_module, tmp_path, monkeypatch, time_limit=10.0)
     feed(fake.idle(0.1))
-    clock[0] += 2.0
-    node.draw()
+    wait(node, clock, 2.0)
     assert not node.session.finished
-    clock[0] += 10.0
-    node.draw()
+    wait(node, clock, 10.0)
     assert node.session.outcome.value == 'timeout' and node.saved
+
+
+def test_force_topic_alone_goes_silent(node_module, tmp_path, monkeypatch):
+    """清单里的例子：stream 模式，位姿一直有，力断了。5 s 上限到了就必须超时，期间小车不动。"""
+    node, fake, clock, feed = make_node(node_module, tmp_path, monkeypatch, press_source='stream', time_limit=5.0,
+                                         **{'times.car': 1.0})
+    s = node.session
+    s.planner.cells[(0, 1)] = node_module.RoutePlanner((0, 0), (4, 4)).cells[(0, 0)]     # B1 已确认，小车本来要走
+    s._refresh()
+    feed(list(fake.idle(0.02)))
+    car, start = s.car, clock[0]
+    while clock[0] - start < 7.59 and not s.finished:
+        clock[0] += 0.02
+        node.on_pose(pose())
+        node.watch()
+        if clock[0] - start > 2 and not s.finished:
+            assert node.silent and '力' in node.published['/explore/text'][-1].data and s.car == car
+    assert s.outcome.value == 'timeout' and s.seconds == pytest.approx(5.0, abs=0.05) and s.car == car and node.saved
+
+
+def test_force_loss_during_a_stream_press_discards_it(node_module, tmp_path, monkeypatch):
+    node, fake, clock, feed = make_node(node_module, tmp_path, monkeypatch, press_source='stream')
+    top = node.frame.to_base((0, 0, 0))[2]
+
+    def step(height, force):
+        clock[0] += 0.01
+        if force is not None:
+            node.on_wrench(wrench(force))
+        node.on_pose(pose(z=top + height / 1e3))
+        node.watch()
+    for i in range(10):
+        step(-0.05 * i, 1 + 0.2 * i)
+    assert node.session.detector.phase.value == 'loading'
+    for i in range(30):
+        step(-0.5, None)                             # 力断了，手还压着
+    assert node.session.detector.phase.value == 'air' and any('作废' in v for v in node.lines)
+    for i in range(20):
+        step(-0.5 - 0.02 * i, 3 + 0.2 * i)           # 恢复时仍压着：不能从半途接着算
+    step(5, 0.0)
+    assert node.session.presses == []
+    for i in range(25):
+        step(-0.025 * i, 1 + 0.2 * i)                # 抬起后重新按，正常
+    step(5, 0.0)
+    assert len(node.session.presses) == 1 and node.session.presses[0].result.verdict.name == 'HARD'
+
+
+def test_each_source_has_its_own_timestamp(node_module, tmp_path, monkeypatch):
+    node, fake, clock, feed = make_node(node_module, tmp_path, monkeypatch)
+    assert node.missing(clock[0]) == ['位姿', '按压状态']
+    feed(fake.idle(0.05))
+    assert node.missing(clock[0]) == []
+    clock[0] += 1
+    node.on_pose(pose())
+    assert node.missing(clock[0]) == ['按压状态']      # 只有位姿恢复，不算恢复
+    node.on_wrench(wrench(0.0))
+    assert node.missing(clock[0]) == ['按压状态']
+
+
+def test_node_records_every_lost_press(node_module, tmp_path, monkeypatch):
+    node, fake, clock, feed = make_node(node_module, tmp_path, monkeypatch)
+    feed(fake.idle(0.05))
+    for _ in range(3):
+        list(fake.press(0, 0, 8.0))                   # 显示端断线，整次按压都没收到
+    feed(fake.idle(0.05))
+    path = next(tmp_path.glob('*/presses.csv'))
+    assert len(path.read_text(encoding='utf-8').splitlines()) == 1 + 3
+    node.finish()
+    result = json.loads(next(tmp_path.glob('*/result.json')).read_text(encoding='utf-8'))
+    assert (result['lost_presses'], result['actual_presses'], result['invalid_presses']) == (3, 0, 0)
+
+
+def test_markers_leave_nothing_behind(node_module, tmp_path, monkeypatch):
+    node, fake, clock, feed = make_node(node_module, tmp_path, monkeypatch, truth_map='2')
+    s = node.session
+    feed(fake.idle(0.05))
+    assert {('route', i) for i in range(2)} <= set(visible(node)) and ('route', 2) not in visible(node)
+    assert not any(ns in ('truth', 'optimal', 'path') for ns, _ in visible(node))      # 结束前不公布真实布局
+    assert json.loads(node.published['/explore/state'][-1].data)['final'] is None
+    while s.target:
+        feed(fake.press(*s.cell_center(s.target), 0.4 if node.truth.is_soft(s.target) else 8.0))
+        shown = visible(node)
+        assert sum(ns == 'route' for ns, _ in shown) == len(s.options if not s.route else [])
+    feed(fake.idle(5))
+    shown = visible(node)
+    assert not any(ns in ('route', 'route_mark', 'next', 'pending') for ns, _ in shown)
+    assert ('path', 0) in shown and ('optimal', 0) in shown and sum(ns == 'truth' for ns, _ in shown) == 25
+    assert all(m.text and ' ' not in m.text for m in shown.values() if m.type == 9)     # RViz 文字的限制
+    assert node.on_reset(None, Msg()).success
+    node.draw()
+    shown = visible(node)
+    assert not any(ns in ('truth', 'optimal', 'path', 'car_trail') for ns, _ in shown)
+    assert all(m.text == '--' for (ns, _), m in shown.items() if ns == 'labels')

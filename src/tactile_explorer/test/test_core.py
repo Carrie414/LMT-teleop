@@ -106,8 +106,10 @@ def test_press_soft_hard_uncertain():
     r = run_press(6.0, speed=5)
     assert r.verdict is Cell.HARD and r.stiffness == pytest.approx(6.0, rel=0.05)
     assert run_press(1.7).verdict is Cell.UNKNOWN
-    r = run_press(60.0, speed=5)  # 极硬：分辨率不够，不给刚度数值
-    assert r.verdict is Cell.HARD and r.stiffness is None
+    r = run_press(60.0, speed=1)  # 极硬且加载够慢：采样点足够，显示“≥15”
+    assert r.verdict is Cell.HARD and r.capped
+    r = run_press(60.0, speed=5)  # 极硬但压得快：只有几个采样点，不给结论
+    assert r.verdict is Cell.UNKNOWN and '采样点' in r.reason
 
 
 def test_press_noise():

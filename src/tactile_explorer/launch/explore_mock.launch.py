@@ -16,7 +16,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 sys.path.insert(0, os.path.join(get_package_share_directory('tactile_explorer'), 'launch'))
-from common import common_arguments, explorer, get, layout, rviz  # noqa: E402
+from common import common_arguments, dashboard, explorer, get, layout, rviz  # noqa: E402
 
 
 def setup(context):
@@ -40,5 +40,6 @@ def generate_launch_description():
         OpaqueFunction(function=setup),
         Node(package='tactile_explorer', executable='auto_operator', output='screen',
              condition=IfCondition(LaunchConfiguration('auto'))),
+        dashboard(),
         rviz('base'),
     ])

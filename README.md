@@ -35,6 +35,7 @@ teleop_ws/
 | 部分 | 状态 |
 |---|---|
 | 逐级加力、刚度判定、最快路线、小车和评分（2026-12-31，`feature/step-press`） | C++ 和 Python 单元测试通过；mock_follower 端到端通过（真机增益 + 噪声，含超力、力失效、断流、急停的故障注入）。**ROS 节点只用替身模块检查过，没有在 ROS 2 里编译和运行；Gazebo、真机从端还没有接入逐级加力** |
+| 游戏窗口、热力图、力–位移曲线、剩余路线数、结束画面（2026-12-31） | 画面用模拟从端的真实对局检查过；独立窗口在虚拟显示器上打开运行过（Qt 后端）。**RViz 标记只用替身模块检查过，没有在 RViz 里看过；Tk 窗口没有在 Ubuntu 上开过** |
 | P-F、TDPA、单端口通信（2026-12-21） | 单元测试、mock 全链路、NAT 网络、32 / 64 位 ARM 模拟器通过；**真实 Falcon、树莓派未测** |
 | tactile_explorer（2026-12-21） | ROS 2 Jazzy 里自动操作者跑完整流程通过，RViz 画面已检查（软件渲染）；视觉只用合成图像测过；软硬板在 Gazebo 里单独测过，**和 fr3 一起未测** |
 | follower_panda（2026-12-21） | 用 libfranka 0.9.2 编译通过，安全逻辑有单元测试；**从未连接过真机** |
@@ -340,7 +341,7 @@ ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true leader_ip:=
 
 ## 3d. 完整探索流程（tactile_explorer）
 
-玩家选格、接触 → 从端逐级加力并测刚度 → 更新数字孪生 → 推荐最快的路线 → 小车到达终点。规则见 `doc/LMT_项目方案_精简版_v5.pdf`。
+玩家选格、接触 → 从端逐级加力并测刚度 → 更新数字孪生 → 推荐最快的路线 → 小车到达终点。规则见 `doc/LMT_项目方案_精简版_v6.pdf`。
 
 > **协议版本已升到 2**（监视包加入逐级加力数据）。树莓派和电脑必须用同一版代码重新编译，否则互相收不到包。
 
@@ -355,7 +356,7 @@ ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true leader_ip:=
 ### 编译（Ubuntu 24.04 + ROS 2 Jazzy；WSL、虚拟机相同）
 
 ```bash
-sudo apt install build-essential cmake git usbutils libusb-1.0-0-dev python3-colcon-common-extensions ros-jazzy-rviz2 python3-opencv python3-numpy python3-yaml
+sudo apt install build-essential cmake git usbutils libusb-1.0-0-dev python3-colcon-common-extensions ros-jazzy-rviz2 python3-opencv python3-numpy python3-yaml python3-matplotlib python3-tk fonts-noto-cjk
 source /opt/ros/jazzy/setup.bash
 # 只用模拟板：不需要 franka_ros2
 colcon build --symlink-install --packages-up-to tactile_explorer leader_falcon --cmake-args -DDHD_ROOT=<DHD SDK 目录>
@@ -404,14 +405,22 @@ leader_falcon --config=src/leader_falcon/config/leader_stage3_pf.conf --pf_gain=
 
 操作：按住 B0 跟随，移到推荐格上方，往下压到接触后**保持不动**，程序会自动加力；提示“请抬起”后抬手，再去下一格。
 提前抬手（手柄上移超过 5 mm）或松开 B0 会中止这次按压，算一次无效。测完后机械臂自动抬起 10 mm 等手，手抬到同样高度才恢复跟随。
-RViz 里 S / G 是起点 / 终点，白 = 未知、绿 = 硬、红 = 软、黄 = 待确认，深蓝圆 = 首选、浅蓝圆 = 备选，橙色方块 = 小车。
-热力图和实时曲线在第 4 步加入。
+
+**游戏窗口**（`dashboard`，独立进程，随 launch 启动，`dashboard:=false` 关闭；不用 ROS 时 `mock_game play --window`）：
+
+- 左：刚度热力图。灰 = 未知，深红 → 橙 → 黄 → 浅绿 → 深绿连续过渡，位置由标定阈值决定；斜线 = 待确认；蓝框 = 推荐格。
+  每格显示编号、刚度和按压次数。01 蓝色圆点、02 紫色方块、03 橙色三角是下一格不同的三条推荐路线
+- 右上：力–位移曲线，加载为实线，卸载为虚线，红点为各级稳定点；保留到下一次按压
+- 右下：信息栏。结束后换成得分和对比，右上换成真实地图
+
+RViz 里是同样的内容（文字用英文）：S / G = 起点 / 终点，橙色方块和细线 = 小车和实际轨迹，灰线 = 探头轨迹，粗绿线 = 已确认路线。
+真实布局和最短路线只在本局结束后显示。窗口每秒最多刷新 5 次，RViz 每秒 10 次，都不在控制循环里。
 重新开始：`ros2 service call /explore/reset std_srvs/srv/Trigger`。
 
 ### 常用参数
 
 `map:=1|2|random`，`seed:=…  n_soft:=6|8|10`（随机地图），`quarter_turns:=0..3 swap:=true|false`（布局），`log_dir:=…`，`trial_name:=…`。
-每次探索保存到 `logs/explore/<名字>/`：`presses.csv`（每次按压）、`levels.csv`（每一级的力和深度）、`trajectory.csv`（轨迹和力）、`result.json`（结果、核验和评分）。
+每次探索保存到 `logs/explore/<名字>/`：`presses.csv`（每次按压）、`levels.csv`（每一级的力和深度）、`trajectory.csv`（轨迹和力）、`result.json`（结果、核验和评分）。断线时错过的按压也逐条写入，`counted = 0`，不计入按压次数。
 
 测量数据异常时不判软硬，格子保持原状态（未知格不能通行），并提示重新按压；连续 3 次会提示停下检查：
 
@@ -438,13 +447,23 @@ RViz 里 S / G 是起点 / 终点，白 = 未知、绿 = 硬、红 = 软、黄 =
 | 刚度在软硬之间、接触不稳、超时 | `UNCERTAIN`，提示复测 | 可以 | 继续 |
 | Panda 碰撞保护、急停、外力超过 force_stop | 整局终止，无成绩 | 不可以 | 停止 |
 
-评分（`scoring.py`）：满分标准是这张地图的最快走法，也就是事先知道布局、直接沿最快的可走路线逐格按过去，用时 Tb、次数 Nb。
+评分（`scoring.py`，`scoring_version = time_efficiency_v1`）：
 
-- 速度 75 分：用时不超过 1.1 × Tb 得满分，之后均匀减分，到时间上限为 0 分
-- 按压 25 分：不超过 Nb 次得满分，每多一次均匀减分，按满 24 次为 0 分
-- 时间上限 = 整块板上最慢的路线（走满 24 格）的预计用时 × 1.2，用时参数改变时自动跟着变；按初值约 143 s。`time_limit` 参数可以覆盖
+得分 = 100 × min(1, 理想用时 / 实际用时)，保留 1 位小数。
 
-地图 2 的标准是 38.9 s、8 次；一直照推荐走约 49.6 s、10 次，得 92 分。设备故障的时间计入成绩；显示端断线造成的作废按压不计次数。
+- 理想用时：事先知道真实布局，沿最短可通行路线逐格按过去，小车同时跟进。等长的最短路线有多条时取推演用时最短的。每张地图单独计算
+- 实际用时：从开始到小车到达终点，包括思考、误按、重按、中止、卸载、可恢复故障的暂停和小车折返
+- 按压次数、无效次数、操作失误、路线长度只作统计，不再扣分
+- 只有安全到达终点且通过真实布局核验才有分数；超时、陷车、误通行、退路断开、没有路线、机械臂保护停止和中途退出都没有
+- 真机没有真值地图或起终点对不上时，只保存数据，不给理想用时和分数
+- 时间上限 = 整块板上最慢的路线（走满 24 格）的预计用时 × 1.2，按初值约 143 s。`time_limit` 参数可以覆盖
+
+地图 2 按初值：理想 38.9 s、8 次、8 步。用时 38.9 / 42.79 / 49.63 / 80 s 分别得 100.0 / 90.9 / 78.4 / 48.6 分。
+
+结局的优先级：机械臂保护停止 > 超时 > 其他。用时达到上限的那一帧，即使小车本来会到终点，也算超时。
+
+候选路线数量（`RoutePlanner.stats()`，只在地图变化时重算）：全部 8512 条；`remaining` 只排除经过软格的，未知格和待确认格仍算可能；
+`active` 是实际参与推荐的；`verified` 是全部格子都确认为硬的。复测纠错使路线恢复时，另记 `restored`。完成一局不需要排除到只剩一条。
 
 **小车走过的格子又测出相反结果时**，小车不再前进（正停在该格就退回上一个硬格），首选变为复测该格（路线已打通也一样）：
 
@@ -462,7 +481,7 @@ RViz 里 S / G 是起点 / 终点，白 = 未知、绿 = 硬、红 = 软、黄 =
 | 不在按压时断流或传感器失效 | 从端进入 `HoldComm` / `HoldSensor`：水平不动、退到板面以上；恢复 0.5 s 且手抬到探头高度后才继续 |
 | 力信号卡死 0.1 s、下压 15 mm 力仍不上升 | 力信号失效 |
 | 接近板面时已顶住却没有力、力的方向相反 | 暂停，检查传感器和 `wrench_sign` |
-| 显示端收不到从端数据 | 1 s 后提示暂停，计时不停；`/teleop/press` 单独中断 0.3 s 也算 |
+| 显示端收不到从端数据 | 位姿、按压状态（或旧方法的力）各自计时，任何一路过期就暂停，1 s 后提示；独立定时器继续计时并判断超时 |
 | 显示端断线期间开始的按压 | 不知道按的是哪一格：结果作废，要求重按，不计入次数 |
 | 从端程序重启，按压编号从头开始 | 自动识别，不会漏记或多记 |
 
@@ -486,7 +505,7 @@ RViz 里 S / G 是起点 / 终点，白 = 未知、绿 = 硬、红 = 软、黄 =
 
 8 N 是测量中止，不是安全保护。真机另有三层独立保护：`follower_panda` 的 `force_stop`、控制柜碰撞检测、急停按钮。
 
-逐级加力的参数在从端（mock_follower）用 `--assist_*` 设置，默认值就是方案 v5 的数值，**只能作为仿真初值**，全部列在
+逐级加力的参数在从端（mock_follower）用 `--assist_*` 设置，默认值就是方案 v6 的数值，**只能作为仿真初值**，全部列在
 `teleop_common/press_assist.hpp`。标定后 `--assist_k_hard`、`--assist_c0` 必须与 `explorer_*.yaml` 的 `k_hard_min`、`c0` 一致。
 `--assist=false` 恢复为手直接控制下压。
 

@@ -11,16 +11,16 @@ from helpers import FakePress, levels_for
 
 from tactile_explorer import experiment
 from tactile_explorer.calibration import read_c0, read_presses
-from tactile_explorer.maps import load_board, make_board, random_board, verify_run
-from tactile_explorer.offline_sim import run_fast
+from tactile_explorer.maps import Board, load_board, make_board, random_board, verify_run
+from tactile_explorer.offline_sim import reference_run, run_fast
 from tactile_explorer.planner import Cell
 from tactile_explorer.press import AssistState, PressDetector, PressParams, Quality, Stop, check_levels, judge_levels
 from tactile_explorer.recorder import Recorder
-from tactile_explorer.route_planner import CarSim, RoutePlanner, Times, all_routes, reference_run
-from tactile_explorer.scoring import Reference, score
-from tactile_explorer.session import TIME_SLACK, Outcome, Session, fmt
+from tactile_explorer.route_planner import CarSim, RoutePlanner, Times, all_routes
+from tactile_explorer.scoring import SCORING_VERSION, optimal_reference, simulate_route, time_score
+from tactile_explorer.session import Outcome, Session, fmt
 
-DOC_ORDER = 'B1硬 B2软 C2硬 C1硬 D2硬 D3软 E3硬 E2硬 E4硬 E5硬'  # 方案 v5 第 6 页
+DOC_ORDER = 'B1硬 B2软 C2硬 C1硬 D2硬 D3软 E3硬 E2硬 E4硬 E5硬'  # 方案 v6 第 6 页
 
 
 # ---------------- 逐级加力判定 ----------------
@@ -34,6 +34,53 @@ def judge(k, c0=0.0, params=None):
 def test_judge_linear(k, verdict):
     r = judge(k, c0=0.05)
     assert r.verdict is verdict and r.stiffness == pytest.approx(k, rel=1e-6) and r.quality is Quality.OK
+
+
+def stream(samples):
+    d = PressDetector(PressParams())
+    return [v for v in (d.update(t, 0, 0, h, f) for t, h, f in samples) if v]
+
+
+def ramp(height, n=25, force=lambda i: 1 + 0.2 * i):
+    """n 个采样点的加载，最后离开。"""
+    return [(i * 0.02, height(i), force(i)) for i in range(n)] + [(n * 0.02, 5.0, 0.0)]
+
+
+NAN, INF = float('nan'), float('inf')
+
+
+@pytest.mark.parametrize('samples', [
+    [(0.0, 0, 1), (0.1, 0, 5), (0.2, 1, 0)],                          # 清单里的例子：只有两个点、零位移
+    [(0.0, 0, 1), (0.1, -1e-4, 5), (0.2, 1, 0)],
+    [(0.0, 0, 1), (0.01, -0.1, 3), (0.02, -0.2, 5), (0.03, 1, 0)],    # 位移正常但点太少
+    ramp(lambda i: 0.0),                                              # 位置读数卡死
+    ramp(lambda i: -0.001 * min(i, 4)),                               # 加载中途卡死
+    ramp(lambda i: -0.4 * i, force=lambda i: 1.0),                    # 力读数卡死，一直压到最深
+    ramp(lambda i: 0.05 * i),                                         # 反向位移
+    ramp(lambda i: NAN if i == 7 else -0.001 * i), ramp(lambda i: INF if i == 7 else -0.001 * i),
+    ramp(lambda i: -0.001 * i, force=lambda i: NAN if i == 7 else 1 + 0.2 * i)])
+def test_old_detector_needs_real_evidence_for_hard(samples):
+    r, = stream(samples)
+    assert r.verdict is Cell.UNKNOWN and r.quality is Quality.INVALID
+    assert r.effective_stiffness is None or math.isfinite(r.effective_stiffness)
+
+
+def test_old_detector_accepts_very_hard_with_stable_loading():
+    r, = stream(ramp(lambda i: -0.0005 * i))                          # 25 个点，压入 0.012 mm
+    assert r.verdict is Cell.HARD and r.capped and r.stiffness_text() == '≥15'
+    r, = stream(ramp(lambda i: -0.1 * i, n=5, force=lambda i: 1 + i))  # 恰好 5 个点且位移够大：10 N/mm
+    assert r.verdict is Cell.HARD or r.quality is Quality.INVALID
+
+
+def test_old_detector_waits_for_release_after_reset():
+    d = PressDetector(PressParams())
+    d.update(0, 0, 0, 0, 1.0)
+    d.reset()                                                         # 数据中断，手还压着
+    out = [d.update(1 + i * 0.02, 0, 0, -5 - 0.001 * i, 4 + 0.1 * i) for i in range(12)]
+    assert not any(out) and d.phase.value == 'air'
+    d.update(2, 0, 0, 5, 0.0)
+    d.update(2.1, 0, 0, 0, 1.0)
+    assert d.phase.value == 'loading'
 
 
 def test_very_hard_is_passable_and_capped():
@@ -106,7 +153,7 @@ def test_routes_and_first_options():
 
 
 def test_documented_example():
-    """方案 v5：地图 2 按 10 次、8 步、约 50 秒；按过 B1、B2 后三条路线分别先按 C2、C1、A2。"""
+    """方案 v6：地图 2 按 10 次、8 步、约 50 秒；按过 B1、B2 后三条路线分别先按 C2、C1、A2。"""
     b = load_board(2)
     n, seconds, steps = reference_run(b)
     assert (n, steps) == (10, 8) and seconds == pytest.approx(49.6, abs=0.1)
@@ -193,6 +240,65 @@ def test_make_board():
             make_board(*bad)
 
 
+# ---------------- 候选路线数量 ----------------
+def test_route_counts_on_map_2():
+    p = RoutePlanner((0, 0), (4, 4))
+    s = p.stats()
+    assert (s.total, s.remaining, s.eliminated, s.active, s.verified) == (8512, 8512, 0, 8512, 0)
+    seen = []
+    for cell, state in (((0, 1), Cell.HARD), ((1, 1), Cell.SOFT), ((1, 2), Cell.HARD), ((0, 2), Cell.HARD),
+                        ((1, 3), Cell.HARD), ((2, 3), Cell.SOFT)):
+        p.cells[cell] = state
+        s = p.stats()
+        assert s.remaining + s.eliminated == s.total
+        seen.append((s.remaining, s.newly_eliminated))
+    assert seen == [(8512, 0), (1512, 7000), (1512, 0), (1512, 0), (1512, 0), (326, 1186)]
+    assert p.stats().newly_eliminated == 0                      # 地图没变：不重复报告
+    for cell in ((1, 4), (2, 4), (3, 4), (4, 4)):
+        p.cells[cell] = Cell.HARD
+    s = p.stats()
+    assert s.verified == 1 and s.remaining == 326               # 完成时不必排除到只剩一条
+
+
+def test_route_counts_pending_and_restored():
+    p = RoutePlanner((0, 0), (4, 4))
+    p.stats()
+    p.cells[(1, 1)] = Cell.PENDING
+    s = p.stats()
+    assert s.remaining == 8512 and s.active == 1512             # 待确认：理论上仍可能，但不参与推荐
+    p.cells[(1, 1)] = Cell.SOFT
+    assert p.stats().newly_eliminated == 7000
+    p.cells[(1, 1)] = Cell.HARD                                 # 复测纠错
+    s = p.stats()
+    assert (s.remaining, s.newly_eliminated, s.restored) == (8512, 0, 7000)
+    p.cells[(0, 1)], p.cells[(1, 0)] = Cell.PENDING, Cell.SOFT
+    assert 0 < p.stats().active == p.stats().remaining          # 只剩待确认格能走时，它参与推荐
+    p.exhausted.add((0, 1))
+    assert p.stats().active == 0
+
+
+def test_route_counts_are_cached(monkeypatch):
+    s, fake = new_session(load_board(2)), FakePress()
+    calls = []
+    original = RoutePlanner._without
+    monkeypatch.setattr(RoutePlanner, '_without', lambda self, b: calls.append(1) or original(self, b))
+    for frame in fake.idle(5):
+        s.update(*frame)
+        s.routes.to_dict()
+    assert calls == []                                          # 地图没变时，逐帧更新不做任何路线计算
+
+
+def test_session_reports_conflict_restoring_routes():
+    s, fake = real_session(), FakePress()
+    do_press(s, fake, (1, 1), 0.4)
+    assert (s.routes.remaining, s.routes.newly_eliminated) == (1512, 7000)
+    do_press(s, fake, (1, 1), 8.0)                              # 读数相反 -> 待确认，路线恢复为“可能”
+    assert s.planner.cells[(1, 1)] is Cell.PENDING and s.routes.remaining == 8512 and s.routes.restored == 7000
+    do_press(s, fake, (1, 1), 8.0)
+    assert s.planner.cells[(1, 1)] is Cell.HARD and s.routes.remaining == 8512
+    assert [p.routes.restored for p in s.presses] == [0, 7000, 0]
+
+
 # ---------------- 完整一局 ----------------
 def new_session(board, **kw):
     return Session(RoutePlanner(board.start, board.goal), PressDetector(PressParams()), 40.0, hazard=board.is_soft, **kw)
@@ -226,7 +332,7 @@ def test_full_game_matches_document(tmp_path):
     for p in s.presses:
         rec.press(p)
     r = rec.finish(s, {'note': '中文'}, b)
-    assert r['correct'] and r['total_presses'] == 10 and r['score']['presses'] == 21.9 and r['reference']['presses'] == 8
+    assert r['correct'] and r['actual_presses'] == 10 and r['optimal_presses'] == 8 and r['optimal_path_length'] == 8
     assert json.loads((rec.dir / 'result.json').read_text(encoding='utf-8'))['board'] == 'map2_r0'
     levels = list(csv.DictReader(open(rec.dir / 'levels.csv', encoding='utf-8')))
     assert len({row['press'] for row in levels}) == 10
@@ -340,8 +446,8 @@ def test_one_failed_press_does_not_end_the_game(tmp_path, stop, quality):
     assert said == ['已恢复正常，可以重新按压'] and s.paused is None and s.advice_text().startswith('请按压')
     finish_game(s, fake, b)
     r = Recorder(tmp_path).finish(s, truth=b)
-    assert s.t_start == start and r['correct'] and r['total_presses'] == 11
-    assert r['score']['presses'] == pytest.approx(25 * 13 / 16, abs=0.1)
+    assert s.t_start == start and r['correct'] and r['actual_presses'] == 11
+    assert r['score'] == time_score(s.seconds, r['optimal_time'])
 
 
 def test_robot_stop_ends_the_game(tmp_path):
@@ -385,6 +491,28 @@ def test_display_loses_data_during_a_press():
     assert s.planner.cells[b1] is Cell.HARD and s.planner.cells[c1] is Cell.UNKNOWN
 
 
+def test_lost_presses_are_all_recorded(tmp_path):
+    """一帧发现错过 3 次按压：CSV 也必须多 3 条，并与 result.json 一致。"""
+    s, fake, rec = new_session(load_board(2)), FakePress(), Recorder(tmp_path)
+    for frame in fake.press(*s.cell_center((0, 1)), 8.0):
+        s.update(*frame)
+        rec.sync(s)
+    for _ in range(3):
+        list(fake.press(*s.cell_center((1, 0)), 8.0))
+    count = len(s.presses)
+    s.update(*next(iter(fake.idle(0.01))))
+    assert len(s.presses) == count + 3
+    rec.sync(s)
+    do_press(s, fake, (0, 2), 8.0)                              # 没有 sync：finish() 会补上
+    r = rec.finish(s, truth=load_board(2))
+    rows = list(csv.DictReader(open(rec.dir / 'presses.csv', encoding='utf-8')))
+    levels = list(csv.DictReader(open(rec.dir / 'levels.csv', encoding='utf-8')))
+    assert [int(v['index']) for v in rows] == [1, 2, 3, 4, 5]
+    assert sum(v['counted'] == '1' for v in rows) == r['actual_presses'] == 2
+    assert sum(v['counted'] == '0' for v in rows) == r['lost_presses'] == 3 and r['invalid_presses'] == 0
+    assert {v['press'] for v in levels} == {'1', '5'}
+
+
 def test_follower_restart_does_not_swallow_presses():
     s, fake = new_session(load_board(2)), FakePress()
     drive(s, fake, ((0, 1), 8.0), ((1, 0), 8.0))
@@ -415,6 +543,24 @@ def must_stay(s, fake, outcome):
     s.robot_stop(end + 1000)
     wait_end(s, fake)
     assert (s.outcome, s.t_end, s.car) == (outcome, end, (3, 4))
+
+
+@pytest.mark.parametrize('late,outcome', [(-0.01, Outcome.DONE), (0.0, Outcome.TIMEOUT), (0.01, Outcome.TIMEOUT),
+                                          (1.0, Outcome.TIMEOUT)])
+def test_time_limit_is_checked_before_arrival(tmp_path, late, outcome):
+    """这一帧小车本来会到终点：差 0.01 s 到上限算成功，到了上限就是超时。"""
+    s, fake = one_step_from_goal()
+    s.update(s.t_start + s.time_limit + late, *fake.frame(0, 0, 20, 0, AssistState.FREE, 0)[1:])
+    assert s.outcome is outcome
+    if outcome is Outcome.TIMEOUT:
+        must_stay(s, fake, outcome)
+        assert Recorder(tmp_path).finish(s, truth=load_board(2))['score'] is None
+
+
+def test_robot_stop_wins_over_timeout_in_the_same_frame():
+    s, fake = one_step_from_goal()
+    s.update(s.t_start + s.time_limit + 1, *fake.frame(0, 0, 5, 0, AssistState.LOAD, 0, Stop.ROBOT_STOP)[1:])
+    must_stay(s, fake, Outcome.FAULT)
 
 
 def test_control_case_reaches_goal_in_one_frame():
@@ -621,17 +767,74 @@ def test_pressing_before_start_is_ignored():
 
 # ---------------- 评分 ----------------
 def test_score_example():
-    """满分标准是事先知道布局的最快走法；用时宽限 10%，之后到上限均匀减分；次数到 24 次为 0 分。"""
-    b = load_board(2)
-    ref, limit = Reference.of(b), RoutePlanner(b.start, b.goal).slowest() * TIME_SLACK
-    assert ref.presses == 8 and ref.seconds == pytest.approx(38.9, abs=0.1) and limit == pytest.approx(143.3, abs=0.1)
-    r = score(80, 12, ref, limit)
-    assert (round(r.speed, 1), round(r.presses, 1), r.total) == (47.2, 18.8, 66)
-    assert score(ref.seconds * 1.1, 8, ref, limit).total == 100 and score(ref.seconds * 1.1 + 5, 8, ref, limit).total < 100
-    assert score(limit, 24, ref, limit).total == 0 and score(30, 6, ref, limit).total == 100
-    n, seconds, _ = reference_run(b)                      # 地图 2 一直照推荐走：不是满分
-    assert (n, score(seconds, n, ref, limit).total) == (10, 92)
+    """地图 2：理想用时按最短路线逐格推演；得分 = 100 × 理想用时 / 实际用时。"""
+    ref = optimal_reference(load_board(2))
+    assert '-'.join(map(fmt, ref.path)) == 'A1-B1-C1-C2-D2-E2-E3-E4-E5'
+    assert (ref.length, ref.presses) == (8, 8) and ref.seconds == pytest.approx(38.9)
+    assert [time_score(t, ref.seconds) for t in (38.9, 42.79, 49.63, 80)] == [100.0, 90.9, 78.4, 48.6]
+    assert time_score(20, ref.seconds) == 100.0 and time_score(1e6, ref.seconds) == 0.0
+    for bad in ((0, 38.9), (float('nan'), 38.9), (10, 0)):
+        with pytest.raises(ValueError):
+            time_score(*bad)
 
+
+def test_reference_with_several_shortest_routes():
+    """没有软格：70 条等长最短路线，取推演用时最短的一条，用时与逐条推演的最小值相同。"""
+    b = Board(['00000'] * 5)
+    ref = optimal_reference(b)
+    same = [route for route in all_routes(b.start, b.goal)[0] if len(route) == 9]
+    assert len(same) == 70 and ref.path in same
+    assert ref.seconds == min(simulate_route(route, Times()) for route in same)
+    slow_car = Times(press=1.0, car=3.0, travel=0.5)     # 小车比按压慢：按压与小车重叠的时间不重复算
+    assert optimal_reference(b, slow_car).seconds == pytest.approx(1.5 + 8 * 3.0)
+
+
+@pytest.mark.parametrize('n_soft', [6, 8, 10])
+def test_reference_on_random_maps(n_soft):
+    for seed in range(60):
+        b = random_board(seed, n_soft)
+        ref = optimal_reference(b)
+        assert ref.length == ref.presses == b.shortest_length() == len(ref.path) - 1
+        assert ref.path[0] == b.start and ref.path[-1] == b.goal and not any(b.is_soft(c) for c in ref.path)
+        assert reference_run(b)[1] >= ref.seconds - 1e-9       # 不知道布局，不会比理想用时更快
+
+
+def test_online_planner_cannot_see_the_truth():
+    import tactile_explorer.route_planner as rp
+    import tactile_explorer.session as se
+    for module in (rp, se):
+        text = Path(module.__file__).read_text(encoding='utf-8')
+        assert 'is_soft' not in text.replace('hazard=board.is_soft', '') and 'optimal_reference' not in text
+        assert 'from .maps' not in text and 'from .scoring' not in text
+
+
+def test_no_score_without_matching_truth(tmp_path):
+    def finished():
+        s, fake = one_step_from_goal()
+        fake.t += 5
+        s.update(*fake.frame(0, 0, 20, 0, AssistState.FREE, 0))
+        assert s.outcome is Outcome.DONE
+        return s
+    r = Recorder(tmp_path).finish(finished())                                  # 没有真值
+    assert r['score'] is None and r['optimal_time'] is None and r['actual_time'] is not None and 'correct' not in r
+    r = Recorder(tmp_path).finish(finished(), truth=load_board(2, 1))          # 起终点对不上
+    assert r['score'] is None and r['optimal_time'] is None and r['truth_mismatch']
+    r = Recorder(tmp_path).finish(finished(), truth=load_board(1))             # 小车走过真实软格
+    assert r['score'] is None and not r['correct'] and r['extra_time'] is None
+    r = Recorder(tmp_path).finish(finished(), truth=load_board(2))
+    assert r['score'] == 100.0 and r['scoring_version'] == SCORING_VERSION
+    for key in ('optimal_path optimal_path_length optimal_presses optimal_time actual_time extra_time actual_presses '
+                'invalid_presses lost_presses operator_mistakes faults car_steps car_trail score outcome time_limit').split():
+        assert r[key] is not None, key
+
+
+@pytest.mark.parametrize('outcome', [v for v in Outcome if v not in (Outcome.DONE, Outcome.RUNNING)] + [None])
+def test_failed_games_have_no_score(tmp_path, outcome):
+    s, fake = one_step_from_goal()
+    if outcome:
+        s._finish(fake.t + 1, outcome)
+    r = Recorder(tmp_path).finish(s, truth=load_board(2))
+    assert r['score'] is None and r['extra_time'] is None and r['outcome'] == (outcome.value if outcome else 'aborted')
 
 def test_time_limit_covers_every_route():
     s = new_session(load_board(2))

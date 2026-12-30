@@ -1,4 +1,4 @@
-"""最快路线推荐（方案 v5 第 5 页）。
+"""最快路线推荐（方案 v6 第 5 页）。
 
   1. 开局列出起点到终点所有不重复经过格子的路线；测到软格或待确认格，移除经过它的路线
   2. 每条路线按时间推演一遍，估算剩余用时（假设路线上的未知格都是硬格）：
@@ -8,7 +8,7 @@
 
 目标是尽快到达，不要求路线最短。本文件不依赖 ROS，也不读取真值地图。
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import numpy as np
@@ -38,6 +38,31 @@ class Option:
     route: tuple     # 对应的路线
     seconds: float   # 若不再遇到软格，小车到达终点还要多久
     unknown: int     # 路线上还有几格没测
+
+
+    @property
+    def steps(self):
+        return len(self.route) - 1
+
+
+@dataclass(frozen=True)
+class RouteStats:
+    """候选路线数量，只显示和记录，不影响推荐。"""
+    total: int                   # 起点到终点的全部路线
+    remaining: int               # 不经过软格的路线；未知格和待确认格仍算可能
+    active: int                  # 实际参与推荐的路线（按待确认格的规则再筛一遍）
+    verified: int                # 全部格子都已确认为硬的路线
+    newly_eliminated: int = 0    # 最近一次按压新排除的
+    restored: int = 0            # 最近一次按压因纠错而恢复的
+
+    @property
+    def eliminated(self):
+        return self.total - self.remaining
+
+    def to_dict(self):
+        return dict(total_routes=self.total, remaining_routes=self.remaining, eliminated_routes=self.eliminated,
+                    active_routes=self.active, verified_routes=self.verified,
+                    newly_eliminated_routes=self.newly_eliminated, restored_routes=self.restored)
 
 
 @lru_cache(maxsize=16)
@@ -83,6 +108,7 @@ class RoutePlanner:
         self.cells[start] = Cell.HARD
         self.exhausted = set()  # 额外补测后仍不能确认的格子，不再推荐
         self._routes, self._member, self._sequence = all_routes(start, goal)
+        self._stats_key, self._stats, self._possible = None, None, None
 
     def is_hard(self, cell):
         return self.cells[cell] is Cell.HARD
@@ -123,6 +149,37 @@ class RoutePlanner:
             arrive = np.where(on, np.where(joined, np.minimum(step, direct[cells]), step), arrive)
         return arrive, first, count
 
+    def _state(self):
+        return np.array([self.cells[(r, c)].value for r in range(N) for c in range(N)])
+
+    def _without(self, blocked):
+        return ~self._member[:, blocked].any(1)
+
+    def _active(self, state):
+        """参与推荐的路线：避开软格和待确认格；没有这样的路线时，还能补测的待确认格当作未知格。"""
+        alive = self._without((state == Cell.SOFT.value) | (state == Cell.PENDING.value))
+        if not alive.any():
+            blocked = state == Cell.SOFT.value
+            blocked[[r * N + c for r, c in self.exhausted]] = True
+            alive = self._without(blocked)
+        return alive
+
+    def stats(self):
+        """更新并返回 RouteStats。每次按压后调用一次；地图没有变化时不重算，也不重复报告新排除的数量。"""
+        state = self._state()
+        key = (state.tobytes(), frozenset(self.exhausted))
+        if key == self._stats_key:
+            self._stats = replace(self._stats, newly_eliminated=0, restored=0)
+            return self._stats
+        before, possible = self._possible, self._without(state == Cell.SOFT.value)
+        if before is None:
+            before = np.ones(len(possible), bool)
+        self._stats_key, self._possible = key, possible
+        self._stats = RouteStats(len(possible), int(possible.sum()), int(self._active(state).sum()),
+                                 int(self._without(state != Cell.HARD.value).sum()),
+                                 int((before & ~possible).sum()), int((~before & possible).sum()))
+        return self._stats
+
     def slowest(self):
         """整块板上最慢的一条路线从头走完要多久（逐格按压，全是硬格）。与真实布局无关。"""
         state = np.zeros(N * N, int)
@@ -134,16 +191,10 @@ class RoutePlanner:
 
         没有可走的路线时返回空列表。只剩经过待确认格的路线时，把还能补测的待确认格当作未知格。
         """
-        state = np.array([self.cells[(r, c)].value for r in range(N) for c in range(N)])
-        blocked = (state == Cell.SOFT.value) | (state == Cell.PENDING.value)
-        alive = ~self._member[:, blocked].any(1)
+        state = self._state()
+        alive = self._active(state)
         if not alive.any():
-            dead = [r * N + c for r, c in self.exhausted]
-            blocked = state == Cell.SOFT.value
-            blocked[dead] = True
-            alive = ~self._member[:, blocked].any(1)
-            if not alive.any():
-                return []
+            return []
         index = np.flatnonzero(alive)
         seconds, first, count = self._estimate(state, index, probe, car or self.start)
         member = self._member[index]
@@ -183,33 +234,3 @@ class CarSim:
     def finish(self):
         """路线打通后开到终点还要多久。"""
         return (len(self.planner.hard_path(self.cell)) - 1) * self.planner.times.car
-
-
-def best_run(board, times=Times()):
-    """事先知道布局、直接走最快可走路线时的（按压次数, 总用时）。评分的满分标准，只在评估端使用。"""
-    planner = RoutePlanner(board.start, board.goal, times)
-    for cell in planner.cells:
-        if board.is_soft(cell):
-            planner.cells[cell] = Cell.SOFT
-    options = planner.options(board.start, board.start, limit=1)
-    if not options:
-        raise ValueError(f'{board.name} 没有可走的路线')
-    return options[0].unknown, options[0].seconds
-
-
-def reference_run(board, times=Times()):
-    """不知道布局、判断全对、每次都按首选时的（按压次数, 总用时, 路线步数）。用来核对推荐规则。"""
-    planner = RoutePlanner(board.start, board.goal, times)
-    probe, presses, clock, car = board.start, 0, 0.0, CarSim(planner)
-    while True:
-        path = planner.hard_path()
-        if path:
-            return presses, clock + car.finish(), len(path) - 1
-        options = planner.options(probe, car.cell, limit=1)
-        if not options:
-            raise ValueError(f'{board.name} 没有可走的路线')
-        cell = options[0].cell
-        spent = float(np.hypot(cell[0] - probe[0], cell[1] - probe[1])) * times.travel + times.press
-        car.advance(options[0].route, spent)
-        clock, presses, probe = clock + spent, presses + 1, cell
-        planner.cells[cell] = Cell.SOFT if board.is_soft(cell) else Cell.HARD

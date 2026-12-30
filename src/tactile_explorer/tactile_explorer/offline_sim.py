@@ -22,7 +22,8 @@ from .calibration import compute_thresholds, read_c0, read_presses
 from .maps import MAPS, load_board, random_board, verify
 from .planner import Action, Cell, FINISHED, POLICIES, Planner
 from .press import PressParams, classify
-from .route_planner import CarSim, RoutePlanner
+from .route_planner import CarSim, RoutePlanner, Times
+from .scoring import optimal_reference, time_score
 
 RULES = POLICIES + ('FAST',)
 
@@ -55,9 +56,22 @@ def read_cell(board, cell, seed, model, params):
     return verdict, attempt
 
 
+def reference_run(board, times=Times()):
+    """不知道布局、判断全对、每次都按首选时的（按压次数, 总用时, 路线步数）。用来核对推荐规则。"""
+    row, path = _run_fast(board, lambda cell: (Cell.SOFT if board.is_soft(cell) else Cell.HARD, 1), times)
+    if not path:
+        raise ValueError(f'{board.name} 没有可走的路线')
+    return row['presses'], row['seconds'], len(path) - 1
+
+
 def run_fast(board, seed, model, params):
     """最快路线规则，每次都按首选。correct = 路线上没有误判的软格。"""
-    planner, probe, presses, travel = RoutePlanner(board.start, board.goal), board.start, 0, 0.0
+    row, _ = _run_fast(board, lambda cell: read_cell(board, cell, seed, model, params), Times())
+    return {**row, 'seed': '' if seed is None else seed}
+
+
+def _run_fast(board, read, times):
+    planner, probe, presses, travel, clock = RoutePlanner(board.start, board.goal, times), board.start, 0, 0.0, 0.0
     car = CarSim(planner)
     while True:
         path = planner.hard_path()
@@ -69,17 +83,21 @@ def run_fast(board, seed, model, params):
         travel += distance
         probe = cell
         again = planner.cells[cell] is Cell.PENDING
-        verdict, n = read_cell(board, cell, seed, model, params)
+        verdict, n = read(cell)
         presses += n
-        car.advance(options[0].route, distance * planner.times.travel + n * planner.times.press)
+        spent = distance * times.travel + n * times.press
+        clock += spent
+        car.advance(options[0].route, spent)
         planner.cells[cell] = Cell.PENDING if verdict is Cell.UNKNOWN else verdict
         if again and verdict is Cell.UNKNOWN:
             planner.exhausted.add(cell)
     _, false_pass, false_block = verify(board, planner.cells, ())
-    return dict(board=board.name, policy='FAST', seed='' if seed is None else seed,
-                outcome='done' if path else 'no_path',
-                correct=int(bool(path) and not any(board.is_soft(c) for c in path)), false_pass=len(false_pass),
-                false_block=len(false_block), presses=presses, moves=round(travel, 2), backtracks=0)
+    correct = bool(path) and not any(board.is_soft(c) for c in path)
+    seconds = clock + car.finish() if path else clock
+    score = time_score(seconds, optimal_reference(board, times).seconds) if correct else ''
+    return dict(board=board.name, policy='FAST', seed='', outcome='done' if path else 'no_path', correct=int(correct),
+                false_pass=len(false_pass), false_block=len(false_block), presses=presses, moves=round(travel, 2),
+                backtracks=0, seconds=seconds, score=score), path
 
 
 def run_once(board, policy, seed, model, params):
@@ -108,7 +126,7 @@ def run_once(board, policy, seed, model, params):
     ok, false_pass, false_block = verify(board, planner.cells, advice.path)
     return dict(board=board.name, policy=policy, seed='' if seed is None else seed,
                 outcome=advice.action.value, correct=int(ok), false_pass=len(false_pass),
-                false_block=len(false_block), presses=presses, moves=moves, backtracks=backtracks)
+                false_block=len(false_block), presses=presses, moves=moves, backtracks=backtracks, seconds='', score='')
 
 
 def summarize(rows):
@@ -137,6 +155,9 @@ def print_summary(title, rows):
         print(f"{s['policy']:<4} {s['runs']:>5} {s['correct']:>5} {s['false_pass']:>8} {s['unverified']:>7} "
               f"{s['mean_presses']:>9.2f} {s['mean_moves']:>9.2f} {s['mean_diff']:>+6.2f}  "
               f"({s['fewer']}/{s['equal']}/{s['more']})")
+    scores = [r['score'] for r in rows if r['score'] != '']
+    if scores:
+        print(f'FAST 一直照推荐走的得分：平均 {statistics.mean(scores):.1f}，最低 {min(scores):.1f}，最高 {max(scores):.1f}')
 
 
 def model_from_calibration(path):

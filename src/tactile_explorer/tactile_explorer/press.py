@@ -103,6 +103,7 @@ MEASURE_STOPS = {Stop.DEPTH_REVERSED: '力增加但探头反向移动，请检�
                  Stop.BAD_DATA: '力或位移数据异常'}
 PAUSE_STOPS = {*ABORT_STOPS, *FAULT_STOPS, Stop.BAD_DATA}   # 从端确认恢复正常后才允许再按
 HOLD_REASONS = {AssistState.HOLD_COMM: '主端通信中断', AssistState.HOLD_SENSOR: '力或位置数据失效'}
+MIN_STREAM_SAMPLES = 5   # 旧方法：少于这么多个采样点不给结论
 MIN_LEVEL_FORCE = 0.3   # 相邻两级力差小于它，刚度没有意义 (N)；与 press_assist.hpp 的 kMinLevelForce 一致
 
 
@@ -301,19 +302,30 @@ class PressDetector:
     _peak: float = 0.0
     _slip: float = 0.0
     _complete: bool = False
+    _bad: bool = False          # 这次按压里出现过无效数字
+    _wait_release: bool = False  # 数据中断后，要先离开板面才能开始新的按压
 
     def update(self, t, x, y, height, force):
         """x / y / height：探头在板坐标系的位置 (mm)，height 沿板面法向向上；force：法向力 (N)。"""
         p = self.params
+        finite = all(math.isfinite(v) for v in (x, y, height, force))
         if self.phase is Phase.AIR:
+            if not finite:
+                return None
+            if self._wait_release:
+                self._wait_release = force > p.release_force
+                return None
             if force >= p.contact_force:
                 self._origin = (x, y, height, t)
                 self._samples = [(t, 0.0, force)]
-                self._peak, self._slip, self._complete = force, 0.0, False
+                self._peak, self._slip, self._complete, self._bad = force, 0.0, False, False
                 self.depth = 0.0
                 self.phase = Phase.LOADING
             return None
 
+        if not finite:      # 不参与计算，但这次按压不再可信
+            self._bad = True
+            return self._end() if force <= p.release_force else None
         x0, y0, h0, _ = self._origin
         self.depth = h0 - height
         self._peak = max(self._peak, force)
@@ -325,14 +337,28 @@ class PressDetector:
                 self._complete = True
                 self.phase = Phase.LIFT
         if force <= p.release_force:
-            result = self._finish()
-            self.phase = Phase.AIR
-            self.depth = 0.0
-            return result
+            return self._end()
         return None
 
+    def _end(self):
+        result = self._finish()
+        self.phase, self.depth = Phase.AIR, 0.0
+        return result
+
     def reset(self):
-        self.phase, self.depth, self._samples = Phase.AIR, 0.0, []
+        """放弃当前按压。重新开始之前必须先离开板面，不会从半途的力和深度接着算。"""
+        self.phase, self.depth, self._samples, self._wait_release = Phase.AIR, 0.0, [], True
+
+    def _frozen(self):
+        """读数卡死：力在变而深度一位都没变，或深度在变而力一位都没变。"""
+        s = self._samples[1:]
+        run = 0             # 深度连续不变的一段的起点
+        for i in range(1, len(s)):
+            if s[i][1] != s[i - 1][1]:
+                run = i
+            elif i - run >= 4 and abs(s[i][2] - s[run][2]) > 1.0:
+                return True
+        return len(s) >= 2 and (len({a[1] for a in s}) == 1 or len({a[2] for a in s}) == 1)
 
     def _finish(self):
         p, s = self.params, self._samples
@@ -341,17 +367,19 @@ class PressDetector:
         speed = depth / duration if duration > 0 else 0.0
         base = dict(end_force=force, end_depth=depth, peak_force=self._peak, speed=speed,
                     duration=duration, slip=self._slip)
+        if self._bad or not all(math.isfinite(v) for a in s for v in a):
+            return invalid_measure(Stop.BAD_DATA, **base)
         if not self._complete:
             return PressResult(Cell.UNKNOWN, '无效：没有按到目标力或目标深度就抬起',
                                quality=Quality.INVALID, mistake=True, **base)
 
-        frozen = len(s) >= 3 and len({a[1] for a in s[1:]}) == 1   # 力在变、深度读数一位都没变：读数卡死
-        if frozen or not all(math.isfinite(v) for a in s for v in a):
+        if self._frozen():
             return invalid_measure(Stop.BAD_DATA, **base)
-        if depth < -p.depth_tol:
+        if depth < -p.depth_tol or min(a[1] for a in s) < -5 * p.depth_tol:   # 途中的小回弹不算
             return invalid_measure(Stop.DEPTH_REVERSED, **base)
         # 参考点从接触点开始算，所以力也要减去接触瞬间的力
-        k_eff = (force - s[0][2]) / depth if depth > 1e-6 else float('inf')
+        df = force - s[0][2]
+        k_eff = df / depth if depth > p.depth_tol else None   # 位移在测量误差以内：不相除
         k_fit = r2 = None
         if len(s) >= p.min_samples and depth >= p.min_depth_for_fit:
             slope, r2 = fit_line([a[1] for a in s], [a[2] for a in s])
@@ -365,6 +393,17 @@ class PressDetector:
         # 速度只在深度足够时才有意义；极硬时一两帧就到目标力
         if depth >= p.min_depth_for_fit and speed > p.max_speed:
             return PressResult(Cell.UNKNOWN, '低质量：按压过快', quality=Quality.INVALID, mistake=True, **base)
+        if len(s) < MIN_STREAM_SAMPLES or (k_fit is None and depth < p.min_depth_for_fit and len(s) < p.min_samples):
+            return PressResult(Cell.UNKNOWN, f'测量无效：只有 {len(s)} 个采样点，请放慢再按', quality=Quality.INVALID, **base)
+        if k_fit is None and depth < p.min_depth_for_fit:
+            # 压入太浅，拟合不了。把测量误差全算作位移，刚度下限仍达到硬标准才判硬
+            floor = df / (max(depth, 0.0) + p.depth_tol)
+            if k_eff is None or k_eff > p.k_max:
+                base.update(stiffness=p.k_max, effective_stiffness=p.k_max, capped=True)
+            if floor < p.k_hard_min:
+                return PressResult(Cell.UNKNOWN, '不确定：压入太浅，位移证据不足', quality=Quality.UNCERTAIN,
+                                   **{**base, 'stiffness': None, 'capped': False})
+            return PressResult(Cell.HARD, '硬（压入很浅，按刚度下限判断）', **base)
         verdict = classify(k_fit if k_fit is not None else k_eff, p)
         reason = {Cell.HARD: '硬', Cell.SOFT: '软', Cell.UNKNOWN: '临界：刚度在软硬之间'}[verdict]
         if k_fit is None:

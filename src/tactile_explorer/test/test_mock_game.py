@@ -10,6 +10,7 @@ from tactile_explorer.maps import load_board
 from tactile_explorer.mock_game import Link, REALISTIC, SIM_C0, find_follower, play
 from tactile_explorer.press import PressParams
 from tactile_explorer.recorder import Recorder
+from tactile_explorer.scoring import time_score
 
 try:
     FOLLOWER = find_follower(os.environ.get('MOCK_FOLLOWER'))
@@ -22,7 +23,7 @@ def test_auto_game_with_real_robot_gains(tmp_path):
     board = load_board(2)
     with Link(board, FOLLOWER, True, 54001, REALISTIC + ['--board_cover_mm=3']) as link:
         session, result = play(board, PressParams(c0=SIM_C0), link, Recorder(tmp_path), say=lambda *_: None)
-    assert result['outcome'] == 'done' and result['correct'] and result['total_presses'] == 10
+    assert result['outcome'] == 'done' and result['correct'] and result['actual_presses'] == 10
     assert result['false_block'] == [] and session.invalid == 0
     for p in session.presses:
         true = 0.4 if board.is_soft(p.cell) else 8.0
@@ -60,10 +61,10 @@ def test_game_continues_after_recovery(tmp_path, fault, word):
         session, result = play(load_board(2), PressParams(c0=SIM_C0), link, Recorder(tmp_path), say=said.append)
     text = '\n'.join(said)
     assert word in text and '已暂停' in text and '已恢复正常' in text
-    assert result['outcome'] == 'done' and result['correct'] and result['total_presses'] == 11
+    assert result['outcome'] == 'done' and result['correct'] and result['actual_presses'] == 11
     if fault != 'pose_jump':                                    # 突跳只有一瞬间
         assert session.presses[2].t - session.presses[1].t > 2.0    # 故障期间没有新的按压
-    assert result['score']['presses'] == pytest.approx(25 * 13 / 16, abs=0.1) and session.paused is None
+    assert result['score'] == time_score(session.seconds, 38.9) < 85 and session.paused is None
 
 
 @pytest.mark.parametrize('fault,word', [('comm_lost', '通信中断'), ('force_frozen', '数据失效'), ('pose_frozen', '数据失效')])
@@ -72,7 +73,7 @@ def test_fault_while_moving_pauses_and_resumes(tmp_path, fault, word):
     with Link(load_board(2), FOLLOWER, True, 54041, REALISTIC + extra) as link:
         session, result = play(load_board(2), PressParams(c0=SIM_C0), link, Recorder(tmp_path), say=said.append)
     assert any(word in m and '已暂停' in m for m in said) and '已恢复正常，可以重新按压' in said
-    assert result['outcome'] == 'done' and result['correct'] and result['total_presses'] == 10 and session.faults == 1
+    assert result['outcome'] == 'done' and result['correct'] and result['actual_presses'] == 10 and session.faults == 1
 
 
 def test_display_link_lost_during_a_press(tmp_path):
@@ -80,10 +81,10 @@ def test_display_link_lost_during_a_press(tmp_path):
     with Link(load_board(2), FOLLOWER, True, 54051, REALISTIC + ['--sim_fault=monitor_lost', '--sim_fault_s=3']) as link:
         session, result = play(load_board(2), PressParams(c0=SIM_C0), link, Recorder(tmp_path), say=lambda *_: None)
     assert result['outcome'] == 'done' and result['correct'] and result['false_block'] == []
-    assert result['total_presses'] + result['lost_presses'] == len(session.presses) and result['total_presses'] <= 10
+    assert result['actual_presses'] + result['lost_presses'] == len(session.presses) and result['actual_presses'] <= 10
 
 
 def test_robot_stop_ends_the_game(tmp_path):
     with Link(load_board(2), FOLLOWER, True, 54031, REALISTIC + ['--sim_fault=robot_stop']) as link:
         session, result = play(load_board(2), PressParams(c0=SIM_C0), link, Recorder(tmp_path), say=lambda *_: None)
-    assert result['outcome'] == 'fault' and result['score'] is None and result['total_presses'] == 1
+    assert result['outcome'] == 'fault' and result['score'] is None and result['actual_presses'] == 1

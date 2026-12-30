@@ -12,6 +12,7 @@ from pathlib import Path
 import yaml
 
 from .calibration import compute_thresholds, evaluate, read_c0, read_presses
+from .scoring import SCORING_VERSION
 from .press import PressParams
 
 
@@ -20,6 +21,19 @@ def summary(root):
     for f in sorted(Path(root).glob('**/result.json')):
         results.append({**json.loads(f.read_text(encoding='utf-8')), 'dir': f.parent.name})
     return results
+
+
+def seconds(r):
+    return r.get('actual_time', r.get('duration_s'))
+
+
+def score_of(r):
+    """只汇总当前评分规则的分数；旧记录的分数含义不同，不混在一起。"""
+    return r['score'] if r.get('scoring_version') == SCORING_VERSION else None
+
+
+def _text(v):
+    return '-' if v is None else f'{v:.1f}'
 
 
 def main(argv=None):
@@ -57,15 +71,14 @@ def main(argv=None):
             raise SystemExit(f'{a.root} 下没有 result.json')
         print('记录  地图  结果  安全到达  按压  无效  弹跳  小车步数  误通行  用时(s)  总分')
         for r in rows:
-            print(r['dir'], r.get('board', '-'), r['outcome'], r.get('correct', '-'), r['total_presses'],
+            print(r['dir'], r.get('board', '-'), r['outcome'], r.get('correct', '-'), r.get('actual_presses', r.get('total_presses')),
                   r.get('invalid_presses', '-'), r.get('bounces', '-'), r.get('car_steps', r.get('moves', '-')),
-                  len(r.get('false_pass', [])), '-' if r['duration_s'] is None else f"{r['duration_s']:.1f}",
-                  (r.get('score') or {}).get('total', '-'))
+                  len(r.get('false_pass', [])), _text(seconds(r)), _text(score_of(r)))
         done = [r for r in rows if r['outcome'] == 'done']
         print(f'\n完成 {len(done)}/{len(rows)} 局', end='')
         if done:
-            print(f"，平均按压 {statistics.mean(r['total_presses'] for r in done):.1f} 次，"
-                  f"平均用时 {statistics.mean(r['duration_s'] for r in done):.1f} s")
+            print(f"，平均按压 {statistics.mean(r.get('actual_presses', r.get('total_presses')) for r in done):.1f} 次，"
+                  f"平均用时 {statistics.mean(seconds(r) for r in done):.1f} s")
         else:
             print()
 
