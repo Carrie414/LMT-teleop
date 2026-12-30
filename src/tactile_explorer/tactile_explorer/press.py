@@ -7,10 +7,14 @@
 
 逐级加力的刚度：相邻两级 k = ΔF / (Δx − c0·ΔF)，c0 是机械臂、探头和底座自身的柔度 (mm/N)，用厚钢块标定。
   * 只有压到最后（最大深度或最大力）才判软，避免把盖在硬块上的海绵误判成软格
-  * 深度几乎不变时不再相除，记为 k_max（界面显示“≥ 15”），仍判硬
+  * 深度几乎不变（误差在 depth_tol 以内）时不再相除，记为 k_max（界面显示“≥ 15”），仍判硬
+  * 深度明显反向、扣除 c0 后明显为负、数据不是有效数字：测量无效，不判软硬，提示重按
+
+从端（C++，1 kHz）用同样的规则决定何时停止加力，这里用来给结论。两边共用 press_cases.csv 做测试。
 
 单位：长度 mm，力 N，刚度 N/mm，速度 mm/s，时间 s。
 """
+import math
 from dataclasses import asdict, dataclass, field
 from enum import Enum, IntEnum
 
@@ -32,6 +36,7 @@ class PressParams:
     max_slip: float = 8.0        # 接触后允许的横向滑动
     c0: float = 0.0              # 系统自身柔度 (mm/N)，与从端的 assist_c0 保持一致
     k_max: float = 15.0          # 可测上限，更硬的显示“≥ k_max”
+    depth_tol: float = 0.1       # 位移测量误差 (mm)，与从端的 assist_depth_tol 保持一致
 
     def validate(self):
         if not 0 < self.release_force < self.contact_force < self.target_force:
@@ -40,6 +45,8 @@ class PressParams:
             raise ValueError('需要 0 < k_soft_max < k_hard_min')
         if self.c0 < 0 or self.k_max < self.k_hard_min:
             raise ValueError('需要 c0 >= 0，k_max >= k_hard_min')
+        if self.depth_tol <= 0:
+            raise ValueError('depth_tol 必须 > 0')
         if self.max_depth <= 0 or self.min_samples < 3:
             raise ValueError('max_depth 必须 > 0，min_samples 必须 >= 3')
         return self
@@ -78,17 +85,29 @@ class Stop(IntEnum):
     FORCE_ABORT = 8
     FORCE_INVALID = 9
     COMM_LOST = 10
+    DEPTH_REVERSED = 11
+    OVER_CORRECTED = 12
+    BAD_DATA = 13
+    ROBOT_STOP = 14      # 碰撞保护或急停，整局终止
+    UNLOAD_FAILED = 15
 
 
 INVALID_STOPS = {Stop.OPERATOR_LIFT: '提前抬手或松开离合', Stop.LOST_CONTACT: '加载中离开了板面'}
-FAULT_STOPS = {Stop.FORCE_ABORT: '力超过保护值', Stop.FORCE_INVALID: '力信号失效', Stop.COMM_LOST: '主端断流'}
+ABORT_STOPS = {Stop.FORCE_ABORT: '力超过保护值，已停止加力并卸载'}
+FAULT_STOPS = {Stop.FORCE_INVALID: '力信号失效', Stop.COMM_LOST: '主端通信中断',
+               Stop.UNLOAD_FAILED: '卸载没有完成，力没有归零或探头没有抬起'}
+MEASURE_STOPS = {Stop.DEPTH_REVERSED: '力增加但探头反向移动，请检查位移测量和坐标方向',
+                 Stop.OVER_CORRECTED: '扣除系统柔度后位移为负，请检查 c0 标定',
+                 Stop.BAD_DATA: '力或位移数据异常'}
+PAUSE_STOPS = {*ABORT_STOPS, *FAULT_STOPS, Stop.BAD_DATA}   # 从端确认恢复正常后才允许再按
+MIN_LEVEL_FORCE = 0.3   # 相邻两级力差小于它，刚度没有意义 (N)；与 press_assist.hpp 的 kMinLevelForce 一致
 
 
 class Quality(Enum):
     OK = 'ok'                # 有效测量（包括“临界”）
-    UNCERTAIN = 'uncertain'  # 系统没能测准，不是操作者的错
-    INVALID = 'invalid'      # 操作造成的无效或滑动，扣质量分
-    FAULT = 'fault'          # 保护中止，本轮无成绩
+    UNCERTAIN = 'uncertain'  # 刚度无法确定，需要复测
+    INVALID = 'invalid'      # 可恢复的无效按压，重按即可
+    FAULT = 'fault'          # 设备或控制故障：暂停，恢复后可以重按
 
 
 @dataclass
@@ -110,6 +129,7 @@ class PressResult:
     bounces: int = 0
     levels: tuple = ()            # ((力, 深度), ...)
     stop: Stop = Stop.NONE
+    mistake: bool = False         # 操作造成的无效（提前抬手、滑动等），只作统计
 
     def stiffness_text(self):
         if self.stiffness is None:
@@ -137,11 +157,31 @@ def classify(k, params):
     return Cell.UNKNOWN
 
 
+def check_levels(points, params):
+    """与 press_assist.hpp 的 checkLevels 相同：NONE 正常但不够硬，HARD 可以判硬，其余为测量异常。"""
+    if not all(math.isfinite(v) for p in points for v in p):
+        return Stop.BAD_DATA
+    steps = list(zip(points, points[1:]))
+    if any(b[0] - a[0] < MIN_LEVEL_FORCE for a, b in steps):
+        return Stop.BAD_DATA
+    pairs = [(b[0] - a[0], b[1] - a[1]) for i, a in enumerate(points) for b in points[i + 1:]]
+    if any(dx < -params.depth_tol for _, dx in pairs):
+        return Stop.DEPTH_REVERSED
+    if any(dx - params.c0 * df < -params.depth_tol for df, dx in pairs):
+        return Stop.OVER_CORRECTED
+    if len(points) >= 3 and all((b[1] - a[1] - params.c0 * (b[0] - a[0])) * params.k_hard_min <= b[0] - a[0]
+                                for a, b in steps[-2:]):
+        return Stop.HARD
+    return Stop.NONE
+
+
+def invalid_measure(why, **base):
+    return PressResult(Cell.UNKNOWN, f'测量无效：{MEASURE_STOPS[why]}', quality=Quality.INVALID, **base)
+
+
 def segment(a, b, params):
-    """两级之间的刚度。返回 (刚度, 是否超过可测上限, 总柔度)；力没有增加时返回 None。"""
+    """两级之间的刚度。返回 (刚度, 是否超过可测上限, 总柔度)。数据必须先通过 check_levels。"""
     df = b[0] - a[0]
-    if df <= 0:
-        return None
     total = (b[1] - a[1]) / df
     own = total - params.c0
     capped = own * params.k_max < 1
@@ -154,25 +194,31 @@ def judge_levels(levels, stop, params, end=(0.0, 0.0), peak=0.0, bounces=0, slip
     base = dict(end_force=end[0], end_depth=end[1], peak_force=peak, slip=slip, duration=duration,
                 bounces=bounces, levels=levels, stop=stop)
     if stop in FAULT_STOPS:
-        return PressResult(Cell.UNKNOWN, f'保护中止：{FAULT_STOPS[stop]}', quality=Quality.FAULT, **base)
+        return PressResult(Cell.UNKNOWN, f'设备故障：{FAULT_STOPS[stop]}', quality=Quality.FAULT, **base)
+    if stop in ABORT_STOPS:
+        return PressResult(Cell.UNKNOWN, f'本次无效：{ABORT_STOPS[stop]}', quality=Quality.INVALID, **base)
     if stop in INVALID_STOPS:
-        return PressResult(Cell.UNKNOWN, f'无效：{INVALID_STOPS[stop]}', quality=Quality.INVALID, **base)
+        return PressResult(Cell.UNKNOWN, f'无效：{INVALID_STOPS[stop]}', quality=Quality.INVALID, mistake=True, **base)
+    if stop in MEASURE_STOPS:
+        return invalid_measure(stop, **base)
+    points = list(levels)
+    # 深度停止发生在两级之间：停止点也算一个数据点（力差太小时噪声占主导，不用）
+    if stop is Stop.DEPTH and points and not end[0] - points[-1][0] < MIN_LEVEL_FORCE:
+        points.append(tuple(end))
+    check = check_levels(points, params)   # 不只相信从端的停止原因，这里再查一遍
+    if check in MEASURE_STOPS:
+        return invalid_measure(check, **base)
     if stop not in (Stop.HARD, Stop.DEPTH, Stop.MAX_FORCE):
         why = {Stop.UNSETTLED: '接触一直不稳定', Stop.TIMEOUT: '加载超时'}.get(stop, '没有停止原因')
         return PressResult(Cell.UNKNOWN, f'不确定：{why}', quality=Quality.UNCERTAIN, **base)
 
-    points = list(levels)
-    # 深度停止发生在两级之间：停止点也算一个数据点（力差太小时噪声占主导，不用）
-    if stop is Stop.DEPTH and points and end[0] - points[-1][0] >= 0.3:
-        points.append(tuple(end))
     segments = [segment(a, b, params) for a, b in zip(points, points[1:])]
-    if not segments or None in segments:
+    if not segments:
         return PressResult(Cell.UNKNOWN, '不确定：有效的加力级数不够', quality=Quality.UNCERTAIN, **base)
 
     if stop is Stop.HARD and len(segments) >= 2:
         k, capped, total = segment(points[-3], points[-1], params)  # 用最后两级合起来算，噪声更小
-        hard = all(s[0] >= params.k_hard_min for s in segments[-2:])
-        verdict = Cell.HARD if hard else Cell.UNKNOWN
+        verdict = Cell.HARD if check is Stop.HARD else Cell.UNKNOWN
     else:
         # 数值取最后两个保持级。深度停止点是运动中读到的，力里混有阻尼，只用来判断、不用来给数值
         k, capped, total = segments[-1] if len(levels) < 2 else segment(levels[-2], levels[-1], params)
@@ -180,7 +226,8 @@ def judge_levels(levels, stop, params, end=(0.0, 0.0), peak=0.0, bounces=0, slip
         verdict = Cell.SOFT if max(s[0] for s in segments) <= params.k_soft_max else Cell.UNKNOWN
     base.update(stiffness=k, effective_stiffness=k, capped=capped, compliance=total)
     if slip > params.max_slip:
-        return PressResult(Cell.UNKNOWN, '低质量：按压时横向滑动过大', quality=Quality.INVALID, **base)
+        return PressResult(Cell.UNKNOWN, '低质量：按压时横向滑动过大', quality=Quality.INVALID, mistake=True,
+                               **base)
     reason = {Cell.HARD: '硬', Cell.SOFT: '软', Cell.UNKNOWN: '临界：刚度在软硬之间'}[verdict]
     return PressResult(verdict, reason, **base)
 
@@ -275,8 +322,13 @@ class PressDetector:
                     duration=duration, slip=self._slip)
         if not self._complete:
             return PressResult(Cell.UNKNOWN, '无效：没有按到目标力或目标深度就抬起',
-                               quality=Quality.INVALID, **base)
+                               quality=Quality.INVALID, mistake=True, **base)
 
+        frozen = len(s) >= 3 and len({a[1] for a in s[1:]}) == 1   # 力在变、深度读数一位都没变：读数卡死
+        if frozen or not all(math.isfinite(v) for a in s for v in a):
+            return invalid_measure(Stop.BAD_DATA, **base)
+        if depth < -p.depth_tol:
+            return invalid_measure(Stop.DEPTH_REVERSED, **base)
         # 参考点从接触点开始算，所以力也要减去接触瞬间的力
         k_eff = (force - s[0][2]) / depth if depth > 1e-6 else float('inf')
         k_fit = r2 = None
@@ -287,10 +339,11 @@ class PressDetector:
         base.update(stiffness=k_fit, effective_stiffness=k_eff, r2=r2)
 
         if self._slip > p.max_slip:
-            return PressResult(Cell.UNKNOWN, '低质量：按压时横向滑动过大', quality=Quality.INVALID, **base)
+            return PressResult(Cell.UNKNOWN, '低质量：按压时横向滑动过大', quality=Quality.INVALID, mistake=True,
+                               **base)
         # 速度只在深度足够时才有意义；极硬时一两帧就到目标力
         if depth >= p.min_depth_for_fit and speed > p.max_speed:
-            return PressResult(Cell.UNKNOWN, '低质量：按压过快', quality=Quality.INVALID, **base)
+            return PressResult(Cell.UNKNOWN, '低质量：按压过快', quality=Quality.INVALID, mistake=True, **base)
         verdict = classify(k_fit if k_fit is not None else k_eff, p)
         reason = {Cell.HARD: '硬', Cell.SOFT: '软', Cell.UNKNOWN: '临界：刚度在软硬之间'}[verdict]
         if k_fit is None:

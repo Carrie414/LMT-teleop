@@ -58,7 +58,9 @@ class Recorder:
             'start': session.planner.start, 'goal': session.planner.goal,
             'outcome': session.outcome.value if session.finished else 'aborted',
             'total_presses': len(session.presses), 'invalid_presses': session.invalid,
-            'bounces': sum(p.result.bounces for p in session.presses), 'fault': session.fault,
+            'operator_mistakes': session.mistakes, 'faults': session.faults,
+            'passed_soft': session.passed_soft,
+            'bounces': sum(p.result.bounces for p in session.presses),
             'car_steps': session.car_steps, 'duration_s': session.seconds,
             'off_advice_presses': sum(not p.followed for p in session.presses),
             'path': session.route or [], 'car_trail': session.car_trail,
@@ -68,10 +70,10 @@ class Recorder:
             ok, false_pass, false_block = verify_run(truth, session.planner.cells, session.car_trail, reached)
             result.update(correct=ok, false_pass=false_pass, false_block=false_block, board=truth.name,
                           truth=truth.rows, score=None)
-            # 陷车、超时、没有路线或保护中止：本轮无成绩
-            if ok and not session.fault:
+            # 没有安全到达终点：本轮无成绩。单次按压失败只体现在用时和次数里
+            if ok:
                 ref = Reference.of(truth, session.planner.times)
-                result.update(score=score(session.seconds, len(session.presses), session.invalid, ref).to_dict(),
+                result.update(score=score(session.seconds, len(session.presses), ref).to_dict(),
                               reference={'presses': ref.presses, 'seconds': round(ref.seconds, 1)})
         (self.dir / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
         self.close()

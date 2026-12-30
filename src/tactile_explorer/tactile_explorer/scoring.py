@@ -1,11 +1,13 @@
-"""百分制总分（方案 v3 第 4 页）：速度 60，按压次数 20，操作质量 20。路线长短不单独计分。"""
+"""百分制总分：速度 75，按压次数 25。路线长短不单独计分。
+
+无效按压不另外扣分，代价已体现在用时和次数里。去掉早期方案的“操作质量 20 分”后，其余两项按原来的 3:1 放大到 100 分。
+"""
 from dataclasses import asdict, dataclass
 
 from .route_planner import Times, reference_run
 
-SPEED, PRESSES, QUALITY = 60, 20, 20
+SPEED, PRESSES = 75, 25
 TIME_ALLOWANCE = 1.2      # T0 = 推荐规则的预计总用时 × 1.2
-INVALID_PENALTY = 2
 
 
 @dataclass(frozen=True)
@@ -23,20 +25,18 @@ class Reference:
 class Score:
     speed: float
     presses: float
-    quality: float
 
     @property
     def total(self):
-        return round(self.speed + self.presses + self.quality)
+        return round(self.speed + self.presses)
 
     def to_dict(self):
         return {**{k: round(v, 1) for k, v in asdict(self).items()}, 'total': self.total}
 
 
-def score(seconds, presses, invalid, reference):
-    """只对成功到达且没有保护中止的一局计分，由调用者判断。"""
+def score(seconds, presses, reference):
+    """只对成功到达的一局计分，由调用者判断。"""
     if seconds <= 0 or presses <= 0:
         raise ValueError('用时和按压次数必须 > 0')
     return Score(SPEED * min(1.0, reference.seconds / seconds),
-                 PRESSES * min(1.0, reference.presses / presses),
-                 max(0.0, QUALITY - INVALID_PENALTY * invalid))
+                 PRESSES * min(1.0, reference.presses / presses))

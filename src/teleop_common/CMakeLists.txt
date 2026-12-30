@@ -56,6 +56,7 @@ if(TELEOP_COMMON_BUILD_TESTS)
   add_executable(test_press_assist test/test_press_assist.cpp)
   target_link_libraries(test_press_assist teleop_common)
   target_compile_options(test_press_assist PRIVATE -Wall -Wextra)
+  target_compile_definitions(test_press_assist PRIVATE PRESS_CASES="${CMAKE_CURRENT_SOURCE_DIR}/test/press_cases.csv")
   add_test(NAME test_press_assist COMMAND test_press_assist)
 endif()
 

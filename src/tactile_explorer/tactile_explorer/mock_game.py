@@ -156,7 +156,7 @@ def play(board, params, link, recorder, times=Times(), say=print, choose=None):
         say(session.advice_text())
     if result.get('score'):
         s = result['score']
-        say(f"用时 {session.seconds:.1f} s，总分 {s['total']}（速度 {s['speed']}，按压 {s['presses']}，质量 {s['quality']}）")
+        say(f"用时 {session.seconds:.1f} s，总分 {s['total']}（速度 {s['speed']}，按压 {s['presses']}）")
     return session, result
 
 

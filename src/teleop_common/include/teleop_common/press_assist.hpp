@@ -4,12 +4,18 @@
 // 用法：每个控制周期调用一次 update()，把返回值当作阻抗控制器的末端目标。
 //
 //   Free ──接近板面──> Approach ──力 ≥ 1 N──> Settle ──连续稳定 0.15 s──> Load ──任一停止条件──> Unload ──> WaitHand ──> Free
-//                                               │ 1.5 s 稳不住：抬起 5 mm，放慢重试一次
+//                                               │ 1.5 s 稳不住，或失去接触 0.25 s：抬起 5 mm，放慢重试一次
 //
 // 要点：
 //   * 接触后手柄继续往下推不会增加压力；手柄上移超过阈值、松开离合、断流或力源失效都会立即转入卸载
-//   * 力短暂低于 release_force 是弹跳，不算抬起；持续 lost_s 才算离开
+//   * 力短暂低于 release_force 是弹跳，不算抬起；持续 lost_s 才算离开。稳定和加载阶段的定义相同：
+//     稳定阶段离开 -> 自动重试一次，再离开则结束；加载阶段离开 -> 本次无效
+//   * 每个动作都有时限（稳定、退回、重新接触、加载、卸载），机械臂不跟随时也会停下
+//   * 卸载以实际力和实际高度为准：力低于 release_force 且探头已抬起，才算完成
+//   * abort_force 是测量中止，不是安全保护。真机另有三层独立保护：follower_panda 的 force_stop、
+//     控制柜碰撞检测、急停按钮。默认参数只是仿真初值，真机必须逐项确认（见 requireRealParams）
 //   * 加载、卸载期间水平位置冻结，不会被手带着横向滑
+//   * 超力、力源失效、断流或数据异常中止后，要连续 0.5 s 恢复正常（力有效且接近 0、命令新鲜、离合接合）才允许再按
 //   * 抬起后停在 lift 高度，等手柄也抬到这个高度才恢复跟随，避免跳动
 //   * 板面近似水平：按压方向固定为基座 -z，环境对末端的力向上为正（与 Franka 的约定一致）
 //   * 不分配内存，不加锁，可以放在实时回调里
@@ -44,9 +50,16 @@ enum class PressStop : uint8_t {
   ForceAbort = 8,    // 力超过保护值
   ForceInvalid = 9,  // 力源失效
   CommLost = 10,     // 主端断流
+  // 以下为测量异常：本次作废，提示重按，不判软硬
+  DepthReversed = 11,  // 力增加而深度明显减小：位移测量异常或坐标方向错误
+  OverCorrected = 12,  // 扣除 c0 后位移明显为负：c0 标定偏大
+  BadData = 13,        // 力或位移不是有效数字，力没有逐级增加，或位置读数卡死
+  RobotStop = 14,      // 机械臂碰撞保护或急停：不属于某一次按压，由 robot_stop.hpp 发出，整局终止
+  UnloadFailed = 15,   // 卸载时限内力没有归零或探头没有抬起：结果作废，暂停检查
 };
 
 constexpr int kPressLevels = 5;  // 1 N 零点 + 2、3、4、5 N
+constexpr double kMinLevelForce = 0.3;  // 相邻两级力差小于它，刚度没有意义 (N)
 
 struct PressAssistParams {
   bool enabled = false;
@@ -62,6 +75,7 @@ struct PressAssistParams {
   double abort_force = 8.0;      // 保护中止 (N)
   double k_hard = 3.0;           // 硬下限 (N/mm)，与探索程序的 k_hard_min 保持一致
   double c0 = 0.0;               // 系统自身柔度 (mm/N)，厚钢块标定得到
+  double depth_tol = 0.1;        // 位移测量误差 (mm)：负位移在它以内按“几乎不变”处理，超过则测量无效
   double near_mm = 4.0;          // 离板面多近开始慢速
   double near_speed = 5.0;       // 慢速下压 (mm/s)
   double retry_speed = 2.5;      // 重试时的下压速度 (mm/s)
@@ -70,7 +84,8 @@ struct PressAssistParams {
   double settle_s = 0.15;        // 连续稳定多久算接触稳定
   double settle_timeout_s = 1.5;
   double lost_s = 0.25;          // 持续低于 release_force 多久算离开
-  double unload_s = 0.3;
+  double unload_s = 0.3;         // 目标收回的时间；是否真的卸载完成另外看实际力和高度
+  double unload_timeout_s = 3.0; // 从开始卸载到确认离板的时限
   double lift_mm = 10.0;         // 测完自动抬起的高度
   double lift_speed = 50.0;      // (mm/s)
   double abort_lift_mm = 10.0;   // 末端目标上移多少算“抬手”；= 手柄 5 mm × scale 2
@@ -95,6 +110,7 @@ struct PressAssistParams {
     rd("abort_force", p.abort_force);
     rd("k_hard", p.k_hard);
     rd("c0", p.c0);
+    rd("depth_tol", p.depth_tol);
     rd("near_mm", p.near_mm);
     rd("near_speed", p.near_speed);
     rd("retry_speed", p.retry_speed);
@@ -104,6 +120,7 @@ struct PressAssistParams {
     rd("settle_timeout_s", p.settle_timeout_s);
     rd("lost_s", p.lost_s);
     rd("unload_s", p.unload_s);
+    rd("unload_timeout_s", p.unload_timeout_s);
     rd("lift_mm", p.lift_mm);
     rd("lift_speed", p.lift_speed);
     rd("abort_lift_mm", p.abort_lift_mm);
@@ -111,6 +128,17 @@ struct PressAssistParams {
     rd("max_lead_mm", p.max_lead_mm);
     p.validate();
     return p;
+  }
+
+  // 真机启动时调用：这些参数必须在配置里逐项写明，不允许沿用仿真初值
+  static void requireRealParams(const Config& c) {
+    std::string missing;
+    for (const char* k : {"assist_surface_z", "assist_contact_force", "assist_release_force", "assist_force_step",
+                          "assist_max_depth", "assist_abort_force", "assist_load_timeout_s", "assist_unload_timeout_s",
+                          "assist_near_speed", "assist_load_speed", "assist_max_lead_mm", "assist_k_hard", "assist_c0",
+                          "assist_depth_tol"})
+      if (!c.has(k)) missing += std::string(missing.empty() ? "" : "、") + k;
+    if (!missing.empty()) throw std::runtime_error("真机必须逐项确认并写明逐级加力参数，缺少：" + missing);
   }
 
   void validate() const {
@@ -122,9 +150,12 @@ struct PressAssistParams {
     need(abort_force > contact_force + force_step * (kPressLevels - 1) + force_tol, "abort_force 必须高于最后一级");
     need(average_s > 0 && average_s <= hold_s, "需要 0 < average_s <= hold_s");
     need(max_depth > 0 && k_hard > 0 && c0 >= 0, "max_depth、k_hard 必须 > 0，c0 不能为负");
+    need(depth_tol > 0, "depth_tol 必须 > 0");
+    need(force_step - 2 * force_tol >= kMinLevelForce, "相邻两级的力至少要相差 0.3 N");
     need(near_mm >= 0 && near_speed > 0 && retry_speed > 0 && load_speed > 0 && load_gain > 0, "速度和增益必须 > 0");
     need(settle_s > 0 && settle_timeout_s > settle_s && lost_s > 0 && load_timeout_s > 0, "时间参数无效");
     need(unload_s > 0 && lift_mm > 0 && lift_speed > 0 && abort_lift_mm > 0, "卸载参数必须 > 0");
+    need(unload_timeout_s > unload_s + lift_mm / lift_speed, "unload_timeout_s 太短，来不及抬起");
     need(search_mm > 0 && max_lead_mm > 0 && max_speed > 0, "限幅参数必须 > 0");
   }
 };
@@ -133,6 +164,30 @@ struct PressLevel {
   double force = 0;  // N
   double depth = 0;  // mm，相对零点；含系统自身变形
 };
+
+// 检查已测完的各级。返回 None：数据正常但还不够硬；Hard：可以判硬；其余为测量异常。
+// 规则与 tactile_explorer/press.py 的 check_levels 相同，两边共用 test/press_cases.csv 做测试，改动时一起改
+inline PressStop checkLevels(const PressLevel* l, int n, double c0, double k_hard, double tol) {
+  for (int i = 0; i < n; ++i) {
+    if (!std::isfinite(l[i].force) || !std::isfinite(l[i].depth)) return PressStop::BadData;
+    if (i > 0 && l[i].force - l[i - 1].force < kMinLevelForce) return PressStop::BadData;
+  }
+  bool over = false;  // 任意两级都要检查：每级只偏一点，累积起来也算异常
+  for (int i = 0; i < n; ++i)
+    for (int j = i + 1; j < n; ++j) {
+      const double dx = l[j].depth - l[i].depth;
+      if (dx < -tol) return PressStop::DepthReversed;
+      over = over || dx - c0 * (l[j].force - l[i].force) < -tol;
+    }
+  if (over) return PressStop::OverCorrected;
+  if (n < 3) return PressStop::None;
+  // 最近两级都 ≥ k_hard。写成乘法：位移小于分辨率（在 ±tol 以内）时仍判硬，不会除以零
+  for (int i = n - 2; i < n; ++i) {
+    const double df = l[i].force - l[i - 1].force;
+    if ((l[i].depth - l[i - 1].depth - c0 * df) * k_hard > df) return PressStop::None;
+  }
+  return PressStop::Hard;
+}
 
 // 一次按压的过程和结果；press_id 在接触时 +1，done_id == press_id 表示这次按压已结束并抬起
 struct PressReport {
@@ -154,7 +209,7 @@ struct PressReport {
 
 class PressAssist {
  public:
-  PressAssist(const PressAssistParams& p, const Vec3& start) : p_(p), out_(start) {
+  PressAssist(const PressAssistParams& p, const Vec3& start) : p_(p), out_(start), last_p_(start) {
     if (p_.enabled) p_.validate();
   }
 
@@ -163,18 +218,23 @@ class PressAssist {
   bool pressing() const { return r_.state == PressState::Settle || r_.state == PressState::Load; }
 
   // cmd：主端目标；engaged：离合接合；fresh：命令没有过期；p：末端实际位置；fz：环境对末端的竖直力
-  Vec3 update(double dt, const Vec3& cmd, bool engaged, bool fresh, bool force_valid, const Vec3& p, double fz) {
+  Vec3 update(double dt, const Vec3& cmd, bool engaged, bool fresh, bool force_valid, const Vec3& measured, double fz) {
     if (!p_.enabled) return cmd;
+    pose_ok_ = measured.finite();
+    if (pose_ok_) last_p_ = measured;  // 位置不是有效数字：沿用上一次的有效值，且不允许按压
+    const Vec3 p = last_p_;
     force_valid = force_valid && std::isfinite(fz);
     const double height = (p.z - p_.surface_z) * 1e3;
     if (force_valid) filterForce(dt, fz, height);
+    // 快速中止：滤波会让 8 N 的判断晚十几毫秒，所以同时看未滤波的力。要求持续 2 ms，单个尖峰不算
+    raw_over_t_ = force_valid && fz - bias_ >= p_.abort_force ? raw_over_t_ + dt : 0.0;
     switch (r_.state) {
       case PressState::Free:
-      case PressState::Approach: follow(dt, cmd, engaged && fresh, force_valid, p, height); break;
+      case PressState::Approach: follow(dt, cmd, engaged && fresh, force_valid && pose_ok_, p, height); break;
       case PressState::Settle:
       case PressState::Load: press(dt, cmd, engaged, fresh, force_valid, p); break;
-      case PressState::Unload: unload(dt, p); break;
-      case PressState::WaitHand: waitHand(dt, cmd, engaged && fresh); break;
+      case PressState::Unload: unload(dt, p, force_valid && pose_ok_); break;
+      case PressState::WaitHand: waitHand(dt, cmd, engaged && fresh, force_valid && pose_ok_, p); break;
     }
     return out_;
   }
@@ -228,15 +288,16 @@ class PressAssist {
     search_speed_ = speed;
     touched_ = touched;
     retract_ = false;
-    settle_t_ = stable_t_ = lost_t_ = 0;
+    settle_t_ = stable_t_ = lost_t_ = retract_t_ = 0;
   }
 
   void press(double dt, const Vec3& cmd, bool engaged, bool fresh, bool force_valid, const Vec3& p) {
     r_.peak_force = std::max(r_.peak_force, r_.force);
     cmd_low_ = std::min(cmd_low_, cmd.z);
     if (!force_valid) return stop(PressStop::ForceInvalid, p);
+    if (!pose_ok_) return stop(PressStop::BadData, p);
     if (!fresh) return stop(PressStop::CommLost, p);
-    if (r_.force >= p_.abort_force) return stop(PressStop::ForceAbort, p);
+    if (r_.force >= p_.abort_force || raw_over_t_ >= kRawAbort - 1e-9) return stop(PressStop::ForceAbort, p);
     if (!engaged || (cmd.z - cmd_low_) * 1e3 > p_.abort_lift_mm) return stop(PressStop::OperatorLift, p);
     if (r_.state == PressState::Settle) settle(dt, p);
     else load(dt, p);
@@ -249,16 +310,20 @@ class PressAssist {
 
   void settle(double dt, const Vec3& p) {
     if (retract_) {  // 稳不住：先退开 5 mm，再慢速重来
-      out_.z += p_.lift_speed * 1e-3 * dt;
+      out_.z = std::min(out_.z + p_.lift_speed * 1e-3 * dt, std::max(contact_z_, p_.surface_z) + 2 * kRetryLift);
+      retract_t_ += dt;
       if (p.z >= contact_z_ + kRetryLift) startSettle(p_.retry_speed, false);
+      else if (retract_t_ >= kRetractTimeout) stop(PressStop::Unsettled, p);  // 机械臂没有跟着抬起
       return;
     }
     if (r_.force < p_.release_force) {
       if (touched_ && lost_t_ == 0) ++r_.bounces;
       stable_t_ = 0;
       lost_t_ += dt;
+      if (touched_ && lost_t_ >= p_.lost_s) return retryOr(PressStop::LostContact, p);
       out_.z = std::max(out_.z - search_speed_ * 1e-3 * dt, p_.surface_z - p_.search_mm * 1e-3);
     } else {
+      if (!touched_) settle_t_ = 0;  // 重试时从再次接触开始计 settle_timeout_s，不含慢速下降的时间
       touched_ = true;
       lost_t_ = 0;
       stable_t_ += dt;
@@ -274,26 +339,37 @@ class PressAssist {
     settle_t_ += dt;
     // 重试时要先走完 5 mm 才会再次接触，接触之前用更宽的时限
     if (settle_t_ < (touched_ ? p_.settle_timeout_s : kRetrySearch)) return;
-    if (r_.retried) return stop(PressStop::Unsettled, p);
+    retryOr(PressStop::Unsettled, p);
+  }
+
+  // 第一次：退开重试；已经重试过：按 why 结束
+  void retryOr(PressStop why, const Vec3& p) {
+    if (r_.retried) return stop(why, p);
     r_.retried = true;
     retract_ = true;
+    retract_t_ = 0;
   }
 
   void startLevel() {
     r_.target_force = p_.contact_force + p_.force_step * r_.n_levels;
     hold_t_ = sum_f_ = sum_z_ = lost_t_ = 0;
     count_ = 0;
+    moved_ = false;
   }
 
   void load(double dt, const Vec3& p) {
     load_t_ += dt;
+    moved_ = moved_ || p.z != prev_z_;
+    prev_z_ = p.z;
     r_.depth = (base_z_ - p.z) * 1e3;
     if (r_.force < p_.release_force) {  // 加载中弹跳：本级重测，期间不移动目标
       if (lost_t_ == 0) ++r_.bounces;
       const double lost = lost_t_ + dt;
       startLevel();
       lost_t_ = lost;
-      if (lost_t_ >= p_.lost_s) stop(PressStop::LostContact, p);
+      // 没有接触时读到的深度不能用来判软，所以深度到限也按“离开”处理
+      if (lost_t_ >= p_.lost_s || r_.depth >= p_.max_depth) return stop(PressStop::LostContact, p);
+      if (load_t_ >= p_.load_timeout_s) stop(PressStop::Timeout, p);
       return;
     }
     lost_t_ = 0;
@@ -310,54 +386,68 @@ class PressAssist {
       count_ = 0;
     }
     if (hold_t_ >= p_.hold_s && count_ > 0) {
+      // 力升了一级而位置读数一位都没变：读数卡死，不是极硬（再硬的板读数也有微小变化）
+      if (r_.n_levels > 0 && !moved_) return stop(PressStop::BadData, p);
       const double z = sum_z_ / count_;
       if (r_.n_levels == 0) base_z_ = z;  // 零点 = 1 N 那一级的平均高度
       r_.levels[r_.n_levels++] = {sum_f_ / count_, (base_z_ - z) * 1e3};
-      if (hardEnough()) return stop(PressStop::Hard, p);
+      const PressStop why = checkLevels(r_.levels, r_.n_levels, p_.c0, p_.k_hard, p_.depth_tol);
+      if (why != PressStop::None) return stop(why, p);
       if (r_.n_levels == kPressLevels) return stop(PressStop::MaxForce, p);
       startLevel();
     }
     if (r_.n_levels > 0 && r_.depth >= p_.max_depth) return stop(PressStop::Depth, p);
+    // 方向装反时 max_depth 不起作用，靠这一条及时停下
+    if (r_.n_levels > 0 && r_.depth < -kReverseLimit) return stop(PressStop::DepthReversed, p);
     if (load_t_ >= p_.load_timeout_s) stop(PressStop::Timeout, p);
-  }
-
-  // 最近两级都 ≥ k_hard。写成乘法，深度几乎不变（甚至略负）时也成立
-  bool hardEnough() const {
-    if (r_.n_levels < 3) return false;
-    for (int i = r_.n_levels - 2; i < r_.n_levels; ++i) {
-      const double df = r_.levels[i].force - r_.levels[i - 1].force;
-      const double dx = r_.levels[i].depth - r_.levels[i - 1].depth - p_.c0 * df;
-      if (df <= 0 || dx * p_.k_hard > df) return false;
-    }
-    return true;
   }
 
   void stop(PressStop why, const Vec3& p) {
     r_.stop = why;
+    recover_ = why == PressStop::ForceAbort || why == PressStop::ForceInvalid || why == PressStop::CommLost ||
+               why == PressStop::BadData;
+    normal_t_ = 0;
     r_.end_force = r_.force;
     r_.end_depth = r_.state == PressState::Load ? (base_z_ - p.z) * 1e3 : 0.0;
     r_.target_force = 0;
     r_.state = PressState::Unload;
-    unload_t_ = 0;
+    unload_t_ = zero_t_ = 0;
     unload_from_ = out_.z;
     unload_to_ = std::max(p.z, out_.z);
     lift_z_ = std::max(contact_z_, p_.surface_z) + p_.lift_mm * 1e-3;
   }
 
-  void unload(double dt, const Vec3& p) {
+  void unload(double dt, const Vec3& p, bool sensors_ok) {
     unload_t_ += dt;
+    zero_t_ = sensors_ok && r_.force < p_.release_force ? zero_t_ + dt : 0.0;
     if (unload_t_ < p_.unload_s) {  // 目标平滑收回到实际位置，力随之降到 0，不瞬间撤力
       out_.z = unload_from_ + (unload_to_ - unload_from_) * (unload_t_ / p_.unload_s);
       return;
     }
     out_.z = std::min(lift_z_, out_.z + p_.lift_speed * 1e-3 * dt);
-    if (out_.z >= lift_z_ && p.z >= lift_z_ - 0.4 * p_.lift_mm * 1e-3) {
-      r_.state = PressState::WaitHand;
-      r_.done_id = r_.press_id;
-    }
+    // 已中止的按压由 waitHand 确认恢复正常，这里不等力归零
+    if (lifted(p) && (recover_ || zero_t_ >= kZeroForce)) return finish();
+    if (unload_t_ < p_.unload_timeout_s) return;
+    if (!recover_) r_.stop = PressStop::UnloadFailed;  // 已有的中止原因更重要，不覆盖
+    recover_ = true;
+    normal_t_ = 0;
+    finish();
   }
 
-  void waitHand(double dt, const Vec3& cmd, bool active) {
+  bool lifted(const Vec3& p) const { return out_.z >= lift_z_ && p.z >= lift_z_ - 0.4 * p_.lift_mm * 1e-3; }
+
+  void finish() {
+    r_.state = PressState::WaitHand;
+    r_.done_id = r_.press_id;
+  }
+
+  void waitHand(double dt, const Vec3& cmd, bool active, bool sensors_ok, const Vec3& p) {
+    if (recover_) {  // 暂停在抬起高度，确认恢复正常之后才往下走
+      const bool normal = active && sensors_ok && lifted(p) && std::fabs(r_.force) < p_.release_force;
+      normal_t_ = normal ? normal_t_ + dt : 0.0;
+      if (normal_t_ < kRecover) return;
+      recover_ = false;
+    }
     if (!active) return;
     moveXY(dt, cmd);
     if (cmd.z >= lift_z_ - 1e-3) r_.state = PressState::Free;
@@ -371,10 +461,18 @@ class PressAssist {
   static constexpr double kSlowTau = 0.2;         // 接近时的减速时间常数 (s)
   static constexpr double kRetryLift = 0.005;     // m
   static constexpr double kRetrySearch = 6.0;     // s
+  static constexpr double kRetractTimeout = 1.0;  // 自动退回 5 mm 的时限 (s)
+  static constexpr double kRawAbort = 0.002;      // 未滤波的力持续超限多久就中止 (s)
+  static constexpr double kZeroForce = 0.05;      // 力连续归零多久才算卸载完成 (s)
+  static constexpr double kRecover = 0.5;         // 中止后要连续正常多久才允许再按 (s)
+  static constexpr double kReverseLimit = 3.0;    // 加载途中深度低于零点多少立即停 (mm)
 
   PressAssistParams p_;
   PressReport r_;
-  Vec3 out_;
+  Vec3 out_, last_p_;
+  double prev_z_ = 0;
+  double normal_t_ = 0, retract_t_ = 0, raw_over_t_ = 0, zero_t_ = 0;
+  bool pose_ok_ = true, moved_ = false, recover_ = false;
   double bias_ = 0;
   double cmd_low_ = 0, contact_z_ = 0, base_z_ = 0, lift_z_ = 0;
   double search_speed_ = 0, settle_t_ = 0, stable_t_ = 0, lost_t_ = 0;

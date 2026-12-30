@@ -13,6 +13,7 @@ from .press import PressParams, classify
 
 LABELS = ('hard', 'soft', 'soft_edge')
 STEEL = 'steel'
+MIN_COMPLIANCE = -PressParams.depth_tol / 2   # 末段力差约 2 N；比它更负就不是读数误差 (mm/N)
 
 
 def _rows(path):
@@ -33,7 +34,10 @@ def read_c0(path):
         return None
     if len(values) < 3:
         raise ValueError('厚钢块至少需要 3 次有效按压')
-    return max(0.0, statistics.median(values))
+    c0 = statistics.median(values)
+    if not c0 >= MIN_COMPLIANCE:
+        raise ValueError(f'厚钢块的柔度为 {c0:.3f} mm/N，明显为负：请检查位移测量和坐标方向')
+    return max(0.0, c0)
 
 
 def read_presses(path, c0=0.0, k_max=PressParams.k_max):
@@ -43,6 +47,9 @@ def read_presses(path, c0=0.0, k_max=PressParams.k_max):
             continue
         if row.get('compliance'):
             own = float(row['compliance']) - c0
+            if not own >= MIN_COMPLIANCE:
+                raise ValueError(f'{path} 第 {line} 行：扣除 c0 后柔度为 {own:.3f} mm/N，明显为负：'
+                                 '请检查 c0 和坐标方向')
             rows.append((label, k_max if own * k_max < 1 else 1 / own))
             continue
         text = row.get('stiffness') or row.get('effective_stiffness')

@@ -77,10 +77,10 @@ def node_module(monkeypatch):
     sys.modules.pop('tactile_explorer.explorer_node', None)
 
 
-def test_full_game_through_node(node_module, tmp_path, monkeypatch):
+def make_node(node_module, tmp_path, monkeypatch, **extra):
     monkeypatch.setattr(FakeNode, 'overrides', {
         'truth_map': 'random', 'map_seed': 3, 'n_soft': 8, 'simulated': True, 'log_dir': str(tmp_path),
-        'max_rate_hz': 1e9, 'times.car': 0.1})
+        'max_rate_hz': 1e9, 'times.car': 0.1, **extra})
     node = node_module.ExplorerNode()
     fake, clock = FakePress(), [100.0]
     monkeypatch.setattr(node_module.time, 'monotonic', lambda: clock[0])
@@ -97,6 +97,11 @@ def test_full_game_through_node(node_module, tmp_path, monkeypatch):
                              header=Msg(stamp=Msg(sec=int(clock[0]), nanosec=int(clock[0] % 1 * 1e9)))))
             node.draw()
 
+    return node, fake, clock, feed
+
+
+def test_full_game_through_node(node_module, tmp_path, monkeypatch):
+    node, fake, _, feed = make_node(node_module, tmp_path, monkeypatch)
     s = node.session
     while s.target:
         advice = json.loads(node.published['/explore/advice'][-1].data)
@@ -110,4 +115,27 @@ def test_full_game_through_node(node_module, tmp_path, monkeypatch):
     assert result['correct'] and result['score']['total'] > 0
     texts = [m.text for m in node.published['/explore/markers'][-1].markers if m.ns == 'labels' and m.action == 0]
     assert any('>15' in t for t in texts)
+    assert node.on_reset(None, Msg()).success and node.session is not s
+
+
+@pytest.mark.parametrize('source', ['assist', 'stream'])
+def test_robot_stop_and_lost_data(node_module, tmp_path, monkeypatch, source):
+    node, fake, clock, feed = make_node(node_module, tmp_path, monkeypatch, press_source=source)
+    feed(fake.idle(0.1))
+    clock[0] += 2.0                       # 从端数据中断：暂停；恢复后同一局继续
+    node.draw()
+    assert '数据中断' in node.published['/explore/text'][-1].data and not node.session.finished
+    fake.t += 2.0
+    feed(fake.idle(0.1))
+    assert '请按压' in node.published['/explore/text'][-1].data
+
+    s = node.session
+    node.on_press(Msg(data=[0, 0, 0, 14] + [0] * 18))      # 急停通知，之后不再有位姿
+    assert s.outcome.value == 'fault' and node.saved
+    assert json.loads(node.published['/explore/advice'][-1].data)['action'] == 'finished'
+    r = node.on_reset(None, Msg())
+    assert not r.success and '重新启动从端' in r.message and node.session is s
+    clock[0] += 5.0                       # 从端重启，位姿恢复
+    node.on_pose(Msg(pose=Msg(position=Msg(x=.5, y=0., z=.45), orientation=Msg(x=0., y=0., z=0., w=1.)),
+                     header=Msg(stamp=Msg(sec=1, nanosec=0))))
     assert node.on_reset(None, Msg()).success and node.session is not s

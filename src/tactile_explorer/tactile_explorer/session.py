@@ -7,10 +7,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from .planner import Cell, N, shortest_path
-from .press import AssistTracker, Phase, Quality
-from .route_planner import RoutePlanner
+from .press import PAUSE_STOPS, AssistState, AssistTracker, Phase, Quality, Stop
+from .route_planner import Option, RoutePlanner
 
 LIFT_MESSAGE = '测量完成，请抬起'
+ABORT_MESSAGE = '本次按压已中止，请抬起'
+CHECK_LIMIT = 3   # 连续这么多次异常（超力、测量异常、设备故障），就提示停下来检查
 
 
 class Outcome(Enum):
@@ -18,7 +20,10 @@ class Outcome(Enum):
     DONE = 'done'          # 小车到达终点
     NO_PATH = 'no_path'    # 没有可走的路线
     STUCK = 'stuck'        # 小车开上误判的软格（只有仿真能当场知道）
+    FALSE_PASS = 'false_pass'  # 小车走过的格子经复测确认是软格
+    CUT_OFF = 'cut_off'    # 小车走过的格子始终不能确认，退路断开，也没有通往终点的路
     TIMEOUT = 'timeout'
+    FAULT = 'fault'        # 机械臂碰撞保护或急停，人工检查后才能重新开局
 
 
 @dataclass
@@ -41,10 +46,13 @@ class Session:
     time_limit: float = 300.0   # s
     hazard: object = None       # 函数 cell -> 是否真的是软格。只有仿真评估端提供，推荐不使用
     presses: list = field(default_factory=list)
-    invalid: int = 0            # 操作造成的无效或滑动
-    fault: bool = False         # 出现过保护中止
+    invalid: int = 0            # 无效按压
+    mistakes: int = 0           # 其中由操作造成的，只作统计
+    faults: int = 0             # 设备或控制故障，恢复后继续
+    paused: str = None          # 暂停原因；从端恢复正常后清空。计时、地图、路线和小车都保留
     car: tuple = None
     car_trail: list = None
+    passed_soft: list = field(default_factory=list)   # 走过之后才确认是软格的格子
     t_start: float = None
     t_end: float = None
     outcome: Outcome = Outcome.RUNNING
@@ -55,6 +63,7 @@ class Session:
         self.probe = self.planner.start  # 推荐以上一次按压的格子为探头位置，移动过程中建议不会来回变
         self._attempts, self._readings, self._unsure = {}, {}, {}
         self._conflicts = set()
+        self._streak = 0
         self._retest = None
         self._press_cell = None
         self._tracker = AssistTracker(self.detector.params)
@@ -114,19 +123,41 @@ class Session:
         return messages + (self._on_press(t, result) if result is not None else [])
 
     def _assisted(self, t, x, y, press):
+        if press.stop is Stop.ROBOT_STOP:
+            self.robot_stop(t)
+            return []
+        resumed = self._resume(press)
         lift, result = self._tracker.update(t, x, y, press)
-        messages = [LIFT_MESSAGE] if lift else []
+        messages = resumed + ([LIFT_MESSAGE if press.stop in (Stop.HARD, Stop.DEPTH, Stop.MAX_FORCE) else ABORT_MESSAGE]
+                              if lift else [])
         if result is not None:
             self._press_cell = self.cell_at(*self._tracker.origin)
             messages += self._on_press(t, result)
         return messages
+
+    def _resume(self, press):
+        """从端回到自由移动，说明已确认恢复正常而且手已抬起。"""
+        if self.paused is None or press.state not in (AssistState.FREE, AssistState.APPROACH):
+            return []
+        self.paused = None
+        return ['已恢复正常，可以重新按压']
+
+    def robot_stop(self, t):
+        """机械臂碰撞保护或急停：终止本局，不允许直接重按。"""
+        if not self.finished:
+            self._finish(t, Outcome.FAULT)
 
     # ---------------- 按压结果 ----------------
     def _on_press(self, t, result):
         cell, advised = self._press_cell, self.target
         index = len(self.presses) + 1
         self.invalid += result.quality is Quality.INVALID
-        self.fault |= result.quality is Quality.FAULT
+        self.mistakes += result.mistake
+        self.faults += result.quality is Quality.FAULT
+        bad = result.quality in (Quality.INVALID, Quality.FAULT) and not result.mistake
+        self._streak = self._streak + 1 if bad else 0
+        if result.stop in PAUSE_STOPS:
+            self.paused = result.reason
         if cell is None:
             self.presses.append(PressRecord(index, t, None, advised, False, 0, result, Cell.UNKNOWN))
             return ['按在板外，已计入总次数']
@@ -135,14 +166,29 @@ class Session:
         self.probe = cell
         self.presses.append(PressRecord(index, t, cell, advised, cell == advised, attempt, result,
                                         self.planner.cells[cell]))
+        if self.planner.cells[cell] is Cell.SOFT and cell in self.car_trail:
+            self.passed_soft.append(cell)
+            self._finish(t, Outcome.FALSE_PASS)
+            return [message]
         self._refresh()
+        if self._cut_off:
+            self._finish(t, Outcome.CUT_OFF)
         return [message]
 
     def _learn(self, cell, result):
         """按读数更新地图，返回提示文字。"""
         cells, name = self.planner.cells, fmt(cell)
-        if result.quality in (Quality.INVALID, Quality.FAULT):
+        if result.mistake:
             return f'{name} {result.reason}，请重按'
+        if result.quality in (Quality.INVALID, Quality.FAULT):   # 不改变格子状态：未知格仍不能通行
+            if cells[cell] in (Cell.UNKNOWN, Cell.PENDING) and cell != self.planner.start:
+                self._retest = cell
+            again = '请抬起后重新按压'
+            if self.paused:
+                again = '已暂停，请抬起手柄' + ('并检查设备' if result.quality is Quality.FAULT else '')
+            if self._streak >= CHECK_LIMIT:
+                again = f'已连续 {self._streak} 次，请先停下检查设备和标定，再重新按压'
+            return f'{name} {result.reason}；{again}'
         if cell == self.planner.start:
             return f'{name} 是起点，只计数'
         state, value = cells[cell], f'（{result.stiffness_text()} N/mm）' if result.stiffness is not None else ''
@@ -179,13 +225,27 @@ class Session:
         self.planner.exhausted.discard(cell)
         return f'{name} 判定为{WORDS[result.verdict]}{value}'
 
+    @property
+    def _doubt(self):
+        """小车走过、读数前后矛盾、还在等复测的格子。有这样的格子时小车不再前进。"""
+        return next((c for c in self.car_trail if c in self._conflicts), None)
+
     def _refresh(self):
+        doubt = self._doubt
         self.route = self.planner.hard_path()
-        if self.route:
+        self._cut_off = False
+        if doubt is None and shortest_path(self.car, self.planner.start, self.planner.is_hard) is None:
+            # 小车回不到起点：只能用从小车位置出发的路线，从起点出发的路线对它没有意义
+            self.route = self.planner.hard_path(self.car) if self.planner.is_hard(self.car) else None
+            self._cut_off = self.route is None
+        if self.route and doubt is None:
             self.options = []
             return
+        if self.route:   # 路线虽已打通，也要先弄清走过的格子
+            self.options, self.route = [Option(doubt, tuple(self.route), 0.0, 1)], None
+            return
         self.options = self.planner.options(self.probe)
-        cell = self._retest
+        cell = doubt or self._retest
         if cell is not None and (not self.options or self.options[0].cell != cell):
             # 需要复测的格子排在最前。借用经过它的备选路线；没有则沿用首选路线
             same = [o for o in self.options if o.cell == cell]
@@ -194,6 +254,10 @@ class Session:
 
     # ---------------- 小车 ----------------
     def _car_goal(self):
+        if self._doubt:
+            # 正好停在有疑问的格子上：退回上一个硬格；否则原地等复测
+            back = self.car_trail[-2] if self._doubt == self.car else self.car
+            return back if self.planner.is_hard(back) else self.car
         if self.route:
             return self.planner.goal
         if not self.options:
@@ -237,12 +301,18 @@ class Session:
         texts = {Outcome.DONE: f'到达终点：按压 {len(self.presses)} 次，小车走了 {self.car_steps} 步',
                  Outcome.NO_PATH: '结束：没有找到可走的路线',
                  Outcome.STUCK: f'陷车：{fmt(self.car)} 其实是软格，本轮失败',
-                 Outcome.TIMEOUT: '结束：超过时间限制'}
+                 Outcome.FALSE_PASS: f'本轮失败：小车走过的 {"、".join(map(fmt, self.passed_soft))} '
+                                     '经复测确认是软格（误通行）',
+                 Outcome.CUT_OFF: '本轮失败：小车走过的格子不能确认，退路断开，也没有通往终点的路',
+                 Outcome.TIMEOUT: '结束：超过时间限制',
+                 Outcome.FAULT: '本轮终止：机械臂触发碰撞保护或急停。请人工检查并解除后，再重新开局'}
         if self.finished:
             return texts[self.outcome]
+        if self.paused:
+            return f'已暂停（{self.paused}）：抬起手柄，离合松开了就重新按住 B0；恢复正常后可以继续，计时不停'
         if self.route:
             return '路线已打通，小车正在前往终点'
-        again = '（复测）' if self._retest == self.target else ''
+        again = '（复测）' if self.target in (self._retest, self._doubt) else ''
         others = '、'.join(fmt(o.cell) for o in self.options[1:])
         return f'请按压 {fmt(self.target)}{again}' + (f'，也可以选 {others}' if others else '')
 

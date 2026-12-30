@@ -81,6 +81,8 @@ def make_board(name, seed=0, n_soft=8, quarter_turns=0, swap=False):
 def verify_run(board, planner_cells, car_trail, reached):
     """新规则的核验：返回 (是否安全到达, 误通行格列表, 误封锁格列表)。不要求最短。"""
     _, false_pass, false_block = verify(board, planner_cells, ())
+    # 走过之后才改判为软的格子也算误通行
+    false_pass = sorted({*false_pass, *(tuple(c) for c in car_trail if board.is_soft(c))})
     ok = reached and tuple(car_trail[-1]) == board.goal and not any(board.is_soft(c) for c in car_trail)
     return ok, false_pass, false_block
 

@@ -27,3 +27,44 @@ def test_auto_game_with_real_robot_gains(tmp_path):
     for p in session.presses:
         true = 0.4 if board.is_soft(p.cell) else 8.0
         assert p.result.stiffness == pytest.approx(true, rel=0.15) and p.result.peak_force < 6.5
+
+
+@pytest.mark.parametrize('extra,word', [(['--sim_c0=-1'], '反向移动'), (['--assist_c0=0.6'], 'c0 标定')])
+def test_bad_depth_never_becomes_passable(tmp_path, extra, word):
+    """位移方向相反或 c0 标定过大：一直提示重按，小车不动。"""
+    board, said = load_board(2), []
+
+    class Enough(Exception):
+        pass
+
+    def say(m):
+        said.append(m)
+        if sum('测量无效' in v for v in said) >= 3:
+            raise Enough
+    recorder = Recorder(tmp_path)
+    seen = []
+    with Link(board, FOLLOWER, True, 54011, REALISTIC + extra) as link, pytest.raises(Enough):
+        play(board, PressParams(c0=SIM_C0), link, recorder, say=say, choose=lambda s: (seen.append(s), (0, 1))[1])
+    s = seen[-1]
+    assert any(word in m for m in said) and '停下检查' in said[-1]
+    assert s.car == (0, 0) and not any(v.name in ('HARD', 'SOFT') for c, v in s.planner.cells.items() if c != (0, 0))
+
+
+@pytest.mark.parametrize('fault,word', [('force_spike', '力超过保护值'), ('force_lost', '力信号失效'),
+                                        ('comm_lost', '通信中断')])
+def test_game_continues_after_recovery(tmp_path, fault, word):
+    """第 2 次按压时注入 2 s 故障：故障期间不能再按，恢复后接着玩完并有成绩。"""
+    said = []
+    with Link(load_board(2), FOLLOWER, True, 54021, REALISTIC + [f'--sim_fault={fault}', '--sim_fault_s=2']) as link:
+        session, result = play(load_board(2), PressParams(c0=SIM_C0), link, Recorder(tmp_path), say=said.append)
+    text = '\n'.join(said)
+    assert word in text and '已暂停' in text and '已恢复正常' in text
+    assert result['outcome'] == 'done' and result['correct'] and result['total_presses'] == 11
+    assert session.presses[2].t - session.presses[1].t > 2.0    # 故障期间没有新的按压
+    assert result['score']['presses'] == pytest.approx(25 * 10 / 11, abs=0.1) and session.paused is None
+
+
+def test_robot_stop_ends_the_game(tmp_path):
+    with Link(load_board(2), FOLLOWER, True, 54031, REALISTIC + ['--sim_fault=robot_stop']) as link:
+        session, result = play(load_board(2), PressParams(c0=SIM_C0), link, Recorder(tmp_path), say=lambda *_: None)
+    assert result['outcome'] == 'fault' and result['score'] is None and result['total_presses'] == 1

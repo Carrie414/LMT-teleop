@@ -1,8 +1,11 @@
 // 逐级加力模块的单元测试：一维从端（质点 + 阻抗）压线性或“上软下硬”的板
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <functional>
 #include <random>
+#include <sstream>
+#include <string>
 
 #include "teleop_common/press_assist.hpp"
 
@@ -162,7 +165,7 @@ static void testAbortAndUnsettled() {
   PressAssist u(a, Vec3(0.5, 0, 0.41));
   for (int i = 0; i < 20000 && u.report().done_id == 0; ++i) {
     const bool touch = (i / 40) % 2 == 0;
-    const Vec3 out = u.update(0.001, cmd, true, true, true, p, touch ? 1.5 : 0.0);
+    const Vec3 out = u.update(0.001, cmd, true, true, true, p, touch && p.z < 0.4 ? 1.5 : 0.0);
     p.z = out.z > 0.4 ? out.z : 0.3995;
   }
   CHECK(u.report().stop == PressStop::Unsettled && u.report().retried && u.report().done_id == 1, "stop=%d",
@@ -208,9 +211,266 @@ static void testDisabledAndParams() {
   bool threw = false;
   try { a.abort_force = 4; a.validate(); } catch (const std::exception&) { threw = true; }
   CHECK(threw, "abort_force 低于最后一级应报错");
+  threw = false;
+  Config cfg;
+  try { PressAssistParams::requireRealParams(cfg); } catch (const std::exception&) { threw = true; }
+  CHECK(threw, "真机没有逐项写明参数时应拒绝");
+}
+
+// 与 Python 共用的判定用例
+static void testSharedCases() {
+  std::ifstream f(PRESS_CASES);
+  CHECK(f.good(), "打不开 %s", PRESS_CASES);
+  const char* names[] = {"none", "hard", "depth_reversed", "over_corrected", "bad_data"};
+  const PressStop stops[] = {PressStop::None, PressStop::Hard, PressStop::DepthReversed, PressStop::OverCorrected,
+                             PressStop::BadData};
+  std::string line;
+  int count = 0;
+  while (std::getline(f, line)) {
+    if (line.empty() || line[0] == '#') continue;
+    std::stringstream row(line);
+    std::string name, c0, want, points, pt;
+    std::getline(row, name, ',');
+    std::getline(row, c0, ',');
+    std::getline(row, want, ',');
+    std::getline(row, points);
+    PressLevel l[kPressLevels];
+    int n = 0;
+    std::stringstream ps(points);
+    while (ps >> pt && n < kPressLevels) {
+      const size_t colon = pt.find(':');
+      l[n++] = {std::stod(pt.substr(0, colon)), std::stod(pt.substr(colon + 1))};
+    }
+    const PressStop got = checkLevels(l, n, std::stod(c0), 3.0, 0.1);
+    int k = 0;
+    while (k < 5 && want != names[k]) ++k;
+    CHECK(k < 5 && got == stops[k], "%s：预期 %s，得到 %d", name.c_str(), want.c_str(), int(got));
+    ++count;
+  }
+  CHECK(count >= 20, "只读到 %d 条用例", count);
+}
+
+// 测量异常时要停止加力并抬起，不能报成硬
+static void testBadMeasurement() {
+  for (double k : {8.0, 0.4}) {
+    Plant q;
+    q.k_top = q.k_low = k;
+    PressAssistParams a;
+    q.c0 = -(1 / k + 1.0);  // 读到的位移与实际相反
+    Result o = run(q, a, pushy);
+    CHECK(o.r.stop == PressStop::DepthReversed && o.reached_wait && o.max_force < 6.5, "反向 k=%.1f stop=%d 力 %.1f", k,
+          int(o.r.stop), o.max_force);
+  }
+  Plant q;
+  PressAssistParams a;
+  a.c0 = 0.6;
+  Result o = run(q, a, pushy);
+  CHECK(o.r.stop == PressStop::OverCorrected && o.reached_wait, "c0 偏大 stop=%d", int(o.r.stop));
+
+  // 加载中位置变成无效数字：停下；目标保持有效；恢复后抬起
+  a = PressAssistParams();
+  a.enabled = true;
+  a.surface_z = 0.4;
+  PressAssist s(a, Vec3(0.5, 0, 0.41));
+  const Vec3 cmd(0.5, 0, 0.30);
+  const Vec3 p(0.5, 0, 0.3995), bad(0.5, 0, std::nan(""));
+  for (int i = 0; i < 5000 && s.report().state != PressState::Load; ++i) s.update(0.001, cmd, true, true, true, p, 1.1);
+  bool finite = true;
+  for (int i = 0; i < 1000; ++i) finite = s.update(0.001, cmd, true, true, true, bad, 1.1).finite() && finite;
+  CHECK(finite && s.report().stop == PressStop::BadData && s.report().done_id == 0, "stop=%d", int(s.report().stop));
+  Vec3 up = p;
+  for (int i = 0; i < 1000; ++i) up = s.update(0.001, cmd, true, true, true, up, 0.0);
+  CHECK(s.report().done_id == 1, "位置恢复后没有结束");
+  // 加载中位置读数卡死：力照样上升，但不能当成极硬
+  for (bool frozen : {false, true}) {
+    PressAssist z(a, Vec3(0.5, 0, 0.41));
+    Vec3 q2(0.5, 0, 0.3995);
+    for (int i = 0; i < 20000 && z.report().stop == PressStop::None; ++i) {
+      const PressReport& r = z.report();
+      if (!frozen) q2.z = 0.3995 + 1e-9 * (i % 2);
+      z.update(0.001, cmd, true, true, true, q2, r.state == PressState::Load ? r.target_force : 1.1);
+    }
+    CHECK(z.report().stop == (frozen ? PressStop::BadData : PressStop::Hard), "卡死=%d stop=%d", frozen,
+          int(z.report().stop));
+  }
+  // 一开始位置就无效：不下压
+  PressAssist w(a, Vec3(0.5, 0, 0.45));
+  Vec3 out;
+  for (int i = 0; i < 5000; ++i) out = w.update(0.001, cmd, true, true, true, bad, 0.0);
+  CHECK(out.finite() && out.z > a.surface_z && w.report().press_id == 0, "位置无效时仍下压到 %.4f", out.z);
+}
+
+// 中止之后要确认恢复正常才允许再按
+static void testRecovery() {
+  enum Kind { Spike, NoForce, NoComm, Declutch };
+  for (Kind kind : {Spike, NoForce, NoComm, Declutch}) {
+    PressAssistParams a;
+    a.enabled = true;
+    a.surface_z = 0.4;
+    Vec3 p(0.5, 0, 0.42), v, cmd = p;
+    PressAssist s(a, p);
+    double t_fault = -1, t_clear = -1, t_free = -1, z_low = 1;
+    for (double t = 0; t < 30 && s.report().done_id < 2; t += 0.001) {
+      const auto st = s.report().state;
+      if (t_fault < 0 && st == PressState::Load && s.report().n_levels > 0) t_fault = t;
+      const bool bad = t_fault >= 0 && t < t_fault + 3;
+      if (t_fault >= 0 && !bad && t_clear < 0) t_clear = t;
+      if (bad) z_low = t > t_fault + 1 ? std::min(z_low, p.z) : z_low;
+      if (t_clear >= 0 && t_free < 0 && st == PressState::Free) t_free = t;
+      if (st == PressState::Unload || st == PressState::WaitHand) cmd.z = std::min(0.42, cmd.z + 0.0001);
+      else cmd.z = std::max(0.36, cmd.z - 0.00005);
+      const double f = p.z < 0.4 ? std::max(0.0, 8000 * (0.4 - p.z) - 20 * v.z) : 0;
+      const Vec3 tgt = s.update(0.001, cmd, !(bad && kind == Declutch), !(bad && kind == NoComm),
+                                !(bad && kind == NoForce), p, f + (bad && kind == Spike ? 12 : 0));
+      v += ((tgt - p) * 200 - v * 30 + Vec3(0, 0, f)) / 3 * 0.001;
+      p += v * 0.001;
+      if (bad) CHECK(s.report().press_id == 1, "故障期间又按了一次 kind=%d", kind);
+    }
+    CHECK(z_low > 0.404, "故障期间没有停在抬起高度 kind=%d z=%.4f", kind, z_low);
+    if (kind != Declutch) CHECK(t_free - t_clear >= 0.49, "恢复后只等了 %.2f s kind=%d", t_free - t_clear, kind);
+    CHECK(s.report().done_id == 2 && s.report().stop == PressStop::Hard, "恢复后不能正常按压 kind=%d", kind);
+  }
+}
+
+// ---- 停止逻辑的边界情况：直接给定位置和力，逐个条件检查 ----
+struct Bench {
+  PressAssist s;
+  Vec3 cmd{0.5, 0, 0.30}, p{0.5, 0, 0.3995}, out;
+  double t = 0;
+  static PressAssistParams params() {
+    PressAssistParams a;
+    a.enabled = true;
+    a.surface_z = 0.4;
+    return a;
+  }
+  Bench() : s(params(), Vec3(0.5, 0, 0.41)) {}
+  void step(double f) {
+    p.z += 1e-9 * ((int(t * 1000) % 2) ? 1 : -1);  // 读数总有微小变化
+    out = s.update(0.001, cmd, true, true, true, p, f);
+    t += 0.001;
+  }
+  template <class F>
+  double until(double t_max, F done, const std::function<double()>& f) {
+    const double t0 = t;
+    while (t - t0 < t_max && !done()) step(f());
+    return t - t0;
+  }
+  bool in(PressState st) const { return s.report().state == st; }
+  void toLoad(int levels = 0) {
+    until(5, [&] { return in(PressState::Load) && s.report().n_levels >= levels; },
+          [&] { return in(PressState::Load) ? s.report().target_force : 1.1; });
+    CHECK(in(PressState::Load), "没有进入加载");
+  }
+};
+
+static void testStopLogic() {
+  constexpr int kUnloadFailed = 15;
+  // 1. 稳定阶段和加载阶段对“离开”的定义相同：持续 0.25 s
+  {
+    Bench b;
+    b.until(1, [&] { return b.in(PressState::Settle); }, [] { return 1.1; });
+    for (int i = 0; i < 240; ++i) b.step(0.0);
+    CHECK(!b.s.report().retried, "0.24 s 仍应算弹跳");
+    b.until(0.03, [&] { return b.s.report().retried; }, [] { return 0.0; });
+    CHECK(b.s.report().retried, "稳定阶段失去接触 0.25 s 后没有转入重试");
+    Bench c;
+    c.toLoad();
+    const double lost = c.until(1, [&] { return !c.in(PressState::Load); }, [] { return 0.0; });
+    CHECK(c.s.report().stop == PressStop::LostContact && lost > 0.24 && lost < 0.28, "加载阶段 %.3f s", lost);
+  }
+  // 重试后再次失去接触：结束，不会第三次尝试
+  {
+    Bench b;
+    double touch = 0;
+    b.until(20, [&] { return b.s.report().stop != PressStop::None; }, [&] {
+      if (!b.s.report().retried) return b.t < 0.05 ? 1.5 : 0.0;
+      b.p.z = std::max(0.3995, b.out.z);          // 跟着目标抬起，再慢慢放下
+      if (b.p.z > 0.3996 || touch > 0.05) return 0.0;
+      touch += 0.001;
+      return 1.5;
+    });
+    CHECK(b.s.report().stop == PressStop::LostContact && b.t < 6, "stop=%d t=%.1f", int(b.s.report().stop), b.t);
+  }
+  // 第一次没稳住，重试时接触正常：应当测完。慢速下降约 2 s，不能算进稳定时限
+  {
+    Bench b;
+    b.until(20, [&] { return b.s.report().done_id == 1; }, [&] {
+      if (!b.s.report().retried) return b.t < 0.05 ? 1.5 : 0.0;
+      if (b.in(PressState::Load)) return b.s.report().target_force;
+      b.p.z = std::max(0.3995, b.out.z);
+      return b.p.z > 0.3996 ? 0.0 : 1.1;
+    });
+    CHECK(b.s.report().stop == PressStop::Hard && b.s.report().retried, "重试没有成功 stop=%d", int(b.s.report().stop));
+  }
+  // 2. 弹跳的那一帧也要检查超时和深度
+  {
+    Bench b;
+    b.toLoad(1);
+    // 每 0.2 s 碰一下：弹跳计时一直被清零，只能靠加载超时停下；最后一直处于弹跳帧
+    const double t = b.until(12, [&] { return !b.in(PressState::Load); },
+                             [&] { return int(b.t * 1000) % 200 < 40 ? 1.2 : 0.0; });
+    CHECK(b.s.report().stop == PressStop::Timeout && t < 6.02, "stop=%d t=%.3f", int(b.s.report().stop), t);
+    Bench c;
+    c.toLoad(1);
+    for (int i = 0; i < 60; ++i) c.step(0.0);  // 先失去接触，还在 0.25 s 以内
+    c.p.z = 0.3995 - 0.0085;                  // 再超过 8 mm
+    for (int i = 0; i < 3 && c.in(PressState::Load); ++i) c.step(0.0);
+    CHECK(c.s.report().stop == PressStop::LostContact && c.s.report().n_levels == 1, "stop=%d state=%d",
+          int(c.s.report().stop), int(c.s.report().state));
+  }
+  // 3. 自动退回时机械臂没有跟着动：限时停下，目标不会一直往上跑
+  {
+    Bench b;
+    b.until(3, [&] { return b.s.report().retried; }, [&] { return int(b.t * 1000) % 80 < 40 ? 1.5 : 0.0; });
+    CHECK(b.s.report().retried, "没有进入重试");
+    double z = 0;
+    const double t = b.until(5, [&] { return b.s.report().stop != PressStop::None; }, [&] { z = std::max(z, b.out.z); return 0.0; });
+    CHECK(b.s.report().stop == PressStop::Unsettled && t < 1.1 && z < 0.415, "stop=%d t=%.2f z=%.4f",
+          int(b.s.report().stop), t, z);
+  }
+  // 4. 未滤波的力连续 2 ms 超过 8 N 就中止；单个尖峰不误触发
+  {
+    Bench b;
+    b.toLoad(1);
+    b.step(2.0);
+    b.step(30.0);
+    b.step(2.0);
+    for (int i = 0; i < 20; ++i) b.step(2.0);
+    CHECK(b.in(PressState::Load), "单个 1 ms 尖峰不应中止");
+    const double t = b.until(0.1, [&] { return !b.in(PressState::Load); }, [] { return 9.0; });
+    CHECK(b.s.report().stop == PressStop::ForceAbort && t <= 0.0031, "9 N 时 %.1f ms 才中止", t * 1e3);
+  }
+  // 5. 减力时间到了但力没有降下来：不能算完成
+  {
+    Bench b;
+    b.toLoad();
+    b.until(5, [&] { return !b.in(PressState::Load); }, [&] { return b.s.report().target_force; });
+    CHECK(b.s.report().stop == PressStop::Hard, "stop=%d", int(b.s.report().stop));
+    b.until(1.0, [&] { return b.s.report().done_id == 1; }, [&] { b.p.z = b.out.z; return 2.0; });
+    CHECK(b.s.report().done_id == 0, "力还有 2 N 就报告完成");
+    Bench ok = b;
+    ok.until(0.5, [&] { return ok.s.report().done_id == 1; }, [&] { ok.p.z = ok.out.z; return 0.0; });
+    CHECK(ok.s.report().done_id == 1 && ok.s.report().stop == PressStop::Hard, "力归零后应正常完成");
+    b.until(4, [&] { return b.s.report().done_id == 1; }, [&] { b.p.z = b.out.z; return 2.0; });
+    CHECK(b.s.report().done_id == 1 && int(b.s.report().stop) == kUnloadFailed, "一直不归零 stop=%d", int(b.s.report().stop));
+    // 机械臂抬不起来
+    Bench c;
+    c.toLoad();
+    c.until(5, [&] { return !c.in(PressState::Load); }, [&] { return c.s.report().target_force; });
+    c.until(5, [&] { return c.s.report().done_id == 1; }, [] { return 0.0; });
+    CHECK(c.s.report().done_id == 1 && int(c.s.report().stop) == kUnloadFailed && c.in(PressState::WaitHand),
+          "抬不起来 stop=%d", int(c.s.report().stop));
+    c.cmd.z = 0.45;
+    for (int i = 0; i < 2000; ++i) c.step(0.0);
+    CHECK(c.in(PressState::WaitHand), "还没有离开板面就恢复了跟随");
+  }
 }
 
 int main() {
+  testStopLogic();
+  testRecovery();
+  testSharedCases();
+  testBadMeasurement();
   testClassification();
   testInterruptions();
   testAbortAndUnsettled();

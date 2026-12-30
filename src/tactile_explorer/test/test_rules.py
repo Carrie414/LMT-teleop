@@ -1,7 +1,9 @@
 """新规则的单元测试：逐级加力判定、最快路线、小车、冲突纠错和评分。"""
 import csv
 import json
+import random
 import statistics
+from pathlib import Path
 
 import pytest
 from helpers import FakePress, levels_for
@@ -11,13 +13,13 @@ from tactile_explorer.calibration import read_c0, read_presses
 from tactile_explorer.maps import load_board, make_board, random_board, verify_run
 from tactile_explorer.offline_sim import run_fast
 from tactile_explorer.planner import Cell
-from tactile_explorer.press import PressDetector, PressParams, Quality, Stop, judge_levels
+from tactile_explorer.press import AssistState, PressDetector, PressParams, Quality, Stop, check_levels, judge_levels
 from tactile_explorer.recorder import Recorder
 from tactile_explorer.route_planner import RoutePlanner, all_routes, reference_run
 from tactile_explorer.scoring import Reference, score
 from tactile_explorer.session import Outcome, Session, fmt
 
-DOC_ORDER = 'B1硬 B2软 C2硬 C1硬 D2硬 D3软 E3硬 E2硬 E4硬 E5硬'  # 方案 v3 第 5 页
+DOC_ORDER = 'B1硬 B2软 C2硬 C1硬 D2硬 D3软 E3硬 E2硬 E4硬 E5硬'  # 方案 v4 第 6 页
 
 
 # ---------------- 逐级加力判定 ----------------
@@ -58,13 +60,41 @@ def test_sponge_over_block_is_not_soft():
 def test_stop_reasons():
     p = PressParams()
     for stop, quality in ((Stop.OPERATOR_LIFT, Quality.INVALID), (Stop.LOST_CONTACT, Quality.INVALID),
-                          (Stop.FORCE_ABORT, Quality.FAULT), (Stop.FORCE_INVALID, Quality.FAULT),
-                          (Stop.COMM_LOST, Quality.FAULT), (Stop.UNSETTLED, Quality.UNCERTAIN),
+                          (Stop.FORCE_ABORT, Quality.INVALID), (Stop.FORCE_INVALID, Quality.FAULT),
+                          (Stop.COMM_LOST, Quality.FAULT), (Stop.UNLOAD_FAILED, Quality.FAULT), (Stop.UNSETTLED, Quality.UNCERTAIN),
                           (Stop.TIMEOUT, Quality.UNCERTAIN)):
         r = judge_levels([(1, 0), (2, 0.1), (3, 0.2)], stop, p)
         assert r.verdict is Cell.UNKNOWN and r.quality is quality and r.stiffness is None
     assert judge_levels([], Stop.DEPTH, p).quality is Quality.UNCERTAIN
     assert judge_levels([(1, 0), (2, .1), (3, .2)], Stop.HARD, p, slip=20).quality is Quality.INVALID
+
+
+CASES = Path(__file__).resolve().parents[2] / 'teleop_common/test/press_cases.csv'
+
+
+@pytest.mark.parametrize('line', [v for v in CASES.read_text(encoding='utf-8').splitlines() if v and v[0] != '#'])
+def test_cases_shared_with_cpp(line):
+    name, c0, want, points = line.split(',')
+    levels = [tuple(float(v) for v in p.split(':')) for p in points.split()]
+    p = PressParams(c0=float(c0))
+    got = check_levels(levels, p)
+    assert got.name.lower() == want, name
+    # 即使从端误报 HARD 或 DEPTH，异常数据也不能得出软硬
+    if want not in ('none', 'hard'):
+        for stop in (Stop.HARD, Stop.DEPTH, Stop.MAX_FORCE):
+            r = judge_levels(levels, stop, p, end=levels[-1])
+            assert r.verdict is Cell.UNKNOWN and r.quality is Quality.INVALID and r.stiffness is None
+
+
+@pytest.mark.parametrize('height,verdict,quality', [
+    (lambda i: 0.1 * i, Cell.UNKNOWN, Quality.INVALID), (lambda i: float('nan'), Cell.UNKNOWN, Quality.INVALID),
+    (lambda i: 0.0, Cell.UNKNOWN, Quality.INVALID), (lambda i: 1e-6 * (i % 2), Cell.HARD, Quality.OK)])
+def test_old_detector_rejects_bad_depth(height, verdict, quality):
+    d, results = PressDetector(PressParams()), []
+    for i in range(30):
+        results.append(d.update(i * 0.05, 0, 0, height(i) if i else 0.0, 0.5 + i * 0.2 if i < 25 else 0.0))
+    r, = [v for v in results if v]
+    assert r.verdict is verdict and r.quality is quality
 
 
 # ---------------- 最快路线 ----------------
@@ -75,7 +105,7 @@ def test_routes_and_first_options():
 
 
 def test_documented_example():
-    """方案 v3：地图 2 按 10 次、8 步、约 53 秒；按过 B1、B2 后三条路线分别先按 C2、C1、A2。"""
+    """方案 v4：地图 2 按 10 次、8 步、约 53 秒；按过 B1、B2 后三条路线分别先按 C2、C1、A2。"""
     b = load_board(2)
     n, seconds, steps = reference_run(b)
     assert (n, steps) == (10, 8) and seconds == pytest.approx(53.1, abs=0.1)
@@ -155,7 +185,7 @@ def test_full_game_matches_document(tmp_path):
     for p in s.presses:
         rec.press(p)
     r = rec.finish(s, {'note': '中文'}, b)
-    assert r['correct'] and r['total_presses'] == 10 and r['score']['presses'] == 20 and r['reference']['presses'] == 10
+    assert r['correct'] and r['total_presses'] == 10 and r['score']['presses'] == 25 and r['reference']['presses'] == 10
     assert json.loads((rec.dir / 'result.json').read_text(encoding='utf-8'))['board'] == 'map2_r0'
     levels = list(csv.DictReader(open(rec.dir / 'levels.csv', encoding='utf-8')))
     assert len({row['press'] for row in levels}) == 10
@@ -218,7 +248,7 @@ def test_conflict_under_car_moves_it_away():
     do_press(s, fake, (0, 1), 0.4)
     for frame in fake.idle(1.0):
         s.update(*frame)
-    assert s.car == (0, 0)
+    assert s.car == (0, 0) and s.outcome is Outcome.RUNNING and s.target == (0, 1)
 
 
 def test_misjudged_cell_gets_car_stuck(tmp_path):
@@ -232,21 +262,151 @@ def test_misjudged_cell_gets_car_stuck(tmp_path):
     assert not r['correct'] and r['score'] is None and r['false_pass'] == [(1, 1)]
 
 
-def test_invalid_fault_and_bounce(tmp_path):
+def finish_game(s, fake, b):
+    while s.target:
+        do_press(s, fake, s.target, 0.4 if b.is_soft(s.target) else 8.0)
+    wait_end(s, fake)
+
+
+def test_operator_mistakes_are_counted_and_bounce_is_not():
     b = load_board(2)
     s, fake = new_session(b), FakePress()
     do_press(s, fake, s.target, 8.0, stop=Stop.OPERATOR_LIFT)
     do_press(s, fake, s.target, 8.0, slip=20.0)
-    assert s.invalid == 2 and s.target == s.presses[0].recommended
-    do_press(s, fake, s.target, 8.0, bounces=5)   # 弹跳不扣分
-    assert s.invalid == 2 and s.planner.cells[(0, 1)] is Cell.HARD
-    do_press(s, fake, s.target, stop=Stop.FORCE_ABORT)
-    assert s.fault
-    while s.target:
-        do_press(s, fake, s.target, 0.4 if b.is_soft(s.target) else 8.0)
-    wait_end(s, fake)
+    assert s.invalid == s.mistakes == 2 and s.target == s.presses[0].recommended and s.paused is None
+    do_press(s, fake, s.target, 8.0, bounces=5)
+    assert s.mistakes == 2 and s.planner.cells[(0, 1)] is Cell.HARD
+
+
+@pytest.mark.parametrize('stop,quality', [(Stop.FORCE_ABORT, Quality.INVALID), (Stop.FORCE_INVALID, Quality.FAULT),
+                                          (Stop.COMM_LOST, Quality.FAULT), (Stop.UNLOAD_FAILED, Quality.FAULT)])
+def test_one_failed_press_does_not_end_the_game(tmp_path, stop, quality):
+    """超力、力信号失效、通信中断：暂停；恢复后接着玩，地图、路线、小车和计时都保留，仍有成绩。"""
+    b = load_board(2)
+    s, fake = new_session(b), FakePress()
+    do_press(s, fake, (0, 1), 8.0)
+    for frame in fake.idle(1):
+        s.update(*frame)
+    cells, car, start = dict(s.planner.cells), s.car, s.t_start
+    assert car == (0, 1)
+    cell = s.target
+    said = do_press(s, fake, cell, stop=stop)
+    assert s.presses[-1].result.quality is quality
+    assert not any('请重按' in m or '测量完成' in m for m in said)
+    assert s.outcome is Outcome.RUNNING and s.paused and s.advice_text().startswith('已暂停')
+    assert dict(s.planner.cells) == cells and s.car == car and s.target == cell
+    said = [m for frame in fake.idle(0.02) for m in s.update(*frame)]      # 从端恢复到自由移动
+    assert said == ['已恢复正常，可以重新按压'] and s.paused is None and s.advice_text().startswith('请按压')
+    finish_game(s, fake, b)
     r = Recorder(tmp_path).finish(s, truth=b)
-    assert r['correct'] and r['score'] is None     # 保护中止：本轮无成绩
+    assert s.t_start == start and r['correct'] and r['total_presses'] == 11
+    assert r['score']['presses'] == pytest.approx(25 * 10 / 11, abs=0.1)
+
+
+def test_robot_stop_ends_the_game(tmp_path):
+    b = load_board(2)
+    s, fake = new_session(b), FakePress()
+    do_press(s, fake, (0, 1), 8.0)
+    s.update(*fake.frame(0, 0, 5, 0, AssistState.LOAD, 1, Stop.ROBOT_STOP))
+    assert s.outcome is Outcome.FAULT and '人工检查' in s.advice_text()
+    assert do_press(s, fake, (1, 1), 8.0) == [] and len(s.presses) == 1       # 不能接着按
+    assert Recorder(tmp_path).finish(s, truth=b)['score'] is None
+
+
+def test_repeated_failures_ask_for_a_check():
+    s, fake = new_session(load_board(2)), FakePress()
+    for n, stop in enumerate((Stop.DEPTH_REVERSED, Stop.OVER_CORRECTED, Stop.FORCE_ABORT), start=1):
+        said = do_press(s, fake, (1, 0), stop=stop)
+        assert any('停下检查' in m for m in said) is (n == 3)
+        assert s.planner.cells[(1, 0)] is Cell.UNKNOWN and s.target == (1, 0) and s.car == (0, 0)
+    assert s.invalid == 3 and s.mistakes == 0   # 不是操作造成的
+    do_press(s, fake, (1, 0), 8.0)
+    assert s.planner.cells[(1, 0)] is Cell.HARD
+    do_press(s, fake, (1, 0), stop=Stop.BAD_DATA)             # 已确认的格子保持原判断
+    assert s.planner.cells[(1, 0)] is Cell.HARD
+
+
+def drive(s, fake, *presses):
+    """依次按压 (格子, 刚度)，每次之后留时间给小车走；返回全部提示。"""
+    said = []
+    for cell, k in presses:
+        said += do_press(s, fake, cell, k)
+        for frame in fake.idle(1.2):
+            said += s.update(*frame)
+    return said
+
+
+A2_DOWN = [((r, 0), 8.0) for r in range(1, 5)]
+BOTTOM = [((4, c), 8.0) for c in range(1, 5)]
+
+
+def real_session():
+    """真机：没有真值可查，只能靠复测发现误判。"""
+    s = new_session(load_board(2))
+    s.hazard = None
+    return s
+
+
+def test_cell_already_driven_over_turns_soft(tmp_path):
+    """小车走过 B1 到 C1，B1 复测确认是软格：当场失败并记录误通行，不会一直等到超时。"""
+    s, fake = real_session(), FakePress()
+    drive(s, fake, ((0, 1), 8.0), ((0, 2), 8.0), ((0, 1), 0.4))
+    assert s.car == (0, 2) and s.target == (0, 1) and s.outcome is Outcome.RUNNING   # 等复测
+    drive(s, fake, ((0, 1), 0.4))
+    assert s.outcome is Outcome.FALSE_PASS and s.passed_soft == [(0, 1)] and 'B1' in s.advice_text()
+    r = Recorder(tmp_path).finish(s)
+    assert r['outcome'] == 'false_pass' and r['passed_soft'] == [(0, 1)]
+
+
+def test_driven_cell_confirmed_hard_goes_on():
+    s, fake = real_session(), FakePress()
+    drive(s, fake, ((0, 1), 8.0), ((0, 2), 8.0), ((0, 1), 0.4), ((1, 2), 8.0))
+    assert s.car == (0, 2) and s.target == (0, 1)       # 没复测之前，按别的格子小车也不走
+    drive(s, fake, ((0, 1), 8.0))
+    assert s.outcome is Outcome.RUNNING and s.car == (1, 2) and s.target != (0, 1)
+
+
+def test_doubt_is_settled_before_using_a_complete_route():
+    """路线从另一侧打通的同时，小车走过的格子有矛盾：先复测，不会没有推荐又不动。"""
+    s, fake = real_session(), FakePress()
+    drive(s, fake, ((0, 1), 8.0), ((0, 2), 8.0), ((0, 1), 0.4), *A2_DOWN, *BOTTOM)
+    assert s.outcome is Outcome.RUNNING and s.target == (0, 1) and s.car == (0, 2) and s.route is None
+    drive(s, fake, ((0, 1), 8.0))
+    wait_end(s, fake)
+    assert s.outcome is Outcome.DONE and s.car == (4, 4)
+
+
+def test_unconfirmable_cell_behind_the_car():
+    """复测后仍不能确认：小车前方有确认的路就继续，没有就明确失败。"""
+    first = [((0, 1), 8.0), ((0, 2), 8.0), ((0, 1), 0.4)]
+    s, fake = real_session(), FakePress()
+    drive(s, fake, *first, *A2_DOWN, *BOTTOM, ((0, 1), 1.8))
+    assert s.outcome is Outcome.CUT_OFF and '退路断开' in s.advice_text() and s.passed_soft == []
+    s, fake = real_session(), FakePress()
+    drive(s, fake, *first, *(((r, 2), 8.0) for r in range(1, 5)), ((4, 3), 8.0), ((4, 4), 8.0), ((0, 1), 1.8))
+    wait_end(s, fake)
+    assert s.outcome is Outcome.DONE
+
+
+@pytest.mark.parametrize('seed', range(60))
+def test_never_stuck_without_advice(seed):
+    """随机误读 + 玩家随机复查：任何时候要么有推荐，要么小车能自己走完。"""
+    rng, b = random.Random(seed), random_board(seed, 8)
+    s, fake = new_session(b), FakePress()
+    s.hazard = None
+    for _ in range(100):
+        if s.finished:
+            break
+        if s.target is None:
+            wait_end(s, fake, 12)
+            assert s.finished, f'没有推荐，小车停在 {fmt(s.car)}'
+            break
+        known = [c for c, v in s.planner.cells.items() if v in (Cell.HARD, Cell.SOFT) and c != b.start]
+        cell = rng.choice(known) if known and rng.random() < 0.35 else s.target
+        wrong, k = rng.random(), 0.4 if b.is_soft(cell) else 8.0
+        do_press(s, fake, cell, 1.8 if wrong < 0.12 else (8.4 - k if wrong < 0.3 else k))
+        for frame in fake.idle(rng.choice([0.1, 1, 2])):
+            s.update(*frame)
 
 
 def test_no_path_timeout_and_outside():
@@ -273,12 +433,12 @@ def test_pressing_before_start_is_ignored():
 
 # ---------------- 评分 ----------------
 def test_score_example():
-    """方案第 4 页的例子：地图 2 用时 80 秒、按 12 次、无效 1 次。"""
+    """地图 2 用时 80 秒、按 12 次（无效按压已算在次数里）。"""
     ref = Reference.of(load_board(2))
-    r = score(80, 12, 1, ref)
+    r = score(80, 12, ref)
     assert ref.presses == 10 and ref.seconds == pytest.approx(63.8, abs=0.1)
-    assert (round(r.speed, 1), round(r.presses, 1), r.quality, r.total) == (47.8, 16.7, 18, 82)
-    assert score(10, 5, 0, ref).total == 100 and score(80, 12, 50, ref).quality == 0
+    assert (round(r.speed, 1), round(r.presses, 1), r.total) == (59.8, 20.8, 81)
+    assert score(10, 5, ref).total == 100
 
 
 def test_verify_run_allows_longer():
@@ -305,3 +465,15 @@ def test_calibrate_recovers_c0_and_keeps_other_params(tmp_path):
     out = yaml.safe_load((tmp_path / 'press.yaml').read_text(encoding='utf-8'))
     assert set(out) == {'k_soft_max', 'k_hard_min', 'c0'} and 0.42 < out['k_soft_max'] < out['k_hard_min'] < 7
     experiment.main(['blind', str(path), '--params', str(tmp_path / 'press.yaml')])
+
+
+def test_calibrate_rejects_negative_compliance(tmp_path):
+    def write(rows):
+        path = tmp_path / 'p.csv'
+        path.write_text('label,quality,compliance\n' + ''.join(f'{a},{q},{c}\n' for a, q, c in rows), encoding='utf-8')
+        return path
+    with pytest.raises(ValueError, match='坐标方向'):
+        read_c0(write([('steel', 'ok', -0.5)] * 3))
+    with pytest.raises(ValueError, match='c0'):
+        read_presses(write([('hard', 'ok', 0.175)]), c0=0.6)
+    assert read_presses(write([('hard', 'invalid', -1), ('hard', 'ok', 0.125)])) == [('hard', 8.0)]

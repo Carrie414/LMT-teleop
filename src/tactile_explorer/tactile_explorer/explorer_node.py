@@ -23,11 +23,11 @@ from visualization_msgs.msg import Marker, MarkerArray
 from .geometry import BoardFrame
 from .maps import make_board
 from .planner import Cell, N
-from .press import AssistState, Phase, PressDetector, PressParams
+from .press import AssistState, Phase, PressDetector, PressParams, Stop
 from .protocol import PressTelemetry
 from .recorder import Recorder
 from .route_planner import RoutePlanner, Times
-from .session import LIFT_MESSAGE, Outcome, Session, fmt
+from .session import ABORT_MESSAGE, LIFT_MESSAGE, Outcome, Session, fmt
 
 COLORS = {Cell.UNKNOWN: (0.95, 0.95, 0.95), Cell.HARD: (0.25, 0.75, 0.35),
           Cell.SOFT: (0.90, 0.25, 0.25), Cell.PENDING: (0.98, 0.80, 0.15)}
@@ -74,7 +74,8 @@ class ExplorerNode(Node):
         self.session = self.recorder = None
         self.force, self.force_time = None, 0.0
         self.press, self.press_time = None, 0.0
-        self.last_t = 0.0
+        self.last_t = self.stamp = 0.0
+        self.silent = False          # 从端数据中断
         self.tip = None
         self.trail = deque(maxlen=1500)
         self.saved = False
@@ -115,7 +116,7 @@ class ExplorerNode(Node):
         s = self.session
         action = 'finished' if s.finished else 'press' if s.target else 'drive'
         self.advice_pub.publish(String(data=json.dumps({
-            'action': action, 'outcome': s.outcome.value, 'cell': s.target, 'text': text,
+            'action': action, 'paused': s.paused, 'outcome': s.outcome.value, 'cell': s.target, 'text': text,
             'target': self.cell_point(s.target, 0.0) if s.target else None,
             'options': [{'cell': o.cell, 'name': fmt(o.cell), 'route': o.route, 'seconds': round(o.seconds, 1),
                          'unknown': o.unknown} for o in s.options],
@@ -146,6 +147,10 @@ class ExplorerNode(Node):
     def on_reset(self, _, response):
         if self.session is None:
             response.success, response.message = False, '还没有板的位姿'
+            return response
+        if self.robot_stopped():
+            response.success = False
+            response.message = '机械臂保护停止还没有解除：人工检查、在 Desk 里解除、重新启动从端程序之后再开局'
             return response
         self.finish()
         if self.use_vision and self.vision_cells:
@@ -180,9 +185,23 @@ class ExplorerNode(Node):
 
     def on_press(self, msg):
         self.press, self.press_time = PressTelemetry.from_values(msg.data), time.monotonic()
+        if self.robot_stopped() and self.session is not None and not self.session.finished:
+            self.session.robot_stop(self.stamp)   # 之后不会再有位姿，在这里直接结束
+            self.announce()
+            self.finish()
+
+    def robot_stopped(self):
+        return self.press is not None and self.press.stop is Stop.ROBOT_STOP
 
     def on_pose(self, msg):
         now = time.monotonic()
+        if self.robot_stopped() and now - self.press_time > 1.0:
+            self.press = None   # 通知早已发完又有了位姿：从端已重新启动
+        if self.silent:
+            self.silent = False
+            self.get_logger().info('从端数据已恢复，继续')
+            if self.session is not None and not self.session.finished:
+                self.set_text(self.session.advice_text())
         if self.session is None or self.frame is None or now - self.last_t < 1.0 / self.max_rate:
             return
         self.last_t = now
@@ -210,7 +229,7 @@ class ExplorerNode(Node):
             return
         x, y, h = (float(v) * 1e3 for v in self.frame.to_board(tip))
         fn = self.frame.normal_force(self.force) if self.force is not None else 0.0
-        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9 or now
+        stamp = self.stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9 or now
         count = len(self.session.presses)
         press = None
         if self.press_source == 'assist':
@@ -224,7 +243,7 @@ class ExplorerNode(Node):
             rec = self.session.presses[-1]
             self.recorder.press(rec)
         if messages:
-            if messages == [LIFT_MESSAGE]:
+            if messages in ([LIFT_MESSAGE], [ABORT_MESSAGE]):
                 self.get_logger().info(messages[0])
                 self.set_text(messages[0])
             else:
@@ -252,6 +271,11 @@ class ExplorerNode(Node):
     def draw(self):
         if self.session is None or self.frame is None:
             return
+        if self.last_t and not self.silent and not self.session.finished and time.monotonic() - self.last_t > 1.0:
+            self.silent = True
+            text = '从端数据中断，已暂停：请检查从端程序和网络，恢复后自动继续（计时不停）'
+            self.get_logger().warn(text)
+            self.set_text(text)
         s, arr = self.session, MarkerArray()
         q = self.frame.quat()
         stiffness = s.stiffness()
@@ -290,7 +314,7 @@ class ExplorerNode(Node):
         else:
             path.action = Marker.DELETE
         arr.markers.append(path)
-        color = (0.8, 0.1, 0.1) if s.outcome is Outcome.STUCK else (0.95, 0.55, 0.1)
+        color = (0.8, 0.1, 0.1) if s.outcome in (Outcome.STUCK, Outcome.FALSE_PASS, Outcome.CUT_OFF, Outcome.FAULT) else (0.95, 0.55, 0.1)
         arr.markers.append(self.marker('car', 0, Marker.CUBE, color, (self.cell * 0.4, self.cell * 0.4, 0.008),
                                        self.cell_point(s.car, 0.006)))
         if self.tip is not None:
@@ -314,7 +338,8 @@ class ExplorerNode(Node):
         # 中文提示看终端或 /explore/text
         p = self.press if self.press_source == 'assist' else None
         lifting = p and p.state in (AssistState.UNLOAD, AssistState.WAIT_HAND) or s.detector.phase is Phase.LIFT
-        hint = (s.outcome.value.upper() if s.finished else 'LIFT' if lifting else
+        hint = (s.outcome.value.upper() if s.finished else 'PAUSED' if s.paused or self.silent else
+                'LIFT' if lifting else
                 f'PRESS>{fmt(s.target)}' if s.target else 'DRIVE')
         lines = [hint, f'presses={len(s.presses)}', f'car={fmt(s.car)}',
                  f'depth={p.depth if p else s.detector.depth:.1f}mm']

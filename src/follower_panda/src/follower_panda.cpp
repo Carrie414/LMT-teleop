@@ -7,7 +7,8 @@
 //
 // 线程：libfranka 实时回调只用 try_lock 读写共享数据，拿不到锁就沿用上一周期的值，不会阻塞。
 //
-// 停止：急停按钮、Ctrl+C、外力超过 force_stop、libfranka 报错。停止后程序退出，不会自动恢复。
+// 停止：急停按钮、Ctrl+C、外力超过 force_stop、libfranka 报错（包括碰撞保护）。停止后程序退出，不会自动恢复；
+//       退出前通知探索程序终止本局（robot_stop.hpp）。
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -27,6 +28,7 @@
 #include "teleop_common/config.hpp"
 #include "teleop_common/net_stats.hpp"
 #include "teleop_common/protocol.hpp"
+#include "teleop_common/robot_stop.hpp"
 #include "teleop_common/time_utils.hpp"
 #include "teleop_common/udp.hpp"
 
@@ -235,6 +237,7 @@ int main(int argc, char** argv) {
     bool have_goal = false;
     uint64_t cmd_rx = 0;
     double stop_force = 0;
+    bool bad_data = false;
 
     robot.control([&](const franka::RobotState& s, franka::Duration period) -> franka::Torques {
       const double dt = std::min(period.toSec() > 0 ? period.toSec() : 1e-3, 0.005);
@@ -297,6 +300,7 @@ int main(int argc, char** argv) {
       franka::Torques torques(out);
       if (!g_run || overload || bad) {
         if (overload) stop_force = f.norm();
+        bad_data = bad;
         return franka::MotionFinished(torques);
       }
       return torques;
@@ -304,6 +308,9 @@ int main(int argc, char** argv) {
     if (stop_force > 0) {
       std::fprintf(stderr, "[panda] 外力 %.1f N 超过 force_stop，已停止\n", stop_force);
       code = 5;
+    } else if (bad_data) {
+      std::fprintf(stderr, "[panda] 力矩或位置不是有效数字，已停止\n");
+      code = 4;
     }
     std::printf("[panda] 控制结束\n");
   } catch (const franka::Exception& e) {
@@ -312,6 +319,18 @@ int main(int argc, char** argv) {
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[panda] 错误：%s\n", e.what());
     code = 4;
+  }
+  if (code != 0 && snap.valid) {  // 控制已经开始过才通知；此时收发线程都已结束
+    MonitorPacket mp{};
+    std::copy(snap.p, snap.p + 3, mp.p_actual);
+    std::copy(snap.q, snap.q + 4, mp.q_actual);
+    std::copy(snap.joints, snap.joints + 7, mp.joints);
+    mp.joints_valid = 1;
+    try {
+      sendRobotStop(monitor_ip, static_cast<uint16_t>(cfg.getInt("monitor_port", 50003)), mp);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "[panda] 没能通知探索程序：%s\n", e.what());
+    }
   }
   return code;
 }
