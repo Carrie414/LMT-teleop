@@ -95,6 +95,8 @@ class Recorder:
             self.press(rec)
 
     def press(self, rec, label=''):
+        if not self._track_file.closed:     # 每次按压后落盘，程序被强行终止也不丢；重试时轨迹文件已经关闭
+            self._track_file.flush()
         r = rec.result
         cell, adv = rec.cell or ('', ''), rec.recommended or ('', '')
         self._press.writerow([rec.index, f'{rec.t:.4f}', *cell, *adv, int(rec.followed), rec.attempt,

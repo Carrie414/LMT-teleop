@@ -11,6 +11,7 @@
 """
 import argparse
 import csv
+import io
 import json
 import math
 import re
@@ -112,6 +113,10 @@ class Run:
         self.errors.append(text)
 
     # ---------------- 读取 ----------------
+    def _text(self, name):
+        with open(self.dir / name, encoding='utf-8', newline='') as h:
+            return h.read()
+
     def _load(self):
         missing = [f for f in self.FILES if not (self.dir / f).is_file()]
         if missing:
@@ -122,7 +127,7 @@ class Run:
                                      for f in ('run.json', self.FILES[-1]))
             tables = {}
             for f, need in self.HEADERS.items():
-                with open(self.dir / f, encoding='utf-8', newline='') as h:
+                with io.StringIO(self._text(f), newline='') as h:
                     reader = csv.DictReader(h)
                     lost = set(need) - set(reader.fieldnames or ())
                     if lost:
@@ -154,7 +159,8 @@ class Run:
     # ---------------- 关联 ----------------
     def _ids(self):
         want = self.dir.name
-        found = {'run.json': {self.run.get('run_id')}, self.FILES[-1]: {self.result.get('run_id')},
+        found = {self.FILES[-1]: {self.result.get('run_id')}} if self.result else {}
+        found |= {'run.json': {self.run.get('run_id')},
                  'presses.csv': {p['run_id'] for p in self.presses}, 'levels.csv': {v['run_id'] for v in self.levels}}
         if self.truth:
             found['truth.json'] = {self.truth.get('run_id')}

@@ -250,6 +250,7 @@ def main(argv=None):
     slots = None
     if a.command == 'collect':
         config['reps'] = a.reps
+        config['resumed_from'] = Path(a.resume).resolve().name if a.resume else None
         try:
             slots = resume_plan(a.resume, config, params.to_dict()) if a.resume else make_plan(a.reps, a.seed)
         except (OSError, KeyError, ValueError) as e:
@@ -273,10 +274,10 @@ def main(argv=None):
                 window = WindowProcess()
             play(board, params, link, recorder, window=window, config=config)
         else:
-            old = Path(a.resume).resolve().name if a.resume else None
             recorder.begin({**config, 'max_attempts': a.max_attempts, 'cell_size': CELL * 1e3}, board, params)
             try:
-                report(board, collect(board, params, link, recorder, slots, CELL * 1e3, a.max_attempts, old), slots)
+                report(board, collect(board, params, link, recorder, slots, CELL * 1e3, a.max_attempts,
+                                      config['resumed_from']), slots)
             except KeyboardInterrupt:
                 print('已中断')
             missing = [s.plan_id for s in slots if not s.done_in]

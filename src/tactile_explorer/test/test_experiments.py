@@ -58,12 +58,12 @@ class Operator:
 
 def config(reps, part=0, **kw):
     return {'backend': 'mock_follower', 'command': 'collect', 'map': '2', 'seed': 7, 'n_soft': None, 'realistic': True,
-            'follower_args': [], 'follower_sha256': 'x', 'reps': reps, 'part': part, 'cell_size': 40.0, **kw}
+            'follower_args': [], 'follower_sha256': 'x', 'reps': reps, 'part': part, 'cell_size': 40.0, 'resumed_from': None, **kw}
 
 
 def run_collect(root, script=lambda n, cell: None, reps=1, slots=None, part=0, resumed_from=None, name='collect', **kw):
     board, rec = load_board(2), Recorder(root, name)
-    rec.begin(config(reps, part), board, PressParams())
+    rec.begin(config(reps, part, resumed_from=resumed_from), board, PressParams())
     slots = slots or make_plan(reps, 7)
     records = collect(board, PressParams(), Operator(board, script), rec, slots, 40.0, resumed_from=resumed_from,
                       say=lambda *_: None, **kw)
@@ -146,6 +146,26 @@ def test_resume_finishes_the_batch_without_touching_the_old_files(tmp_path, caps
     third, *_ = run_collect(tmp_path, reps=2, slots=resume_plan(old, config(2), press), part=1, resumed_from=old.name)
     code, text = audit(tmp_path, capsys)
     assert code == 1 and '被续采了两次' in text
+
+
+def test_batch_survives_a_killed_process(tmp_path, capsys):
+    """断电或强行终止：第一段没有 collect.json 和 truth.json，也能续采，整批仍然可以核查。"""
+    with pytest.raises(RuntimeError):
+        run_collect(tmp_path, lambda n, c: 'quit' if n == 11 else None)
+    old = next(tmp_path.iterdir())
+    for name in ('collect.json', 'truth.json'):
+        (old / name).unlink()
+    with open(old / 'trajectory.csv', 'a', encoding='utf-8') as f:
+        f.write('123.4567,1.0')                       # 最后一行只写了一半
+    code, text = audit(tmp_path, capsys)
+    assert code == 1 and '强行终止' in text and '无法核对标签' in text
+    slots = resume_plan(old, config(1), PressParams().to_dict())
+    assert sum(bool(s.done_in) for s in slots) == 10
+    run_collect(tmp_path, slots=slots, part=1, resumed_from=old.name)
+    code, text = audit(tmp_path, capsys)
+    assert code == 0 and '完成 25 个' in text
+    edit_csv(old, 'presses.csv', lambda r: r[2].update(label=flip(r[2])))       # 第一段的标签也照样核对
+    assert '标签是' in audit(tmp_path, capsys)[1]
 
 
 def swap(name, **change):
