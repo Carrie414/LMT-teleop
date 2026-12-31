@@ -15,6 +15,7 @@ setup(
         ('share/' + package + '/rviz', glob('rviz/*.rviz')),
     ],
     install_requires=['setuptools'],
+    extras_require={'test': ['pytest']},   # 没有它 colcon test 会改用 unittest，一条测试都不运行
     zip_safe=True,
     maintainer='LMT team',
     maintainer_email='todo@tum.de',

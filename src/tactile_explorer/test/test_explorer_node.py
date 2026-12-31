@@ -1,5 +1,4 @@
-"""没有安装 ROS 时，用替身模块检查探索节点的流程和显示代码。装了 ROS 2 的机器上跳过，直接运行 launch 验证。"""
-import importlib.util
+"""用替身模块检查探索节点的流程和显示代码，不需要 ROS；装了 ROS 2 时同样运行（替身只在测试期间生效）。"""
 import json
 import sys
 import types
@@ -7,9 +6,6 @@ from collections import defaultdict
 
 import pytest
 from helpers import FakePress
-
-if importlib.util.find_spec('rclpy') is not None:
-    pytest.skip('已安装 ROS 2', allow_module_level=True)
 
 
 class Msg:
