@@ -95,7 +95,8 @@ class Session:
 
     @property
     def seconds(self):
-        return self.t_end - self.t_start if self.t_end is not None else None
+        """总用时；没有结束，或还没开局就被终止时为 None。"""
+        return None if self.t_end is None or self.t_start is None else self.t_end - self.t_start
 
     def cell_at(self, x, y):
         """板坐标 (mm，原点在板中心，x 向右，y 向上) -> 格子；板外返回 None。"""
@@ -133,13 +134,13 @@ class Session:
         """
         if self.finished:
             return []
+        # 优先级：机械臂保护停止 > 超时 > 其他结局。超时后这一帧的按压结果和小车移动都不再处理
+        if press is not None and press.stop is Stop.ROBOT_STOP:   # 第一帧就是停止：这一局没有开始过
+            self.robot_stop(t)
+            return []
         if self.t_start is None:
             self.t_start = self._car_time = t
             self.events.append((t, 'start', fmt(self.car)))
-        # 优先级：机械臂保护停止 > 超时 > 其他结局。超时后这一帧的按压结果和小车移动都不再处理
-        if press is not None and press.stop is Stop.ROBOT_STOP:
-            self.robot_stop(t)
-            return []
         self.tick(t)
         if self.finished:
             return []
@@ -147,9 +148,10 @@ class Session:
         # 从中止的那一刻就停车，不等卸载完成、结果送到
         aborting = press is not None and press.stop in PAUSE_STOPS and press.state in (
             AssistState.UNLOAD, AssistState.WAIT_HAND)
+        was_held = self._held
         self._hold_car(t, (self.paused or press.stop.name) if self.paused or aborting else None)
-        if self._held:
-            self._car_time = t      # 暂停：小车不动，计时不停；恢复后重新等满一步
+        if self._held or was_held:
+            self._car_time = t      # 暂停：小车不动，计时不停；从恢复这一帧起重新等满一步
         else:
             self._drive(t)
         return messages
@@ -203,6 +205,7 @@ class Session:
         """
         self.tick(t)
         self._hold_car(t, '数据中断')
+        self._tracker.gap()
         self._car_time = t
         if self.detector.phase is Phase.AIR:
             return False
@@ -217,7 +220,10 @@ class Session:
         self.events.append((t, 'hold', why) if why else (t, 'release', ''))
 
     def robot_stop(self, t):
-        """机械臂碰撞保护或急停：终止本局，不允许直接重按。"""
+        """机械臂碰撞保护或急停：终止本局，不允许直接重按。
+
+        还没有收到第一帧就停止时：只记停止时刻，t_start 保持 None，用时和分数留空，不虚构起点时间。
+        """
         if not self.finished:
             self._finish(t, Outcome.FAULT)
 

@@ -12,6 +12,7 @@ check_run.py 用这些文件独立复算一局。
 """
 import csv
 import json
+import os
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -41,7 +42,14 @@ class Recorder:
         self.dir.mkdir(parents=True)
         self.run_id = self.dir.name
         self._written = self._events = 0
-        self._begun = False
+        self._begun = self._closed = self._track_lost = False
+        self._result = None
+        self._open_tables()
+        self._track_file = open(self.dir / 'trajectory.csv', 'w', encoding='utf-8', newline='')
+        self._track = csv.writer(self._track_file)
+        self._track.writerow(['t', 'x_mm', 'y_mm', 'height_mm', 'normal_force'])
+
+    def _open_tables(self):
         self._press_file = open(self.dir / 'presses.csv', 'w', encoding='utf-8', newline='')
         self._press = csv.writer(self._press_file)
         self._press.writerow(PRESS_COLUMNS)
@@ -51,9 +59,13 @@ class Recorder:
         self._event_file = open(self.dir / 'events.csv', 'w', encoding='utf-8', newline='')
         self._event = csv.writer(self._event_file)
         self._event.writerow(EVENT_COLUMNS)
-        self._track_file = open(self.dir / 'trajectory.csv', 'w', encoding='utf-8', newline='')
-        self._track = csv.writer(self._track_file)
-        self._track.writerow(['t', 'x_mm', 'y_mm', 'height_mm', 'normal_force'])
+
+    def save(self, name, data):
+        """先写临时文件再改名：文件要么完整，要么不存在，不会留下半个 JSON。"""
+        path = self.dir / name
+        part = path.with_name(name + '.part')
+        part.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+        os.replace(part, path)
 
     def begin(self, config, board=None, params=None, session=None):
         """写 run.json。config：调用者的设置（地图编号、种子、从端参数……）；board 只取名称和软格数，不写布局。"""
@@ -69,7 +81,7 @@ class Recorder:
                         time_limit=session.time_limit, times=asdict(session.planner.times))
         if params is not None:
             info['press'] = params.to_dict()
-        (self.dir / 'run.json').write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding='utf-8')
+        self.save('run.json', info)
         self._begun = True
 
     def sync(self, session):
@@ -83,7 +95,6 @@ class Recorder:
             self.press(rec)
 
     def press(self, rec, label=''):
-        self._written += 1
         r = rec.result
         cell, adv = rec.cell or ('', ''), rec.recommended or ('', '')
         self._press.writerow([rec.index, f'{rec.t:.4f}', *cell, *adv, int(rec.followed), rec.attempt,
@@ -98,15 +109,35 @@ class Recorder:
             self._level.writerow([rec.index, *cell, i, f'{force:.4f}', f'{depth:.4f}', self.run_id])
         self._press_file.flush()
         self._level_file.flush()
+        self._written += 1
 
     def track(self, t, x, y, h, f):
         self._track.writerow([f'{t:.4f}', f'{x:.3f}', f'{y:.3f}', f'{h:.3f}', f'{f:.4f}'])
 
     def finish(self, session, meta=None, truth=None):
-        """写 result.json。truth（真值板）只在这里用于核验和评分；没有或起终点对不上时不给参考值和分数。"""
+        """写 result.json。truth（真值板）只在这里用于核验和评分；没有或起终点对不上时不给参考值和分数。
+
+        可以重复调用：成功之后直接返回第一次的结果；写入失败会关闭文件并抛出 OSError，再次调用时由 session
+        重写按压和事件，不重复也不遗漏。result.json 最后写，它存在就表示这一局的记录已经写完。
+        """
+        if self._result is not None:
+            return self._result
+        try:
+            result = self._finish(session, meta, truth)
+        except BaseException:
+            self._close_quietly()
+            raise
+        self._result = result
+        return result
+
+    def _finish(self, session, meta, truth):
         if not self._begun:
             self.begin({}, truth, session=session)
+        if self._closed:       # 上次没有写完：表格从头重写
+            self._open_tables()
+            self._written = self._events = 0
         self.sync(session)
+        self.close()
         reached = session.outcome is Outcome.DONE
         result = {
             **(meta or {}), 'run_id': self.run_id, 't_start': session.t_start, 't_end': session.t_end,
@@ -114,7 +145,7 @@ class Recorder:
             'outcome': session.outcome.value if session.finished else 'aborted',
             'scoring_version': SCORING_VERSION, 'score': None,
             'optimal_path': None, 'optimal_path_length': None, 'optimal_presses': None, 'optimal_time': None,
-            'actual_time': session.seconds, 'extra_time': None, 'time_limit': round(session.time_limit, 2),
+            'actual_time': session.seconds, 'extra_time': None, 'time_limit': session.time_limit,
             'actual_presses': session.press_count, 'invalid_presses': session.invalid,
             'lost_presses': len(session.presses) - session.press_count,
             'operator_mistakes': session.mistakes, 'faults': session.faults,
@@ -136,18 +167,33 @@ class Recorder:
                 result.update(score=time_score(session.seconds, ref.seconds),
                               extra_time=round(max(0.0, session.seconds - ref.seconds), 2))
         if truth is not None:
-            (self.dir / 'truth.json').write_text(json.dumps(
-                {'run_id': self.run_id, 'board': truth.name, 'rows': truth.rows, 'start': truth.start, 'goal': truth.goal},
-                ensure_ascii=False, indent=2), encoding='utf-8')
-        (self.dir / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
-        self.close()
+            self.save_truth(truth)
+        if self._track_lost:
+            result['trajectory_incomplete'] = True
+        self.save('result.json', result)
         return result
 
+    def save_truth(self, truth):
+        self.save('truth.json', {'run_id': self.run_id, 'board': truth.name, 'rows': truth.rows,
+                                 'start': truth.start, 'goal': truth.goal})
+
     def close(self):
-        self._press_file.close()
-        self._level_file.close()
-        self._event_file.close()
-        self._track_file.close()
+        """关闭全部文件。有一个没写进磁盘就抛出 OSError，其余的照样关闭。"""
+        self._closed, error = True, None
+        for f in (self._press_file, self._level_file, self._event_file, self._track_file):
+            try:
+                f.close()
+            except OSError as e:
+                error = error or e
+                self._track_lost = self._track_lost or f is self._track_file   # 轨迹不在内存里，补不回来
+        if error:
+            raise error
+
+    def _close_quietly(self):
+        try:
+            self.close()
+        except OSError:
+            pass
 
 
 def _num(v):

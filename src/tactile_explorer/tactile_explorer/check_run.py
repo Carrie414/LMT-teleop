@@ -3,6 +3,9 @@
   python3 -m tactile_explorer.check_run logs/explore                 # 检查目录下的每一局
   python3 -m tactile_explorer.check_run logs/explore/<run_id> --trace   # 另外打印从按压到评分的追溯表
 
+  python3 -m tactile_explorer.check_run logs/explore --roster 名单.csv   # 名单（格式见 roster.py）里缺的局也算不通过
+
+一局损坏不影响其他局。批量采集（mock_game collect）的记录用 check_collect 检查。
 只读文件，只用标准库；刚度、路线数、理想用时和分数都在这里另写一遍，不调用 press / route_planner / scoring，
 否则同一个错误会在两边同时出现。发现问题时退出码为 1。
 """
@@ -10,8 +13,11 @@ import argparse
 import csv
 import json
 import math
+import re
 import sys
 from pathlib import Path
+
+from .roster import match, read_roster
 
 N = 5
 FILES = ('run.json', 'presses.csv', 'levels.csv', 'trajectory.csv', 'events.csv', 'result.json')
@@ -21,8 +27,10 @@ HEADERS = {
     'levels.csv': 'press row col level force depth run_id'.split(),
     'trajectory.csv': 't x_mm y_mm height_mm normal_force'.split(),
     'events.csv': 't event detail'.split()}
-SLACK = 2e-3        # 日志里的时刻保留 4 位小数
-FRAME = 0.02        # 一帧最长间隔：恢复后的一步从最后一个停车帧算起，比 release 早一帧 (s)
+SLACK = 2e-3        # 不同日志之间对时刻的余量 (s)
+TICK = 1.1e-4       # CSV 里的时刻保留 4 位小数；只用来对账，不用来判断是否超时
+FRAME = 0.02        # 只为兼容 2027-01-01 之前的日志：那时恢复后的一步从最后一个停车帧算起，比 release 早一帧 (s)
+SCORING = 'time_efficiency_v1'   # 这里复算的是这一版评分规则
 MIN_FORCE_STEP = 0.3   # 力差小于它的停止点不参与计算 (N)
 
 
@@ -71,29 +79,49 @@ def _num(text):
     return None if text in ('', None) else float(text)
 
 
+def near(a, b, tol):
+    """两个数相差不超过 tol。缺失或不是有效数字时一律不算相等。"""
+    return all(isinstance(v, (int, float)) and math.isfinite(v) for v in (a, b)) and abs(a - b) <= tol
+
+
+def finite(*values):
+    return all(v is not None and math.isfinite(v) for v in values)
+
+
 class Run:
+    FILES, HEADERS = FILES, HEADERS
+    CHECKS = ('_ids', '_presses', '_counts', '_levels', '_trajectory', '_map', '_car', '_ending', '_score')
+
     def __init__(self, folder):
         self.dir, self.errors, self.notes = Path(folder), [], []
-        self.ok = self._load()
+        self.trail, self.hold_seconds, self.seconds, self.ideal, self.score = [], 0.0, None, None, None
+        self.ok = self._guard('_load') is True
         if self.ok:
-            for check in (self._ids, self._presses, self._levels, self._trajectory, self._map, self._car, self._ending,
-                          self._score):
-                check()
+            for check in self.CHECKS:
+                self._guard(check)
+
+    def _guard(self, check):
+        """一项检查自己出错时，记为这一局的问题，不影响其余检查和其他局。"""
+        try:
+            return getattr(self, check)()
+        except Exception as e:    # 坏数据的样子没法穷举
+            self.bad(f'数据损坏，检查 {check.strip("_")} 无法完成：{type(e).__name__}: {e}')
+            return None
 
     def bad(self, text):
         self.errors.append(text)
 
     # ---------------- 读取 ----------------
     def _load(self):
-        missing = [f for f in FILES if not (self.dir / f).is_file()]
+        missing = [f for f in self.FILES if not (self.dir / f).is_file()]
         if missing:
             self.bad(f'缺少文件：{"、".join(missing)}')
             return False
         try:
             self.run, self.result = (json.loads((self.dir / f).read_text(encoding='utf-8'))
-                                     for f in ('run.json', 'result.json'))
+                                     for f in ('run.json', self.FILES[-1]))
             tables = {}
-            for f, need in HEADERS.items():
+            for f, need in self.HEADERS.items():
                 with open(self.dir / f, encoding='utf-8', newline='') as h:
                     reader = csv.DictReader(h)
                     lost = set(need) - set(reader.fieldnames or ())
@@ -114,8 +142,8 @@ class Run:
             for v in self.levels:
                 v.update(press=int(v['press']), level=int(v['level']), force=float(v['force']), depth=float(v['depth']))
             self.track = [tuple(float(row[k]) for k in HEADERS['trajectory.csv']) for row in tables['trajectory.csv']]
-            self.events = [(float(e['t']), e['event'], e['detail']) for e in tables['events.csv']]
-            self.start, self.goal = tuple(self.result['start']), tuple(self.result['goal'])
+            self.tables = tables
+            self.events = [(float(e['t']), e['event'], e['detail']) for e in tables.get('events.csv', ())]
             truth = self.dir / 'truth.json'
             self.truth = json.loads(truth.read_text(encoding='utf-8')) if truth.is_file() else None
         except (ValueError, KeyError) as e:
@@ -126,15 +154,13 @@ class Run:
     # ---------------- 关联 ----------------
     def _ids(self):
         want = self.dir.name
-        found = {'run.json': {self.run.get('run_id')}, 'result.json': {self.result.get('run_id')},
+        found = {'run.json': {self.run.get('run_id')}, self.FILES[-1]: {self.result.get('run_id')},
                  'presses.csv': {p['run_id'] for p in self.presses}, 'levels.csv': {v['run_id'] for v in self.levels}}
         if self.truth:
             found['truth.json'] = {self.truth.get('run_id')}
         for f, ids in found.items():
             if ids - {want}:
                 self.bad(f'{f} 的 run_id 是 {sorted(map(str, ids))}，与目录名 {want} 不一致')
-        if not self.track and self.result['outcome'] != 'aborted':
-            self.bad('trajectory.csv 没有数据')
         program = self.run.get('program', {})
         if program.get('git_sha') is None:
             self.notes.append('没有提交号（不在 Git 仓库里运行）')
@@ -147,7 +173,13 @@ class Run:
             self.bad(f'presses.csv 的编号不是 1–{len(index)} 连续不重复：{index}')
         before = -math.inf
         for p in self.presses:
-            i = p['index']
+            i, valid = p['index'], p['quality'] in ('ok', 'uncertain')
+            if not finite(p['t']) or p['t_start'] is not None and not finite(p['t_start']):
+                self.bad(f'第 {i} 次按压的 t 或 t_start 不是有效数字')
+                continue
+            for k in ('stiffness', 'end_force', 'end_depth'):    # 数据异常而作废的按压，终点力和深度允许是 nan
+                if p[k] is not None and not finite(p[k]) and (valid or k == 'stiffness'):
+                    self.bad(f'第 {i} 次按压的 {k} 不是有效数字：{p[k]}')
             if p['t'] < before - SLACK:
                 self.bad(f'第 {i} 次按压的时刻比上一次早')
             if p['t_start'] is not None and not before - SLACK <= p['t_start'] <= p['t'] + SLACK:
@@ -157,12 +189,20 @@ class Run:
             if p['quality'] != 'ok' and not p['reason']:
                 self.bad(f'第 {i} 次按压无效，但没有写原因')
             before = max(before, p['t'])
+
+    def _counts(self):
         for key, value in (('actual_presses', sum(p['counted'] == '1' for p in self.presses)),
                            ('lost_presses', sum(p['counted'] == '0' for p in self.presses)),
                            ('invalid_presses', sum(p['counted'] == '1' and p['quality'] == 'invalid'
-                                                   for p in self.presses))):
+                                                   for p in self.presses)),
+                           ('off_advice_presses', sum(p['counted'] == '1' and p['followed'] == '0' for p in self.presses)),
+                           ('operator_mistakes', sum(p['reason'].startswith(('无效：', '低质量')) for p in self.presses)),
+                           ('bounces', sum(int(p['bounces']) for p in self.presses))):
             if self.result[key] != value:
                 self.bad(f'result.json 的 {key} = {self.result[key]}，按 presses.csv 应为 {value}')
+        faults = sum(p['quality'] == 'fault' for p in self.presses)
+        if not self.result['faults'] >= faults:     # 悬空时的故障不在 presses.csv 里，所以只查下限
+            self.bad(f"result.json 的 faults = {self.result['faults']}，presses.csv 里已有 {faults} 次")
 
     def _levels(self):
         known = {p['index']: p for p in self.presses}
@@ -187,6 +227,9 @@ class Run:
         i, held = p['index'], len(points)
         if p['stop'] == 'DEPTH' and points and p['end_force'] - points[-1][0] >= MIN_FORCE_STEP:
             points = points + [(p['end_force'], p['end_depth'])]
+        if not finite(*(v for point in points for v in point)):
+            self.bad(f'第 {i} 次按压的各级数据里有无效数字')
+            return
         if len(points) < 2 or (p['stop'] == 'HARD' and held < 3):
             self.bad(f'第 {i} 次按压有结论（{p["reason"]}），但只有 {held} 级数据')
             return
@@ -210,11 +253,16 @@ class Run:
         if said != verdict and not (said == '不确定' and p['reason'].startswith('临界')):
             self.bad(f'第 {i} 次按压记为“{p["reason"]}”，按各级数据应为“{verdict}”')
         p['recomputed'] = k_max if c * k_max < 1 else 1 / c
-        if p['stiffness'] is None or abs(p['stiffness'] - p['recomputed']) > 0.02 * p['recomputed']:
+        if (c * k_max < 1) != (p['capped'] == '1') and not near(c * k_max, 1, 0.01):
+            self.bad(f'第 {i} 次按压的 capped = {p["capped"]}，与各级数据不符')
+        if not near(p['stiffness'], p['recomputed'], 0.02 * p['recomputed']):
             self.bad(f'第 {i} 次按压的刚度记为 {p["stiffness"]}，按各级数据应为 {p["recomputed"]:.4g}')
 
     def _trajectory(self):
         times = [row[0] for row in self.track]
+        if not finite(*times):
+            self.bad('trajectory.csv 的时刻里有无效数字')
+            return
         if any(b < a for a, b in zip(times, times[1:])):
             self.bad('trajectory.csv 的时间倒退')
         gaps = [(a, b) for a, b in zip(times, times[1:]) if b - a > 0.3]
@@ -222,7 +270,7 @@ class Run:
             self.notes.append(f'轨迹有 {len(gaps)} 处超过 0.3 s 的中断，最长 {max(b - a for a, b in gaps):.2f} s')
         size = self.run.get('cell_size')
         for p in self.presses:
-            if p['t_start'] is None:
+            if not finite(p['t_start'], p['t']):
                 continue
             rows = [r for r in self.track if p['t_start'] - SLACK <= r[0] <= p['t'] + SLACK]
             p['samples'] = len(rows)
@@ -230,6 +278,10 @@ class Run:
                 self.bad(f'第 {p["index"]} 次按压期间没有轨迹数据，请检查时钟是否一致')
                 continue
             _, x, y, _, _ = rows[0]           # 接触瞬间的位置决定按的是哪一格
+            p['xy'] = x, y
+            if not finite(x, y):
+                self.bad(f'第 {p["index"]} 次按压接触时的位置不是有效数字')
+                continue
             r, c = math.floor(N / 2 - y / size), math.floor(x / size + N / 2)
             at = (r, c) if 0 <= r < N and 0 <= c < N else None
             if at != p['cell']:
@@ -238,6 +290,10 @@ class Run:
 
     # ---------------- 地图和路线 ----------------
     def _map(self):
+        self.start, self.goal = tuple(self.run['start']), tuple(self.run['goal'])
+        for k in ('start', 'goal'):
+            if self.result[k] != self.run[k]:
+                self.bad(f'result.json 的 {k} = {self.result[k]}，run.json 是 {self.run[k]}')
         cells = {(r, c): 'UNKNOWN' for r in range(N) for c in range(N)}
         cells[self.start] = 'HARD'
         paths = [frozenset(p) for p in simple_paths(self.start, self.goal)]
@@ -267,19 +323,36 @@ class Run:
         final = {tuple(map(int, k.split(','))): v for k, v in self.result['cells'].items()}
         if final != cells:
             self.bad(f'result.json 的地图与逐次按压的结果不一致：{[name(c) for c in cells if cells[c] != final.get(c)]}')
+        last = self.presses[-1] if self.presses else None
+        if last and last['cell'] and self.result['routes']['remaining_routes'] != last['remaining_routes']:
+            self.bad(f"result.json 的剩余路线数 {self.result['routes']['remaining_routes']} 与最后一次按压不一致")
 
     def _car(self):
-        step, at, last, held = (self.run.get('times') or {}).get('car', 0.0), self.start, None, None
+        step, at, last, held, before = self.run['times']['car'], self.start, None, None, -math.inf
         self.trail, self.hold_seconds, early = [self.start], 0.0, 0.0
-        for t, kind, detail in self.events:
+        for line, (t, kind, detail) in enumerate(self.events, start=2):
+            where = f'events.csv 第 {line} 行'
+            if not finite(t) or t < before:
+                self.bad(f'{where}：时刻 {t} 无效或倒退')
+                continue
+            before = t
             if kind == 'start':
                 last = t
             elif kind == 'hold':
+                if held is not None:
+                    self.bad(f'{where}：重复的 hold，上一次停车还没有 release')
+                    continue
                 held = t
             elif kind == 'release':
+                if held is None:
+                    self.bad(f'{where}：孤立的 release，前面没有 hold')
+                    continue
                 self.hold_seconds += t - held
                 last, held, early = t, None, FRAME
             elif kind == 'car':
+                if not re.fullmatch('[A-E][1-5]', detail):
+                    self.bad(f'{where}：格号 {detail!r} 无效')
+                    continue
                 cell = int(detail[1:]) - 1, 'ABCDE'.index(detail[0])
                 state = next(c for when, c in reversed(self.history) if when <= t + SLACK / 10)[cell]
                 if held is not None:
@@ -292,49 +365,89 @@ class Run:
                     self.bad(f'小车开到 {detail} 只用了 {t - last:.3f} s，少于一步的 {step} s')
                 at, last, early = cell, t, 0.0
                 self.trail.append(cell)
+            elif kind != 'finish':
+                self.bad(f'{where}：不认识的事件 {kind!r}')
         if held is not None:
             self.hold_seconds += self.events[-1][0] - held
         if self.trail != [tuple(c) for c in self.result['car_trail']]:
             self.bad('events.csv 里的小车轨迹与 result.json 不一致')
+        if self.result['car_steps'] != len(self.trail) - 1:
+            self.bad(f"result.json 的 car_steps = {self.result['car_steps']}，按 events.csv 应为 {len(self.trail) - 1}")
 
     # ---------------- 结局和分数 ----------------
     def _ending(self):
         r, kinds = self.result, [e[1] for e in self.events]
-        self.seconds = None
+        limit = self.run['time_limit']
+        if not near(r['time_limit'], limit, 0.0051):     # 旧记录的 result.json 只保留 2 位小数
+            self.bad(f"result.json 的 time_limit = {r['time_limit']}，run.json 是 {limit}")
         if r['outcome'] == 'aborted':
-            if 'finish' in kinds or r['actual_time'] is not None:
+            if 'finish' in kinds or r['actual_time'] is not None or r['t_end'] is not None:
                 self.bad('记为 aborted（中途退出），却有结束时刻')
+            if 'start' in kinds and not near(r['t_start'], self.events[0][0], TICK):
+                self.bad(f"result.json 的 t_start = {r['t_start']}，events.csv 是 {self.events[0][0]}")
             return
+        if r['outcome'] == 'fault' and 'start' not in kinds:
+            self._stopped_before_start(kinds)
+            return
+        if not self.track:
+            self.bad('trajectory.csv 没有数据')
         if kinds.count('start') != 1 or kinds.count('finish') != 1 or kinds[-1] != 'finish':
             self.bad('events.csv 应当只有一个 start 和一个 finish，而且 finish 在最后')
             return
         t0, t1, why = self.events[0][0], self.events[-1][0], self.events[-1][2]
-        self.seconds = t1 - t0
+        for k, t in (('t_start', t0), ('t_end', t1)):
+            if not near(r[k], t, TICK):
+                self.bad(f'result.json 的 {k} = {r[k]}，events.csv 是 {t}')
+                r = {**r, k: t}
+        # 是否超时用未舍入的时刻和 run.json 的原始上限判断，不把截止线提前
+        self.seconds = r['t_end'] - r['t_start']
         if why != r['outcome']:
             self.bad(f'结局不一致：events.csv 是 {why}，result.json 是 {r["outcome"]}')
-        if r['actual_time'] is None or abs(self.seconds - r['actual_time']) > SLACK:
+        if not near(self.seconds, r['actual_time'], 2 * TICK):
             self.bad(f'用时应为 {self.seconds:.4f} s，result.json 是 {r["actual_time"]}')
         if any(p['t'] > t1 + SLACK for p in self.presses):
             self.bad('结局之后还有按压记录')
         if self.track and self.track[-1][0] > t1 + SLACK:
             self.bad('结局之后还有轨迹记录')
-        over = self.seconds >= r['time_limit'] - 0.01
+        over = self.seconds >= limit - 1e-6
         if (r['outcome'] == 'timeout') != over and r['outcome'] != 'fault':
-            self.bad(f'用时 {self.seconds:.2f} s、上限 {r["time_limit"]} s，与结局 {r["outcome"]} 矛盾')
+            self.bad(f'用时 {self.seconds:.4f} s、上限 {limit:.4f} s，与结局 {r["outcome"]} 矛盾')
+        soft = {tuple(map(int, k.split(','))) for k, s in r['cells'].items() if s == 'SOFT'}
+        if {tuple(c) for c in r['passed_soft']} != soft & set(self.trail) or (
+                r['outcome'] == 'false_pass') != bool(r['passed_soft']):
+            self.bad(f"passed_soft = {r['passed_soft']} 与小车轨迹、地图或结局不符")
+        route = [tuple(c) for c in r['path']]
+        if r['outcome'] == 'done' and not route or route and (route[-1] != self.goal or any(
+                r['cells'][f'{c[0]},{c[1]}'] != 'HARD' for c in route)):
+            self.bad('path 不是一条全部确认为硬格、通往终点的路线')
         if (r['outcome'] == 'done') != (self.trail[-1] == self.goal):
             self.bad(f'结局是 {r["outcome"]}，小车最后停在 {name(self.trail[-1])}')
 
+    def _stopped_before_start(self, kinds):
+        """还没收到第一帧就保护停止：只有停止时刻，没有起点、用时、按压和小车移动。"""
+        r = self.result
+        if kinds != ['finish'] or self.events[0][2] != 'fault' or not near(r['t_end'], self.events[0][0], TICK):
+            self.bad('开局前终止的局，events.csv 应当只有一行 finish，时刻与 result.json 的 t_end 相同')
+        if r['t_start'] is not None or r['actual_time'] is not None:
+            self.bad('开局前终止的局不应有 t_start 和用时')
+        if self.presses or len(self.trail) > 1:
+            self.bad('开局前终止的局不应有按压或小车移动')
+        self.notes.append('开局前就保护停止：没有开始计时')
+
     def _score(self):
         r = self.result
-        self.ideal = self.score = None
+        if r['scoring_version'] != SCORING:
+            self.bad(f"计分版本 {r['scoring_version']!r} 不是 {SCORING}，不能用这里的公式复算")
         if self.truth is None:
-            if r['score'] is not None:
-                self.bad('没有真实布局却给了分数')
+            if r['score'] is not None or 'correct' in r:
+                self.bad('没有真实布局却给了分数或核验结论')
             return
         rows = self.truth['rows']
         if (tuple(self.truth['start']), tuple(self.truth['goal'])) != (self.start, self.goal):
             self.bad('truth.json 的起终点与本局不一致')
             return
+        if r['truth'] != rows or r['board'] != self.truth['board']:
+            self.bad('result.json 里的真实布局与 truth.json 不一致')
         states = {tuple(map(int, k.split(','))): v for k, v in r['cells'].items()}
         driven = {c for c in self.trail if rows[c[0]][c[1]] == '1'}
         passed = sorted(driven | {c for c, s in states.items() if s == 'HARD' and rows[c[0]][c[1]] == '1'})
@@ -346,13 +459,22 @@ class Run:
             self.bad('truth.json 里的地图没有可走的路线')
             return
         self.ideal, steps = ideal
-        if abs(self.ideal - r['optimal_time']) > 0.006 or steps != r['optimal_path_length']:
+        if not near(self.ideal, r['optimal_time'], 0.006) or not steps == r['optimal_path_length'] == r['optimal_presses']:
             self.bad(f'理想用时应为 {self.ideal:.2f} s、{steps} 步，记录为 {r["optimal_time"]} s、'
                      f'{r["optimal_path_length"]} 步')
+        route = [tuple(c) for c in r['optimal_path']]
+        if (route[0], route[-1], len(route)) != (self.start, self.goal, steps + 1) or any(
+                b not in neighbours(a) or rows[b[0]][b[1]] == '1' for a, b in zip(route, route[1:])):
+            self.bad('optimal_path 不是一条最短可通行路线')
         safe = r['outcome'] == 'done' and not driven
+        if r['correct'] is not safe:
+            self.bad(f'核验结论 correct 应为 {safe}，记录为 {r["correct"]}')
         self.score = round(100 * min(1.0, self.ideal / self.seconds), 1) if safe and self.seconds else None
         if r['score'] != self.score:
             self.bad(f'分数应为 {self.score}，记录为 {r["score"]}')
+        extra = None if self.score is None else max(0.0, self.seconds - self.ideal)
+        if not (extra is None and r['extra_time'] is None or near(extra, r['extra_time'], 0.006)):
+            self.bad(f'多用时间应为 {extra}，记录为 {r["extra_time"]}')
 
     # ---------------- 输出 ----------------
     def trace(self):
@@ -386,36 +508,75 @@ class Run:
         return '\n'.join(out)
 
 
-def find_runs(root):
-    """root 本身是一局，或者它下面的每一局。collect 的采集记录不是游戏，不在这里检查。"""
+MARKERS = (*FILES, 'truth.json')
+
+
+def is_collect(folder):
+    """批量采集的目录：由 run.json 的 command 或 collect 专用文件认出。"""
+    if any((folder / f).is_file() for f in ('collect.json', 'collect.csv', 'plan.csv')):
+        return True
+    try:
+        config = json.loads((folder / 'run.json').read_text(encoding='utf-8')).get('config') or {}
+    except (OSError, ValueError, AttributeError):
+        return False
+    return config.get('command') == 'collect'
+
+
+def find_dirs(root):
+    """root 本身或它下面，含有任意一个记录文件的目录。缺了 presses.csv 的局也要找出来。"""
     root = Path(root)
-    folders = [root] if (root / 'presses.csv').is_file() else sorted(f.parent for f in root.glob('**/presses.csv'))
-    return [f for f in folders if not (f / 'collect.json').is_file()]
+    if any((root / f).is_file() for f in MARKERS):
+        return [root]
+    return sorted({f.parent for name in MARKERS for f in root.glob(f'**/{name}')})
+
+
+def find_runs(root):
+    """每一局游戏的目录。采集记录不在这里检查。"""
+    return [f for f in find_dirs(root) if not is_collect(f)]
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('root', nargs='+', help='一局的目录，或包含多局的目录')
     ap.add_argument('--trace', action='store_true', help='打印追溯表')
+    ap.add_argument('--roster', help='实验名单 CSV：名单里的局必须都在')
     a = ap.parse_args(argv)
-    runs = [Run(f) for root in a.root for f in find_runs(root)]
-    if not runs:
-        print('没有找到 presses.csv', file=sys.stderr)
+    folders = [f for root in a.root for f in find_dirs(root)]
+    games = [f for f in folders if not is_collect(f)]
+    if len(games) < len(folders):
+        print(f'跳过 {len(folders) - len(games)} 个采集目录：请用 check_collect 检查')
+    problems = []
+    if a.roster:
+        found, problems, others = match(read_roster(a.roster), [f.name for f in games])
+        if others:
+            print(f'不在名单里：{"、".join(others)}')
+    ids = [f.name for f in games]
+    problems += [f'{n} 出现了 {ids.count(n)} 次：同一局不能算两遍' for n in sorted(set(ids)) if ids.count(n) > 1]
+    if not games and not problems:
+        print('没有找到游戏记录', file=sys.stderr)
         return 1
-    for r in runs:
+    failed = 0
+    for f in games:
+        r = Run(f)
+        failed += bool(r.errors)
         text = '通过' if not r.errors else f'发现 {len(r.errors)} 个问题'
         if r.ok:
-            text += f"；{r.result['outcome']}，按压 {r.result['actual_presses']} 次，得分 {r.result['score']}"
+            text += '；' + '，'.join((str(r.result.get('outcome')), f"按压 {r.result.get('actual_presses')} 次",
+                                    f"得分 {r.result.get('score')}"))
         print(f'{r.dir.name}：{text}')
         for line in r.errors:
             print(f'  ✗ {line}')
         for line in r.notes:
             print(f'  · {line}')
         if a.trace and r.ok:
-            print('\n' + r.trace() + '\n')
-    failed = sum(bool(r.errors) for r in runs)
-    print(f'共 {len(runs)} 局，{len(runs) - failed} 局通过')
-    return 1 if failed else 0
+            try:
+                print('\n' + r.trace() + '\n')
+            except (KeyError, TypeError, ValueError) as e:
+                print(f'  ✗ 数据损坏，无法打印追溯表：{e!r}')
+    for line in problems:
+        print(f'✗ {line}')
+    print(f'共 {len(games)} 局，{len(games) - failed} 局通过' + (f'；另有 {len(problems)} 个名单或重复问题' if problems else ''))
+    return 1 if failed or problems else 0
 
 
 if __name__ == '__main__':

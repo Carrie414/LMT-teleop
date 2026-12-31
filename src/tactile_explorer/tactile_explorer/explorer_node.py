@@ -27,15 +27,16 @@ from visualization_msgs.msg import Marker, MarkerArray
 from .geometry import BoardFrame
 from .maps import make_board
 from .planner import N
-from .press import AssistState, Phase, PressDetector, PressParams, Stop
+from .press import DATA_GAP, AssistState, Phase, PressDetector, PressParams, Stop
 from .protocol import PressTelemetry
 from .recorder import Recorder
 from .route_planner import RoutePlanner, Times
 from .session import ABORT_MESSAGE, LIFT_MESSAGE, Outcome, Session, fmt
 from .view import RAMP, ROUTE_STYLE, CurveBuffer, cell_view, snapshot
 
-POSE_TIMEOUT = PRESS_TIMEOUT = 0.3   # 超过这么久没有更新就算中断 (s)；力用参数 wrench_timeout_ms
+POSE_TIMEOUT = PRESS_TIMEOUT = DATA_GAP   # 超过这么久没有更新就算中断 (s)；力用参数 wrench_timeout_ms
 WARN_AFTER = 1.0      # 中断持续这么久才提示，短暂抖动只暂停不提示 (s)
+SAVE_RETRY = 1.0      # 记录写入失败后隔多久再试 (s)
 DISPLAY_PERIOD = 0.1  # RViz 和窗口的刷新周期 (s)
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
@@ -94,7 +95,7 @@ class ExplorerNode(Node):
         self.clear_markers = True
         self.tip = None
         self.trail = deque(maxlen=1500)
-        self.saved = False
+        self.saved, self.retry_at = False, 0.0
 
         self.markers = self.create_publisher(MarkerArray, '/explore/markers', LATCHED)
         self.advice_pub = self.create_publisher(String, '/explore/advice', LATCHED)
@@ -148,10 +149,21 @@ class ExplorerNode(Node):
         self.text_pub.publish(String(data=text))
 
     def finish(self):
+        """保存本局记录，返回是否已保存。写入失败时不算保存，由 watch() 定时重试。"""
         if self.saved or self.recorder is None:
-            return
-        self.saved = True
-        r = self.result = self.recorder.finish(self.session, self.meta, self.truth)
+            return True
+        try:
+            r = self.recorder.finish(self.session, self.meta, self.truth)
+        except OSError as e:
+            self.retry_at = time.monotonic() + SAVE_RETRY
+            text = f'记录没有保存成功（{e}），正在重试：请检查磁盘空间和目录权限 {self.recorder.dir}'
+            if not self.context.ok():
+                print(f'[explorer] {text}', flush=True)
+                return False
+            self.get_logger().error(text)
+            self.set_text(text)
+            return False
+        self.saved, self.result = True, r
         line = f"已保存：按压 {r['actual_presses']} 次，无效 {r['invalid_presses']} 次，小车 {r['car_steps']} 步"
         if r['outcome'] == 'aborted':
             line += '（未完成，记为 aborted）'
@@ -161,9 +173,10 @@ class ExplorerNode(Node):
                 f"，得分 {r['score']:.1f}（用时 {r['actual_time']:.1f} s，理想 {r['optimal_time']:.1f} s）")
         if not self.context.ok():  # Ctrl+C 之后 ROS 已关闭，只能直接打印
             print(f'[explorer] {line}', flush=True)
-            return
+            return True
         self.get_logger().info(line)
         self.set_text(f'{self.session.advice_text()} | {line}')
+        return True
 
     def on_reset(self, _, response):
         if self.session is None:
@@ -173,7 +186,9 @@ class ExplorerNode(Node):
             response.success = False
             response.message = '机械臂保护停止还没有解除：人工检查、在 Desk 里解除、重新启动从端程序之后再开局'
             return response
-        self.finish()
+        if not self.finish():
+            response.success, response.message = False, '上一局的记录还没有保存成功，先检查磁盘空间和目录权限'
+            return response
         if self.use_vision and self.vision_cells:
             self.start, self.goal = self.vision_cells
         self.begin()
@@ -227,7 +242,11 @@ class ExplorerNode(Node):
     def watch(self):
         """定时检查，不依赖任何一路数据到达：计时、超时，以及数据中断时的暂停。"""
         s, now = self.session, time.monotonic()
-        if s is None or s.finished:
+        if s is None:
+            return
+        if s.finished:
+            if not self.saved and now >= self.retry_at:
+                self.finish()
             return
         names = self.missing(now)
         if names:

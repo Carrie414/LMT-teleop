@@ -104,6 +104,7 @@ MEASURE_STOPS = {Stop.DEPTH_REVERSED: '力增加但探头反向移动，请检�
 PAUSE_STOPS = {*ABORT_STOPS, *FAULT_STOPS, Stop.BAD_DATA}   # 从端确认恢复正常后才允许再按
 HOLD_REASONS = {AssistState.HOLD_COMM: '主端通信中断', AssistState.HOLD_SENSOR: '力或位置数据失效'}
 MIN_STREAM_SAMPLES = 5   # 旧方法：少于这么多个采样点不给结论
+DATA_GAP = 0.3   # 显示端超过这么久没有收到从端数据就算中断 (s)
 MIN_LEVEL_FORCE = 0.3   # 相邻两级力差小于它，刚度没有意义 (N)；与 press_assist.hpp 的 kMinLevelForce 一致
 
 
@@ -241,6 +242,10 @@ class AssistTracker:
 
     显示端可能断线：按的是哪一格，只认亲眼看到的接触位置。断线期间开始的按压不知道位置，结果作废；
     断线期间整次错过的按压计入 lost，由调用者记为无效。
+
+    调用者发现数据中断时调用 gap()；相邻两帧相隔超过 DATA_GAP（例如程序自己卡住）也按中断处理。
+    中断后第一帧就出现的新编号，说明按压是在中断期间开始的：即使还在加力也没有亲眼看到接触，一律作废。
+    局限：协议里没有从端的启动编号。中断期间从端重启、又恰好按到相同编号时，只能靠“级数变少”认出来。
     """
 
     def __init__(self, params):
@@ -250,6 +255,11 @@ class AssistTracker:
         self._id = self._done = None
         self._lifted = True
         self._slip = self._t = 0.0
+        self._gap, self._last, self._levels = False, None, 0
+
+    def gap(self):
+        """数据中断了：下一帧若是新编号的按压，不能采信。"""
+        self._gap = True
 
     @property
     def began(self):
@@ -259,16 +269,22 @@ class AssistTracker:
     def update(self, t, x, y, p):
         """返回 (是否刚测完、该抬手了, PressResult 或 None)。"""
         self.lost = 0
+        gap = self._gap or (self._last is not None and t - self._last > DATA_GAP)
+        self._gap, self._last = False, t
         if self._id is None:         # 第一帧：之前的按压不算
             self._id = self._done = p.press_id
         if p.press_id < self._id or p.done_id < self._done:   # 编号变小：从端重启过，重新从 0 计
             self.lost = int(self._done != self._id)
             self._id = self._done = 0
+        elif gap and p.press_id == self._id != self._done and len(p.levels) < self._levels:
+            self.lost = 1            # 编号相同但级数变少：从端重启后的另一次按压
+            self._id = self._done = p.press_id - 1
         if p.press_id != self._id:
             self.lost += p.press_id - self._id - 1 + (self._done != self._id)
             self._id, self._done, self._lifted = p.press_id, p.press_id - 1, False
-            seen = p.state in (AssistState.SETTLE, AssistState.LOAD)   # 这期间水平位置冻结
+            seen = not gap and p.state in (AssistState.SETTLE, AssistState.LOAD)   # 这期间水平位置冻结
             self.origin, self._slip, self._t = (x, y) if seen else None, 0.0, t
+        self._levels = len(p.levels)
         if self._done == self._id:
             return False, None
         lift = False

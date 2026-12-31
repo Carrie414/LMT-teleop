@@ -22,7 +22,7 @@ from pathlib import Path
 from .autopilot import Autopilot
 from .geometry import BoardFrame
 from .maps import make_board
-from .press import AssistState, AssistTracker, PressDetector, PressParams
+from .press import DATA_GAP, AssistState, AssistTracker, PressDetector, PressParams
 from .provenance import file_sha256
 from .protocol import pack_command, parse_monitor, parse_state
 from .recorder import Recorder
@@ -32,7 +32,6 @@ from .view import CurveBuffer, snapshot
 
 ORIGIN, YAW, CELL = (0.5, 0.0, 0.40), -90.0, 0.04   # 与 mock_follower 的 board_* 默认值一致
 SIM_C0 = 0.05
-SILENT = 0.3   # 超过这么久没有监视包就算中断 (s)，与 explorer_node 相同
 NO_ROUTES = RouteStats(0, 0, 0, 0)   # 批量采集不规划路线
 REALISTIC = ['--stiffness=200', '--damping=30', '--max_target_speed=0.1', '--sim_noise_mm=0.05', '--sim_noise_n=0.1',
              '--sim_bias_n=0.3', f'--sim_c0={SIM_C0}', f'--assist_c0={SIM_C0}']
@@ -105,7 +104,7 @@ class Link:
                 print('从端数据已恢复，继续')
             if silence > 30:
                 raise RuntimeError('30 秒没有收到 mock_follower 的监视包')
-            if silence > SILENT:
+            if silence > DATA_GAP:
                 yield None
             if self.pilot:
                 for data in self._drain(self.state_sock):
