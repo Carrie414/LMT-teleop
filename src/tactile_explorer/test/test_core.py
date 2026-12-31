@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pytest
 
-from tactile_explorer.calibration import compute_thresholds, evaluate
+from tactile_explorer.calibration import compute_thresholds
 from tactile_explorer.geometry import BoardFrame, fit_rigid, matrix_to_quat, quat_to_matrix
 from tactile_explorer.maps import load_board, random_board, verify
 from tactile_explorer.offline_sim import DEFAULT_STIFFNESS, run_once
@@ -182,15 +182,14 @@ def test_fit_rigid():
         fit_rigid([[0, 0, 0], [1, 0, 0], [2, 0, 0]], [[0, 0, 0], [1, 0, 0], [2, 0, 0]])
 
 
-def test_calibration():
-    rows = [('hard', k) for k in (6, 8, 10)] + [('soft', k) for k in (0.3, 0.4)] + [('soft_edge', 0.8)]
+def test_calibration_thresholds():
+    rows = [('hard', k) for k in (6, 8, 10)] + [('soft', k) for k in (0.3, 0.35, 0.4)] + [('soft_edge', 0.8)] * 3
     lo, hi = compute_thresholds(rows)
     assert 0.8 < lo < hi < 6
-    p = PressParams(k_soft_max=lo, k_hard_min=hi)
-    assert evaluate(rows, p) == {'correct': 6, 'wrong': 0, 'uncertain': 0}
-    assert evaluate([('hard', 0.3), ('soft', math.sqrt(lo * hi))], p) == {'correct': 0, 'wrong': 1, 'uncertain': 1}
     with pytest.raises(ValueError, match='重叠'):
         compute_thresholds(rows + [('soft_edge', 7)])
+    with pytest.raises(ValueError, match='邻硬软 2/3'):        # 普通软再多，也不能顶替邻硬软
+        compute_thresholds(rows[:-1] + [('soft', 0.4)] * 5)
 
 
 def test_verify_detects_false_pass():

@@ -18,7 +18,7 @@ import statistics
 import zlib
 from pathlib import Path
 
-from .calibration import compute_thresholds, read_c0, read_presses
+from .calibration import STEEL, compute_thresholds, fit_c0, read_labeled, stiffness_rows
 from .maps import MAPS, load_board, random_board, verify
 from .planner import Action, Cell, FINISHED, POLICIES, Planner
 from .press import PressParams, classify
@@ -161,8 +161,11 @@ def print_summary(title, rows):
 
 
 def model_from_calibration(path):
-    c0 = read_c0(path) or 0.0
-    rows = read_presses(path, c0)
+    presses = read_labeled(path)
+    steel = any(p.label == STEEL for p in presses)
+    if not steel:
+        print('注意：没有钢块数据，按 c0 = 0 处理；离线仿真可以，不能据此设置真机')
+    rows = stiffness_rows(presses, fit_c0(presses) if steel else 0.0)
     soft_max, hard_min = compute_thresholds(rows)
     model = {}
     for label in DEFAULT_STIFFNESS:

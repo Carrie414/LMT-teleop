@@ -1,73 +1,158 @@
-"""标定：由已知软硬的按压数据确定系统柔度 c0 和分类阈值，并统计盲测结果。
+"""标定与盲测。
 
-CSV 直接用记录目录里的 presses.csv，填好 label 列：
-  steel（厚钢块，用来求 c0）/ hard / soft / soft_edge（紧邻硬块的软区，按软处理）
-有 compliance 列（逐级加力）时，刚度用新的 c0 重新计算；否则用 stiffness 或 effective_stiffness 列。
+两件事分开做，数据也必须分开：
+  * 阈值拟合：厚钢块求系统柔度 c0，硬、软、邻硬软三类各至少 3 次，拟合 k_soft_max 和 k_hard_min
+  * 实际系统盲测：配置冻结之后，用另外采的核对集（三类各至少 2 次），按在线判定的完整规则重放每一次按压
+    （逐级数据、停止原因、滑动），不能只拿一个刚度数值去比阈值
+
+CSV 直接用记录目录里的 presses.csv 的副本，填好 label 列：
+  steel（厚钢块）/ hard / soft / soft_edge（紧邻硬块的软区，按软处理）
+逐级数据取自同目录的 levels.csv，按 run_id + index 关联；合并多局时把两个表都合并。
 """
 import csv
+import hashlib
 import math
 import statistics
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
 
 from .planner import Cell
-from .press import PressParams, classify
+from .press import PressParams, Stop, judge_levels
 
 LABELS = ('hard', 'soft', 'soft_edge')
 STEEL = 'steel'
+FIT_MIN = {'steel': 3, 'hard': 3, 'soft': 3, 'soft_edge': 3}
+CHECK_MIN = {'hard': 2, 'soft': 2, 'soft_edge': 2}
 MIN_COMPLIANCE = -PressParams.depth_tol / 2   # 末段力差约 2 N；比它更负就不是读数误差 (mm/N)
+VERDICTS = ('硬', '软', '不确定', '无效')
+NAMES = {'steel': '钢块', 'hard': '硬', 'soft': '软', 'soft_edge': '邻硬软'}
 
 
-def _rows(path):
+@dataclass
+class Press:
+    key: tuple          # (run_id, index)
+    line: int
+    label: str
+    row: dict
+    levels: tuple       # ((力, 深度), ...)；旧方法（stream）没有
+
+    @property
+    def usable(self):
+        """测量有效，可以用来拟合。"""
+        return self.row['quality'] in ('ok', 'uncertain') and self.row.get('counted', '1') != '0'
+
+    @property
+    def staged(self):
+        """逐级加力的记录，可以重放；旧方法没有停止原因。"""
+        return self.row['stop'] != 'NONE'
+
+    def number(self, key):
+        text = self.row.get(key)
+        return float(text) if text else 0.0
+
+    def replay(self, params):
+        """用给定配置按在线规则重新判定。"""
+        return judge_levels(self.levels, Stop[self.row['stop']], params, (self.number('end_force'), self.number('end_depth')),
+                            self.number('peak_force'), 0, self.number('slip'), self.number('duration'))
+
+
+def verdict_of(quality, reason):
+    """记录当时的在线判定，归为四类之一。"""
+    if quality in ('invalid', 'fault'):
+        return '无效'
+    return next((w for w in ('硬', '软') if reason.startswith(w)), '不确定')
+
+
+def category(result):
+    return verdict_of(result.quality.value, result.reason)
+
+
+def read_labeled(path, levels_path=None):
+    """读取带标签的按压表。缺标签、编号重复、逐级数据对不上都报错，不跳过。"""
+    path = Path(path)
+    levels_path = Path(levels_path) if levels_path else path.with_name('levels.csv')
+    levels = {}
+    if levels_path.is_file():
+        with open(levels_path, encoding='utf-8-sig', newline='') as f:
+            for r in csv.DictReader(f):
+                levels.setdefault((r['run_id'], r['press']), []).append((int(r['level']), float(r['force']), float(r['depth'])))
+    out, keys = [], set()
     with open(path, encoding='utf-8-sig', newline='') as f:
-        for line, row in enumerate(csv.DictReader(f), start=2):
-            label = (row.get('label') or '').strip()
-            if label not in LABELS + (STEEL,):
-                raise ValueError(f'{path} 第 {line} 行：label 必须是 {LABELS + (STEEL,)}，现在是 {label!r}')
-            if (row.get('quality') or '').strip() in ('invalid', 'fault'):
-                continue  # 无效按压不参与标定
-            yield line, label, {k: (v or '').strip() for k, v in row.items() if k}
+        reader = csv.DictReader(f)
+        lost = {'label', 'run_id', 'index', 'quality', 'reason', 'stop'} - set(reader.fieldnames or ())
+        if lost:
+            raise ValueError(f'{path} 缺少列：{"、".join(sorted(lost))}。请直接用记录目录里的 presses.csv 填 label')
+        for line, row in enumerate(reader, start=2):
+            row = {k: (v or '').strip() for k, v in row.items() if k}
+            label, key = row['label'], (row['run_id'], row['index'])
+            if label not in (*LABELS, STEEL):
+                raise ValueError(f'{path} 第 {line} 行：label 必须是 {(*LABELS, STEEL)}，现在是 {label!r}')
+            if key in keys:
+                raise ValueError(f'{path} 第 {line} 行：{key[0]} 第 {key[1]} 次按压重复，每条记录只能用一次')
+            keys.add(key)
+            points = sorted(levels.get(key, ()))
+            if [n for n, *_ in points] != list(range(len(points))):
+                raise ValueError(f'{path} 第 {line} 行：levels.csv 里的级数不连续或重复')
+            press = Press(key, line, label, row, tuple((a, b) for _, a, b in points))
+            if press.staged and press.usable and not press.levels:
+                raise ValueError(f'{path} 第 {line} 行：{levels_path} 里没有这次按压的逐级数据')
+            out.append(press)
+    return out
 
 
-def read_c0(path):
-    """厚钢块上测得的总柔度中位数 (mm/N)；没有 steel 数据时返回 None。"""
-    values = [float(row['compliance']) for _, label, row in _rows(path) if label == STEEL and row.get('compliance')]
-    if not values:
-        return None
-    if len(values) < 3:
-        raise ValueError('厚钢块至少需要 3 次有效按压')
+def _require(presses, minimum, what):
+    have = Counter(p.label for p in presses if p.usable)
+    short = [f'{NAMES[k]} {have[k]}/{n}' for k, n in minimum.items() if have[k] < n]
+    if short:
+        raise ValueError(f'{what}有效次数不够：{"，".join(short)}')
+
+
+def fit_c0(presses):
+    """厚钢块上测得的总柔度中位数 (mm/N)。"""
+    _require(presses, {STEEL: FIT_MIN[STEEL]}, '')
+    values = []
+    for p in presses:
+        if p.label == STEEL and p.usable:
+            if not p.row.get('compliance'):
+                raise ValueError(f'第 {p.line} 行：钢块记录没有 compliance（只有逐级加力的数据能求 c0）')
+            values.append(p.number('compliance'))
     c0 = statistics.median(values)
     if not c0 >= MIN_COMPLIANCE:
         raise ValueError(f'厚钢块的柔度为 {c0:.3f} mm/N，明显为负：请检查位移测量和坐标方向')
     return max(0.0, c0)
 
 
-def read_presses(path, c0=0.0, k_max=PressParams.k_max):
-    rows = []
-    for line, label, row in _rows(path):
-        if label == STEEL:
+def stiffness_rows(presses, c0, k_max=PressParams.k_max):
+    """拟合用的 [(标签, 扣除 c0 后的刚度)]。"""
+    out = []
+    for p in presses:
+        if p.label == STEEL or not p.usable:
             continue
-        if row.get('compliance'):
-            own = float(row['compliance']) - c0
+        if p.row.get('compliance'):
+            own = p.number('compliance') - c0
             if not own >= MIN_COMPLIANCE:
-                raise ValueError(f'{path} 第 {line} 行：扣除 c0 后柔度为 {own:.3f} mm/N，明显为负：'
-                                 '请检查 c0 和坐标方向')
-            rows.append((label, k_max if own * k_max < 1 else 1 / own))
+                raise ValueError(f'第 {p.line} 行：扣除 c0 后柔度为 {own:.3f} mm/N，明显为负：请检查 c0 和坐标方向')
+            out.append((p.label, k_max if own * k_max < 1 else 1 / own))
             continue
-        text = row.get('stiffness') or row.get('effective_stiffness')
-        if not text:
-            raise ValueError(f'{path} 第 {line} 行：没有刚度数据')
-        rows.append((label, float(text)))
-    return rows
+        k = p.number('stiffness') or p.number('effective_stiffness')
+        if not (math.isfinite(k) and k > 0):
+            raise ValueError(f'第 {p.line} 行：没有可用的刚度数据，不能用来拟合')
+        out.append((p.label, k))
+    return out
 
 
 def compute_thresholds(rows, band=0.3):
     """软硬两类在对数刚度上分开时，把间隙中间的 band 比例留作“不确定”区。
 
-    返回 (k_soft_max, k_hard_min)。两类重叠时抛出异常，不强行给阈值。
+    返回 (k_soft_max, k_hard_min)。两类重叠时抛出异常，不强行给阈值。三类各至少 3 次，普通软和邻硬软分开计数。
     """
+    have = Counter(label for label, _ in rows)
+    short = [f'{NAMES[k]} {have[k]}/{FIT_MIN[k]}' for k in LABELS if have[k] < FIT_MIN[k]]
+    if short:
+        raise ValueError(f'有效次数不够：{"，".join(short)}')
     hard = [k for label, k in rows if label == 'hard']
     soft = [k for label, k in rows if label != 'hard']
-    if len(hard) < 3 or len(soft) < 3:
-        raise ValueError('硬、软两类各至少需要 3 次有效按压')
     if min(soft) <= 0:
         raise ValueError('刚度必须 > 0，请检查力的符号和单位')
     lo, hi = math.log(max(soft)), math.log(min(hard))
@@ -78,13 +163,75 @@ def compute_thresholds(rows, band=0.3):
     return math.exp(mid - half), math.exp(mid + half)
 
 
-def evaluate(rows, params: PressParams):
-    """盲测统计：正确 / 错误 / 不确定次数。"""
-    counts = {'correct': 0, 'wrong': 0, 'uncertain': 0}
-    for label, k in rows:
-        verdict = classify(k, params)
-        if verdict is Cell.UNKNOWN:
-            counts['uncertain'] += 1
+@dataclass
+class Report:
+    """一组带标签数据按冻结配置重放的结果。钢块不参与。"""
+    matrix: dict        # 标签 -> Counter(判定)，含无效；每行合计就是原始分母
+    changed: list       # (Press, 原判定, 重放判定)
+    unreplayable: int   # 旧方法的记录，只能用原判定
+    false_pass: list    # 软或邻硬软判成硬
+    false_block: list   # 硬判成软
+
+    @property
+    def total(self):
+        return sum(sum(c.values()) for c in self.matrix.values())
+
+    def correct(self, label):
+        return self.matrix[label]['硬' if label == 'hard' else '软']
+
+
+def evaluate(presses, params):
+    """实际系统盲测：每次按压按在线规则重放。无效和不确定单列，都留在分母里。"""
+    r = Report({k: Counter() for k in LABELS}, [], 0, [], [])
+    for p in presses:
+        if p.label == STEEL:
+            continue
+        old = new = verdict_of(p.row['quality'], p.row['reason'])
+        if p.row.get('counted') == '0':
+            old = new = '无效'                  # 断线：没看到按的是哪里
+        elif p.staged:
+            new = category(p.replay(params))
         else:
-            counts['correct' if (verdict is Cell.HARD) == (label == 'hard') else 'wrong'] += 1
-    return counts
+            r.unreplayable += p.usable
+        if new != old:
+            r.changed.append((p, old, new))
+        r.matrix[p.label][new] += 1
+        if p.label != 'hard' and new == '硬':
+            r.false_pass.append(p)
+        if p.label == 'hard' and new == '软':
+            r.false_block.append(p)
+    return r
+
+
+def release_problems(report, presses, params, record):
+    """核对集能否支持真机放行：返回不满足的条件。record：标定时写的 *.calib.json，没有则为 None。"""
+    out = []
+    for k, n in CHECK_MIN.items():
+        if report.correct(k) < n:
+            out.append(f'{NAMES[k]}判断正确 {report.correct(k)} 次，至少要 {n} 次')
+    if report.false_pass:
+        out.append(f'软格误判为硬 {len(report.false_pass)} 次：停止整图，先查压点偏移、材料和单位')
+    if report.false_block:
+        out.append(f'硬格误判为软 {len(report.false_block)} 次')
+    if report.changed:
+        out.append(f'{len(report.changed)} 次在线判定与冻结配置的重放不同：采核对集时用的不是这份配置')
+    if report.unreplayable:
+        out.append(f'{report.unreplayable} 次是旧方法的记录，没有逐级数据，不能重放')
+    if record is None:
+        return [*out, '没有标定记录（*.calib.json），不能证明核对集与拟合数据相互独立']
+    if not record['releasable']:
+        out.append('这份配置标定时没有钢块数据，只能用于仿真')
+    if record['params'] != {k: getattr(params, k) for k in record['params']}:
+        out.append('配置在标定之后改过，与标定记录不符')
+    used = {tuple(k) for k in record['presses']}
+    again = [p for p in presses if p.key in used]
+    if again:
+        out.append(f'{len(again)} 次按压在标定时已经用过，核对集必须另采')
+    return out
+
+
+def calibration_record(presses, params, releasable, source):
+    """随阈值一起保存：用了哪些按压、能否用于真机。盲测时用来核对独立性。"""
+    return {'params': params, 'releasable': releasable, 'presses': [list(p.key) for p in presses],
+            'counts': dict(Counter(p.label for p in presses if p.usable)),
+            'source': str(source), 'source_sha256': hashlib.sha256(Path(source).read_bytes()).hexdigest()}

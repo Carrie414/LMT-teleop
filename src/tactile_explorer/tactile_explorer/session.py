@@ -100,10 +100,7 @@ class Session:
 
     def cell_at(self, x, y):
         """板坐标 (mm，原点在板中心，x 向右，y 向上) -> 格子；板外返回 None。"""
-        half = N * self.cell_size / 2
-        if not (-half <= x < half and -half < y <= half):
-            return None
-        return int((half - y) // self.cell_size), int((x + half) // self.cell_size)
+        return cell_at(x, y, self.cell_size)
 
     def cell_center(self, cell):
         return ((cell[1] - (N - 1) / 2) * self.cell_size, ((N - 1) / 2 - cell[0]) * self.cell_size)
@@ -406,6 +403,13 @@ class Session:
 
 
 WORDS = {Cell.HARD: '硬', Cell.SOFT: '软', Cell.PENDING: '待确认'}
+
+
+def cell_at(x, y, size):
+    half = N * size / 2
+    if not (-half <= x < half and -half < y <= half):
+        return None
+    return int((half - y) // size), int((x + half) // size)
 
 
 def fmt(cell):

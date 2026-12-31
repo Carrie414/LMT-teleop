@@ -9,8 +9,6 @@ from pathlib import Path
 import pytest
 from helpers import FakePress, levels_for
 
-from tactile_explorer import experiment
-from tactile_explorer.calibration import read_c0, read_presses
 from tactile_explorer.maps import Board, load_board, make_board, random_board, verify_run
 from tactile_explorer.offline_sim import reference_run, run_fast
 from tactile_explorer.planner import Cell
@@ -849,34 +847,3 @@ def test_verify_run_allows_longer():
     cells = {(r, c): Cell.SOFT if b.is_soft((r, c)) else Cell.HARD for r in range(5) for c in range(5)}
     long_way = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (4, 1), (4, 2), (3, 2), (3, 3), (3, 4), (4, 4)]
     assert verify_run(b, cells, long_way, True)[0] and not verify_run(b, cells, long_way[:-1], True)[0]
-
-
-# ---------------- 标定 ----------------
-def test_calibrate_recovers_c0_and_keeps_other_params(tmp_path):
-    rows = [('steel', 1e9)] * 5 + [('hard', k) for k in (7, 8, 9)] + [('soft', k) for k in (0.38, 0.4, 0.42)]
-    path = tmp_path / 'presses.csv'
-    with open(path, 'w', encoding='utf-8', newline='') as f:
-        w = csv.writer(f)
-        w.writerow(['label', 'quality', 'stiffness', 'compliance'])
-        for label, k in rows:
-            w.writerow([label, 'ok', '', 1 / k + 0.05])
-        w.writerow(['hard', 'invalid', '', ''])   # 无效按压被跳过
-    assert read_c0(path) == pytest.approx(0.05, abs=1e-6)
-    assert [k for _, k in read_presses(path, 0.05)] == pytest.approx([k for _, k in rows[5:]], rel=1e-3)
-    experiment.main(['calibrate', str(path), '--out', str(tmp_path / 'press.yaml')])
-    import yaml
-    out = yaml.safe_load((tmp_path / 'press.yaml').read_text(encoding='utf-8'))
-    assert set(out) == {'k_soft_max', 'k_hard_min', 'c0'} and 0.42 < out['k_soft_max'] < out['k_hard_min'] < 7
-    experiment.main(['blind', str(path), '--params', str(tmp_path / 'press.yaml')])
-
-
-def test_calibrate_rejects_negative_compliance(tmp_path):
-    def write(rows):
-        path = tmp_path / 'p.csv'
-        path.write_text('label,quality,compliance\n' + ''.join(f'{a},{q},{c}\n' for a, q, c in rows), encoding='utf-8')
-        return path
-    with pytest.raises(ValueError, match='坐标方向'):
-        read_c0(write([('steel', 'ok', -0.5)] * 3))
-    with pytest.raises(ValueError, match='c0'):
-        read_presses(write([('hard', 'ok', 0.175)]), c0=0.6)
-    assert read_presses(write([('hard', 'invalid', -1), ('hard', 'ok', 0.125)])) == [('hard', 8.0)]

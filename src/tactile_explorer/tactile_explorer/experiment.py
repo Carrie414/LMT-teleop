@@ -2,29 +2,60 @@
 
   python3 -m tactile_explorer.experiment calibrate calib.csv --out press.yaml
   python3 -m tactile_explorer.experiment blind blind.csv --params press.yaml
-  python3 -m tactile_explorer.experiment summary logs/explore
+  python3 -m tactile_explorer.experiment summary logs/explore --roster 名单.csv
+
+calibrate 和 blind 的逐级数据默认取自 CSV 同目录的 levels.csv，也可以用 --levels 指定。
+blind 不满足放行条件、summary 的名单有缺失时，退出码为 1。
 """
 import argparse
 import json
 import statistics
+import sys
 from pathlib import Path
 
 import yaml
 
-from .calibration import compute_thresholds, evaluate, read_c0, read_presses
-from .scoring import SCORING_VERSION
+from .calibration import (LABELS, NAMES, STEEL, VERDICTS, calibration_record, compute_thresholds, evaluate, fit_c0, read_labeled,
+                          release_problems, stiffness_rows)
+from .check_run import find_runs
 from .press import PressParams
+from .roster import match, read_roster
+from .scoring import SCORING_VERSION
+
+
+# ---------------- 汇总 ----------------
+STATUS = {'verified': '核验成功', 'rejected': '核验失败', 'unverified': '无法核验', 'failed': '未到达', 'missing': '没有结果'}
+
+
+def status_of(r):
+    """到达终点不等于成功：还要用真实布局核验走过的每一格。"""
+    if r is None:
+        return 'missing'
+    if r.get('outcome') != 'done':
+        return 'failed'
+    if 'correct' not in r:
+        return 'unverified'
+    return 'verified' if r['correct'] is True else 'rejected'
 
 
 def summary(root):
-    results = []
-    for f in sorted(Path(root).glob('**/result.json')):
-        results.append({**json.loads(f.read_text(encoding='utf-8')), 'dir': f.parent.name})
-    return results
+    """[(目录名, result.json 的内容；缺失或损坏时为 None)]。"""
+    out = []
+    for folder in find_runs(root):
+        try:
+            r = json.loads((folder / 'result.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            r = None
+        out.append((folder.name, r if isinstance(r, dict) else None))
+    return out
 
 
 def seconds(r):
     return r.get('actual_time', r.get('duration_s'))
+
+
+def presses_of(r):
+    return r.get('actual_presses', r.get('total_presses'))
 
 
 def score_of(r):
@@ -36,52 +67,153 @@ def _text(v):
     return '-' if v is None else f'{v:.1f}'
 
 
+def _stats(values, unit):
+    if not values:
+        return '无'
+    return (f'平均 {statistics.mean(values):.1f}，中位数 {statistics.median(values):.1f}，'
+            f'范围 {min(values):.1f}–{max(values):.1f}{unit}（n = {len(values)}）')
+
+
+def print_summary(rows, roster=None):
+    """打印汇总，返回问题列表。roster：read_roster 的结果；给出时只统计其中的 formal。"""
+    problems, counts = [], {}
+    names = [n for n, _ in rows]
+    for n in sorted(set(names)):
+        if names.count(n) > 1:
+            problems.append(f'{n} 出现 {names.count(n)} 次，只算第一份')
+    results = {}
+    for n, r in rows:
+        results.setdefault(n, r)
+    kinds = {}
+    if roster:
+        found, more, _ = match(roster, results)
+        problems += more
+        kinds = {found[w]: k for w, k in roster.items() if found[w]}
+    print('记录  类别  地图  结果  核验  按压  无效  弹跳  小车步数  误通行  用时(s)  总分')
+    for n, r in results.items():
+        kind = kinds.get(n, '名单外' if roster else '-')
+        if r is None:
+            print(n, kind, '没有 result.json 或内容损坏')
+            continue
+        print(n, kind, r.get('board', '-'), r.get('outcome'), STATUS[status_of(r)], presses_of(r), r.get('invalid_presses', '-'),
+              r.get('bounces', '-'), r.get('car_steps', r.get('moves', '-')), len(r.get('false_pass') or []),
+              _text(seconds(r)), _text(score_of(r)))
+
+    if roster:
+        chosen = [results.get(found[w]) if found[w] else None for w, k in roster.items() if k == 'formal']
+        print(f'\n正式首测 {len(chosen)} 局（名单里 kind = formal；失败和缺失都留在分母里）')
+    else:
+        chosen = list(results.values())
+        print(f'\n全部 {len(chosen)} 局。没有给名单：可能混有试录和补测，不能当作正式统计')
+    total = len(chosen)
+    for r in chosen:
+        counts[status_of(r)] = counts.get(status_of(r), 0) + 1
+    reached = sum(counts.get(k, 0) for k in ('verified', 'rejected', 'unverified'))
+    print(f'到达终点 {reached}/{total}：' + '，'.join(f'{STATUS[k]} {counts.get(k, 0)}/{total}'
+                                                for k in ('verified', 'rejected', 'unverified')))
+    print(f"未到达 {counts.get('failed', 0)}/{total}，没有结果 {counts.get('missing', 0)}/{total}")
+    good = [r for r in chosen if status_of(r) == 'verified']
+    scores = [score_of(r) for r in good if score_of(r) is not None]
+    print('以下只统计核验成功的局：')
+    print(f'  用时 {_stats([seconds(r) for r in good], " s")}')
+    print(f'  按压 {_stats([presses_of(r) for r in good], " 次")}')
+    print(f'  得分 {_stats(scores, "")}' + (f'；另有 {len(good) - len(scores)} 局的计分版本不同，未计入'
+                                          if len(scores) < len(good) else ''))
+    for line in problems:
+        print(f'✗ {line}')
+    return problems
+
+
+# ---------------- 标定与盲测 ----------------
+def _record_path(params):
+    return Path(params).with_suffix('.calib.json')
+
+
+def print_report(r):
+    print('真值      ' + '  '.join(f'{v:>4}' for v in VERDICTS) + '    合计')
+    for k in LABELS:
+        row = r.matrix[k]
+        print(f'{NAMES[k]:<8}' + '  '.join(f'{row[v]:>5}' for v in VERDICTS) + f'  {sum(row.values()):>5}')
+    wrong = len(r.false_pass) + len(r.false_block)
+    unsure, invalid = (sum(c[v] for c in r.matrix.values()) for v in ('不确定', '无效'))
+    print(f'共 {r.total} 次：正确 {r.total - wrong - unsure - invalid}，错误 {wrong}，不确定 {unsure}，无效 {invalid}')
+    for p in r.false_pass:
+        print(f'✗ 误放行：{p.key[0]} 第 {p.key[1]} 次按压，{NAMES[p.label]}格判成硬')
+    for p, old, new in r.changed:
+        print(f'· 判定不同：{p.key[0]} 第 {p.key[1]} 次按压，在线 {old}（{p.row["reason"]}），重放 {new}')
+
+
+def calibrate(a):
+    presses = read_labeled(a.csv, a.levels)
+    steel = [p for p in presses if p.label == STEEL and p.usable]
+    if steel or not a.simulation:
+        c0 = fit_c0(presses)                 # 钢块不足 3 次就停，不会默认 c0 = 0
+    else:
+        c0 = 0.0
+    soft_max, hard_min = compute_thresholds(stiffness_rows(presses, c0))
+    found = dict(k_soft_max=round(soft_max, 4), k_hard_min=round(hard_min, 4), c0=round(c0, 5))
+    params = PressParams.from_dict(found)    # 检查取值
+    check = evaluate(presses, params)        # 拟合值与在线判定的规则不完全相同，用同一批数据核对一遍
+    if check.false_pass or check.false_block:
+        print_report(check)
+        raise ValueError('用新阈值按在线规则重放标定数据就有误判，不输出配置')
+    releasable = not a.simulation
+    head = '' if releasable else '# 仅供仿真：没有经过钢块标定，不能用于真机\n'
+    # 只写标定得到的三个值，不覆盖接触阈值等其他参数
+    Path(a.out).write_text(head + yaml.safe_dump(found, sort_keys=False), encoding='utf-8')
+    _record_path(a.out).write_text(json.dumps(calibration_record(presses, found, releasable, a.csv), ensure_ascii=False,
+                                              indent=2), encoding='utf-8')
+    print(f'软 <= {soft_max:.3f} N/mm，硬 >= {hard_min:.3f} N/mm，之间为不确定；c0 = {c0:.4f} mm/N')
+    print(f'已写入 {a.out} 和 {_record_path(a.out)}：把前者的三行合并到 explorer_*.yaml 的 press 部分')
+    print(f'从端也要用同样的值：--assist_k_hard={found["k_hard_min"]} --assist_c0={found["c0"]}')
+    print('用这份配置重放标定数据（不是盲测成绩）：')
+    print_report(check)
+    if not releasable:
+        print('注意：--simulation，这份配置不能用于真机')
+    return 0
+
+
+def blind(a):
+    params = PressParams.from_dict(yaml.safe_load(Path(a.params).read_text(encoding='utf-8')))
+    presses = read_labeled(a.csv, a.levels)
+    record = _record_path(a.params)
+    report = evaluate(presses, params)
+    print_report(report)
+    problems = release_problems(report, presses, params,
+                                json.loads(record.read_text(encoding='utf-8')) if record.is_file() else None)
+    for line in problems:
+        print(f'✗ {line}')
+    print('结论：' + ('不满足真机放行条件' if problems else '核对集满足放行条件（只是数据条件，仍需现场验收签字）'))
+    return 1 if problems else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
     c = sub.add_parser('calibrate', help='由标定数据计算阈值')
     c.add_argument('csv')
     c.add_argument('--out', default='press.yaml')
-    b = sub.add_parser('blind', help='统计盲测结果')
+    c.add_argument('--simulation', action='store_true', help='仿真数据，允许没有钢块（c0 = 0）；结果不能用于真机')
+    b = sub.add_parser('blind', help='用冻结配置重放核对集')
     b.add_argument('csv')
     b.add_argument('--params', required=True)
+    for p in (c, b):
+        p.add_argument('--levels', help='默认是 CSV 同目录的 levels.csv')
     m = sub.add_parser('summary', help='汇总探索记录')
     m.add_argument('root')
+    m.add_argument('--roster', help='实验名单 CSV（run_id,kind），格式见 roster.py')
     a = ap.parse_args(argv)
-
-    if a.cmd == 'calibrate':
-        c0 = read_c0(a.csv)
-        if c0 is None:
-            print('注意：没有 steel（厚钢块）数据，c0 按 0 处理，硬格的刚度会偏低')
-        soft_max, hard_min = compute_thresholds(read_presses(a.csv, c0 or 0.0))
-        found = dict(k_soft_max=round(soft_max, 4), k_hard_min=round(hard_min, 4), c0=round(c0 or 0.0, 5))
-        PressParams.from_dict(found)  # 检查取值
-        # 只写标定得到的三个值，不覆盖接触阈值等其他参数
-        Path(a.out).write_text(yaml.safe_dump(found, sort_keys=False), encoding='utf-8')
-        print(f'软 <= {soft_max:.3f} N/mm，硬 >= {hard_min:.3f} N/mm，之间为不确定；c0 = {c0 or 0.0:.4f} mm/N')
-        print(f'已写入 {a.out}：把这三行合并到 explorer_*.yaml 的 press 部分')
-        print(f'从端也要用同样的值：--assist_k_hard={found["k_hard_min"]} --assist_c0={found["c0"]}')
-    elif a.cmd == 'blind':
-        params = PressParams.from_dict(yaml.safe_load(Path(a.params).read_text(encoding='utf-8')))
-        r = evaluate(read_presses(a.csv, params.c0, params.k_max), params)
-        print(f"正确 {r['correct']}，错误 {r['wrong']}，不确定 {r['uncertain']}")
-    else:
+    if a.cmd == 'summary':
         rows = summary(a.root)
         if not rows:
-            raise SystemExit(f'{a.root} 下没有 result.json')
-        print('记录  地图  结果  安全到达  按压  无效  弹跳  小车步数  误通行  用时(s)  总分')
-        for r in rows:
-            print(r['dir'], r.get('board', '-'), r['outcome'], r.get('correct', '-'), r.get('actual_presses', r.get('total_presses')),
-                  r.get('invalid_presses', '-'), r.get('bounces', '-'), r.get('car_steps', r.get('moves', '-')),
-                  len(r.get('false_pass', [])), _text(seconds(r)), _text(score_of(r)))
-        done = [r for r in rows if r['outcome'] == 'done']
-        print(f'\n完成 {len(done)}/{len(rows)} 局', end='')
-        if done:
-            print(f"，平均按压 {statistics.mean(r.get('actual_presses', r.get('total_presses')) for r in done):.1f} 次，"
-                  f"平均用时 {statistics.mean(seconds(r) for r in done):.1f} s")
-        else:
-            print()
+            raise SystemExit(f'{a.root} 下没有游戏记录')
+        return 1 if print_summary(rows, read_roster(a.roster) if a.roster else None) else 0
+    try:
+        return calibrate(a) if a.cmd == 'calibrate' else blind(a)
+    except (KeyError, ValueError, OSError) as e:
+        print(f'✗ {e}', file=sys.stderr)
+        return 1
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
