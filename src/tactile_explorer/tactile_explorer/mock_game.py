@@ -23,6 +23,7 @@ from .autopilot import Autopilot
 from .geometry import BoardFrame
 from .maps import make_board
 from .press import AssistState, AssistTracker, PressDetector, PressParams
+from .provenance import file_sha256
 from .protocol import pack_command, parse_monitor, parse_state
 from .recorder import Recorder
 from .route_planner import RouteStats, RoutePlanner, Times
@@ -31,6 +32,7 @@ from .view import CurveBuffer, snapshot
 
 ORIGIN, YAW, CELL = (0.5, 0.0, 0.40), -90.0, 0.04   # 与 mock_follower 的 board_* 默认值一致
 SIM_C0 = 0.05
+SILENT = 0.3   # 超过这么久没有监视包就算中断 (s)，与 explorer_node 相同
 NO_ROUTES = RouteStats(0, 0, 0, 0)   # 批量采集不规划路线
 REALISTIC = ['--stiffness=200', '--damping=30', '--max_target_speed=0.1', '--sim_noise_mm=0.05', '--sim_noise_n=0.1',
              '--sim_bias_n=0.3', f'--sim_c0={SIM_C0}', f'--assist_c0={SIM_C0}']
@@ -79,7 +81,10 @@ class Link:
                 return
 
     def frames(self, goal_of):
-        """逐帧产出 (时间, x, y, 高度 mm, 法向力, PressTelemetry)。goal_of() 返回要按的格子或 None。"""
+        """逐帧产出 (时间, x, y, 高度 mm, 法向力, PressTelemetry)。goal_of() 返回要按的格子或 None。
+
+        从端数据中断期间产出 None，让调用者继续计时、停住小车。
+        """
         dt, tick, heard, quiet = 0.002, time.monotonic(), time.monotonic(), False
         while True:
             if self.process.poll() is not None:
@@ -100,6 +105,8 @@ class Link:
                 print('从端数据已恢复，继续')
             if silence > 30:
                 raise RuntimeError('30 秒没有收到 mock_follower 的监视包')
+            if silence > SILENT:
+                yield None
             if self.pilot:
                 for data in self._drain(self.state_sock):
                     parsed = parse_state(data)
@@ -132,10 +139,14 @@ class Link:
         self.close()
 
 
-def play(board, params, link, recorder, times=Times(), say=print, choose=None, window=None):
-    """玩一局，返回 (Session, 结果字典)。choose(session) 可以代替首选格，模拟玩家自己选格。window：WindowProcess。"""
+def play(board, params, link, recorder, times=Times(), say=print, choose=None, window=None, config=None):
+    """玩一局，返回 (Session, 结果字典)。choose(session) 可以代替首选格，模拟玩家自己选格。window：WindowProcess。
+
+    config：写进 run.json 的设置。从端程序中途退出时也先保存记录（结局 aborted），再抛出异常。
+    """
     session = Session(RoutePlanner(board.start, board.goal, times), PressDetector(params), CELL * 1e3,
                       hazard=board.is_soft)
+    recorder.begin(config or {}, board, session=session)
     choose = choose or (lambda s: s.target)
     say(f'>>> {session.advice_text()}')
     pick, curve, shown = {'n': -1, 'cell': None}, CurveBuffer(), 0.0
@@ -147,6 +158,12 @@ def play(board, params, link, recorder, times=Times(), say=print, choose=None, w
 
     try:
         for frame in link.frames(goal):
+            if frame is None:
+                session.interrupt(time.monotonic())
+                recorder.sync(session)
+                if session.finished:
+                    break
+                continue
             count = len(session.presses)
             messages = session.update(*frame)
             recorder.track(*frame[:5])
@@ -164,6 +181,9 @@ def play(board, params, link, recorder, times=Times(), say=print, choose=None, w
                 break
     except KeyboardInterrupt:
         say('已中断')
+    except RuntimeError:
+        recorder.finish(session, truth=board)
+        raise
     result = recorder.finish(session, truth=board)
     if window:
         window.send(snapshot(session, time.monotonic(), curve=curve, result=result))
@@ -185,7 +205,10 @@ def collect(board, params, link, recorder, reps, seed, say=print):
     order = [(r, c) for r in range(5) for c in range(5)] * reps
     random.Random(seed).shuffle(order)
     tracker, records = AssistTracker(params), []
-    for t, x, y, h, f, press in link.frames(lambda: order[len(records)] if len(records) < len(order) else None):
+    for frame in link.frames(lambda: order[len(records)] if len(records) < len(order) else None):
+        if frame is None:
+            continue
+        t, x, y, h, f, press = frame
         recorder.track(t, x, y, h, f)
         _, result = tracker.update(t, x, y, press)
         if result is None:
@@ -193,7 +216,7 @@ def collect(board, params, link, recorder, reps, seed, say=print):
         cell = order[len(records)]
         attempt = 1 + sum(r.cell == cell for r in records)
         records.append(PressRecord(len(records) + 1, t, cell, cell, True, attempt, result, result.verdict,
-                                   routes=NO_ROUTES))
+                                   routes=NO_ROUTES, t_start=tracker.began if tracker.origin else None))
         label = 'hard' if not board.is_soft(cell) else 'soft'
         recorder.press(records[-1], label)
         if len(records) % 25 == 0:
@@ -232,13 +255,18 @@ def main(argv=None):
     ap.add_argument('--follower')
     ap.add_argument('--port', type=int, default=50001, help='命令端口，状态和监视端口为 +1、+2')
     ap.add_argument('--log_dir', default='logs/explore')
+    ap.add_argument('--name', help='记录目录的前缀，例如 SIM_P01_S06_R01；后面自动加时间，不会重名')
     a = ap.parse_args(argv)
     board = make_board(a.map, a.seed, a.n_soft)
     params = PressParams(c0=SIM_C0 if a.realistic else 0.0)
     options = (REALISTIC if a.realistic else []) + extra
     auto = a.auto or a.command == 'collect'
-    recorder = Recorder(a.log_dir, a.command)
-    with Link(board, find_follower(a.follower), auto, a.port, options) as link:
+    recorder = Recorder(a.log_dir, a.name or a.command)
+    follower = find_follower(a.follower)
+    config = {'backend': 'mock_follower', 'command': a.command, 'operator': 'auto' if auto else 'human',
+              'map': a.map, 'seed': a.seed, 'n_soft': a.n_soft if a.map == 'random' else None, 'quarter_turns': 0,
+              'swap': False, 'realistic': a.realistic, 'follower_args': options, 'follower_sha256': file_sha256(follower)}
+    with Link(board, follower, auto, a.port, options) as link:
         if a.command == 'play':
             if not auto:
                 print('等待 leader_falcon（P-F 配置见 leader_stage3_pf.conf）……')
@@ -246,8 +274,9 @@ def main(argv=None):
             if a.window:
                 from .dashboard import WindowProcess   # 只有要窗口时才需要 matplotlib
                 window = WindowProcess()
-            play(board, params, link, recorder, window=window)
+            play(board, params, link, recorder, window=window, config=config)
         else:
+            recorder.begin({**config, 'reps': a.reps}, board, params)
             records = collect(board, params, link, recorder, a.reps, a.seed)
             report(board, records)
             (recorder.dir / 'collect.json').write_text(json.dumps(

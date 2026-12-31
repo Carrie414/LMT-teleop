@@ -43,7 +43,12 @@ LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 class ExplorerNode(Node):
     def __init__(self):
         super().__init__('explorer')
-        p = self.declare_parameter
+        self.config = {}             # 全部参数的实际取值，写进 run.json
+
+        def p(name, default):
+            v = self.declare_parameter(name, default)
+            self.config[name] = list(v.value) if isinstance(default, list) else v.value
+            return v
         self.frame_id = p('base_frame', 'base').value
         self.cell = float(p('cell_size', 0.04).value)
         self.use_vision = bool(p('use_vision', False).value)
@@ -115,6 +120,7 @@ class ExplorerNode(Node):
                                self.cell * 1e3, self.time_limit,
                                self.truth.is_soft if self.simulated and self.truth else None)
         self.recorder = Recorder(self.log_dir, self.name)
+        self.recorder.begin({'backend': 'ros2', **self.config}, self.truth, session=self.session)
         self.saved, self.result = False, None
         self.trail.clear()
         self.curve.clear()
@@ -225,6 +231,7 @@ class ExplorerNode(Node):
             return
         names = self.missing(now)
         if names:
+            self.recorder.sync(s)
             if self.missing_since is None:
                 self.missing_since = now
             if s.interrupt(now):

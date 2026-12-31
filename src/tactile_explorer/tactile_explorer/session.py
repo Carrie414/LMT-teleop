@@ -39,6 +39,7 @@ class PressRecord:
     decision: Cell      # 记录后该格的状态
     counted: bool = True  # 是否计入按压次数；显示端断线造成的作废按压不计
     routes: object = None  # 这次按压之后的 RouteStats
+    t_start: float = None  # 开始接触的时刻；显示端断线、没看到接触时为 None
 
 
 @dataclass
@@ -59,6 +60,7 @@ class Session:
     t_start: float = None
     t_end: float = None
     outcome: Outcome = Outcome.RUNNING
+    events: list = field(default_factory=list)   # (时刻, 名称, 说明)：开局、小车每一步、停车与恢复、结局。只供记录和核验
 
     def __post_init__(self):
         if self.time_limit is None:
@@ -70,7 +72,8 @@ class Session:
         self._conflicts = set()
         self._streak = 0
         self._retest = None
-        self._press_cell = None
+        self._press_cell = self._press_start = None
+        self._held = False
         self._tracker = AssistTracker(self.detector.params)
         self.routes = self.planner.stats()
         self._car_time = None
@@ -132,6 +135,7 @@ class Session:
             return []
         if self.t_start is None:
             self.t_start = self._car_time = t
+            self.events.append((t, 'start', fmt(self.car)))
         # 优先级：机械臂保护停止 > 超时 > 其他结局。超时后这一帧的按压结果和小车移动都不再处理
         if press is not None and press.stop is Stop.ROBOT_STOP:
             self.robot_stop(t)
@@ -143,7 +147,8 @@ class Session:
         # 从中止的那一刻就停车，不等卸载完成、结果送到
         aborting = press is not None and press.stop in PAUSE_STOPS and press.state in (
             AssistState.UNLOAD, AssistState.WAIT_HAND)
-        if self.paused or aborting:
+        self._hold_car(t, (self.paused or press.stop.name) if self.paused or aborting else None)
+        if self._held:
             self._car_time = t      # 暂停：小车不动，计时不停；恢复后重新等满一步
         else:
             self._drive(t)
@@ -153,7 +158,7 @@ class Session:
         before = self.detector.phase
         result = self.detector.update(t, x, y, height, force)
         if before is Phase.AIR and self.detector.phase is not Phase.AIR:
-            self._press_cell = self.cell_at(x, y)
+            self._press_cell, self._press_start = self.cell_at(x, y), t
         messages = [LIFT_MESSAGE] if before is Phase.LOADING and self.detector.phase is Phase.LIFT else []
         return messages + (self._on_press(t, result) if result is not None else [])
 
@@ -161,12 +166,13 @@ class Session:
         resumed = self._resume(press) + self._hold(press)
         lift, result = self._tracker.update(t, x, y, press)
         for _ in range(self._tracker.lost):
-            self._press_cell = None
+            self._press_cell = self._press_start = None
             resumed += self._on_press(t, lost_press(), counted=False)
         messages = resumed + ([LIFT_MESSAGE if press.stop in (Stop.HARD, Stop.DEPTH, Stop.MAX_FORCE) else ABORT_MESSAGE]
                               if lift else [])
         if result is not None:
             self._press_cell = self.cell_at(*self._tracker.origin) if self._tracker.origin else None
+            self._press_start = self._tracker.began if self._tracker.origin else None
             messages += self._on_press(t, result, counted=self._tracker.origin is not None)
         return messages
 
@@ -196,11 +202,19 @@ class Session:
         返回是否有按压被放弃。
         """
         self.tick(t)
+        self._hold_car(t, '数据中断')
         self._car_time = t
         if self.detector.phase is Phase.AIR:
             return False
         self.detector.reset()
         return True
+
+    def _hold_car(self, t, why):
+        """记录停车和恢复的时刻。why = None 表示可以走。"""
+        if self.finished or self.t_start is None or self._held == (why is not None):
+            return
+        self._held = why is not None
+        self.events.append((t, 'hold', why) if why else (t, 'release', ''))
 
     def robot_stop(self, t):
         """机械臂碰撞保护或急停：终止本局，不允许直接重按。"""
@@ -220,14 +234,14 @@ class Session:
             self.paused = result.reason
         if cell is None:
             self.presses.append(PressRecord(index, t, None, advised, False, 0, result, Cell.UNKNOWN, counted,
-                                            self.planner.stats()))
+                                            self.planner.stats(), self._press_start))
             return ['按在板外，已计入总次数' if counted else f'{result.reason}。不计次数，请重新按压']
         attempt = self._attempts[cell] = self._attempts.get(cell, 0) + 1
         message = self._learn(cell, result)
         self.routes = self.planner.stats()
         self.probe = cell
         self.presses.append(PressRecord(index, t, cell, advised, cell == advised, attempt, result,
-                                        self.planner.cells[cell], routes=self.routes))
+                                        self.planner.cells[cell], routes=self.routes, t_start=self._press_start))
         if self.planner.cells[cell] is Cell.SOFT and cell in self.car_trail:
             self.passed_soft.append(cell)
             self._finish(t, Outcome.FALSE_PASS)
@@ -348,6 +362,7 @@ class Session:
             return
         self.car = path[1]
         self.car_trail.append(self.car)
+        self.events.append((t, 'car', fmt(self.car)))
         if self.hazard and self.hazard(self.car):
             self._finish(t, Outcome.STUCK)
         elif self.car == self.planner.goal and self.route:
@@ -358,6 +373,7 @@ class Session:
         if self.finished:
             return
         self.outcome, self.t_end = outcome, t
+        self.events.append((t, 'finish', outcome.value))
 
     @property
     def car_steps(self):

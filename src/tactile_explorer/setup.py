@@ -27,6 +27,7 @@ setup(
         'auto_operator = tactile_explorer.auto_operator:main',
         'offline_sim = tactile_explorer.offline_sim:main',
         'experiment = tactile_explorer.experiment:main',
+        'check_run = tactile_explorer.check_run:main',
         'gazebo_board = tactile_explorer.gazebo_board:main',
     ]},
 )

@@ -251,6 +251,11 @@ class AssistTracker:
         self._lifted = True
         self._slip = self._t = 0.0
 
+    @property
+    def began(self):
+        """最近一次按压开始接触的时刻。"""
+        return self._t
+
     def update(self, t, x, y, p):
         """返回 (是否刚测完、该抬手了, PressResult 或 None)。"""
         self.lost = 0
