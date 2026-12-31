@@ -34,7 +34,7 @@ teleop_ws/
 
 | 部分 | 状态 |
 |---|---|
-| 逐级加力、刚度判定、最快路线、小车和评分（2026-12-31，`feature/step-press`） | C++ 和 Python 单元测试通过；mock_follower 端到端通过（真机增益 + 噪声，含超力、力失效、断流、急停的故障注入）。已在 ROS 2 Jazzy 里编译，并用 `explore_mock.launch.py auto:=true` 跑完整局，见[验收记录](doc/验收记录_M00_M01.md)。**Gazebo、真机从端还没有接入逐级加力** |
+| 逐级加力、刚度判定、最快路线、小车和评分（2026-12-31，`feature/step-press`） | C++ 和 Python 单元测试通过；mock_follower 端到端通过（真机增益 + 噪声，含超力、力失效、断流、急停的故障注入）。已在 ROS 2 Jazzy 里编译，并用 `explore_mock.launch.py auto:=true` 跑完整局，见[验收记录](doc/验收记录_M00_M01.md)。2027-01-01 复核的异常边界（E06–E12）已修复并复测。**Gazebo、真机从端还没有接入逐级加力**：`explorer_gazebo.yaml` 和 `explorer_real.yaml` 仍是 `press_source: stream`，`follower_panda` 没有调用 `requireRealParams` |
 | 游戏窗口、热力图、力–位移曲线、剩余路线数、结束画面（2026-12-31） | 画面用模拟从端的真实对局检查过；独立窗口在虚拟显示器上打开运行过（Qt 后端）。已接真实 ROS 话题，在 Ubuntu 24.04 的虚拟显示器上看过窗口和 RViz（软件渲染）；RViz 里路线线条会挡住部分刚度数字 |
 | P-F、TDPA、单端口通信（2026-12-21） | 单元测试、mock 全链路、NAT 网络、32 / 64 位 ARM 模拟器通过；**真实 Falcon、树莓派未测** |
 | tactile_explorer（2026-12-21） | ROS 2 Jazzy 里自动操作者跑完整流程通过，RViz 画面已检查（软件渲染）；视觉只用合成图像测过；软硬板在 Gazebo 里单独测过，**和 fr3 一起未测** |
@@ -373,7 +373,7 @@ cd src/tactile_explorer
 python3 -m tactile_explorer.mock_game play --auto             # 自动操作者玩地图 2：应按 10 次到达终点
 python3 -m tactile_explorer.mock_game play --auto --realistic --map random --seed 7 --n_soft 8
 python3 -m tactile_explorer.mock_game play                    # 用 Falcon 玩：另开终端运行 leader_falcon（P-F 配置）
-python3 -m tactile_explorer.mock_game collect --reps 5 --realistic   # 每格 5 次，共 125 次，约 12 分钟
+python3 -m tactile_explorer.mock_game collect --reps 5 --realistic   # 5 轮 × 25 格，共 125 个计划位，约 12 分钟；只能采模拟板
 ```
 
 ### 第 1 步：不接 Falcon，自动跑一遍
@@ -439,7 +439,35 @@ python3 -m tactile_explorer.check_run logs/explore                  # 检查每�
 python3 -m tactile_explorer.check_run logs/explore/<run_id> --trace # 另外打印从按压到评分的追溯表
 ```
 
-加入 `run.json` 之前的旧记录会报“缺少文件”，不能用它检查。
+加入 `run.json` 之前的旧记录会报“缺少文件”，不能用它检查；2026-12-31 之后的旧记录仍可检查。一局损坏不影响其他局，缺文件的局也会列出。
+`--roster 名单.csv` 可以检查名单里的局是否都在（格式见下面的“实验名单”）。
+
+不同情况下应有的文件：
+
+| 情况 | 应有的文件 |
+|---|---|
+| 有真值的一局（模拟板、Gazebo、赛后填了 `truth_map` 的真机） | 上表七个文件齐全 |
+| 没有真值 | 没有 `truth.json`；`result.json` 没有 `correct`，不给分数，汇总时列为“无法核验” |
+| 还没开局就保护停止 | 七个文件都在；`events.csv` 只有一行 `finish`，`t_start`、用时和分数为空，轨迹可以是空的 |
+| 中途退出 | 结局 `aborted`，没有 `finish` 事件和用时 |
+| 批量采集（`collect`） | `run.json`、`presses.csv`、`levels.csv`、`trajectory.csv`、`truth.json`，加上 `plan.csv`、`collect.csv`、`collect.json`；`events.csv` 只有表头，没有 `result.json` |
+
+记录写入失败（磁盘满、没有权限）时，探索节点会提示并每秒重试；没有保存成功之前不能 `/explore/reset`。
+`result.json` 最后写：它存在就表示这一局写完了。
+
+### 批量采集
+
+```bash
+python3 -m tactile_explorer.mock_game collect --reps 5 --realistic                          # 写到 logs/collect/mock_follower/<run_id>/
+python3 -m tactile_explorer.mock_game collect --reps 5 --realistic --resume <上一批的目录>  # 接着采没完成的，写进新目录，旧文件不动
+python3 -m tactile_explorer.check_collect logs/collect/mock_follower --backend mock_follower   # 独立核查，不完整时退出码为 1
+```
+
+- 每个计划位只留第一个有效测量，“不确定”也算。按偏、按在板外、断线没看到接触、无效的按压照样记录，但不占用计划位，同一位最多再按到 3 次（`--max_attempts`）。
+- `presses.csv` 里的格子和 `label` 是**实际接触的那一格**；计划格在 `recommended_*` 和 `collect.csv` 里。
+- 续采要求地图、种子、参数和从端程序都相同，否则拒绝，要另立批次。
+- 2027-01-01 之前采的数据没有计划位，格子和标签直接取自计划，不能证明实际按的是哪一格，**不要用于正式统计**。
+- 目前没有 Gazebo 的采集程序；模拟板的数据不能标成 Gazebo。
 
 测量数据异常时不判软硬，格子保持原状态（未知格不能通行），并提示重新按压；连续 3 次会提示停下检查：
 
@@ -501,8 +529,9 @@ python3 -m tactile_explorer.check_run logs/explore/<run_id> --trace # 另外打�
 | 力信号卡死 0.1 s、下压 15 mm 力仍不上升 | 力信号失效 |
 | 接近板面时已顶住却没有力、力的方向相反 | 暂停，检查传感器和 `wrench_sign` |
 | 显示端收不到从端数据 | 位姿、按压状态（或旧方法的力）各自计时，任何一路过期就暂停，1 s 后提示；独立定时器继续计时并判断超时 |
-| 显示端断线期间开始的按压 | 不知道按的是哪一格：结果作废，要求重按，不计入次数 |
-| 从端程序重启，按压编号从头开始 | 自动识别，不会漏记或多记 |
+| 显示端断线期间开始的按压 | 没有亲眼看到接触：不论恢复时在稳定、加载还是卸载，结果都作废，格子不变，要求重按，不计入次数；计时继续 |
+| 断线前已经看到接触的按压 | 接触位置可信，恢复后结果照常采用 |
+| 从端程序重启，按压编号从头开始 | 自动识别。局限：协议没有启动编号，断线期间重启又恰好按到相同编号时，只能靠“级数变少”识别 |
 
 “卡死”按读数一位不变来判断。Gazebo 静止时的读数是否也会有微小变化还没有验证，接入时要检查。
 
@@ -536,10 +565,20 @@ python3 -m tactile_explorer.offline_sim                      # 固定地图 672 
 python3 -m tactile_explorer.offline_sim --random_maps 1000   # 另加随机地图，检查结论能否推广
 python3 -m tactile_explorer.experiment calibrate calib.csv --out press.yaml # 由标定数据算阈值和 c0
 python3 -m tactile_explorer.experiment blind blind.csv --params press.yaml  # 盲测统计
-python3 -m tactile_explorer.experiment summary <log_dir>
+python3 -m tactile_explorer.experiment summary <log_dir> --roster 名单.csv    # 汇总；不给名单时不能当作正式统计
 python3 -m pytest test                                       # 单元测试
 ```
-`calib.csv` 用 `presses.csv` 填好 `label` 列（steel = 厚钢块，用来求系统柔度 c0；hard / soft / soft_edge）即可。
+**标定（calibrate）**：`calib.csv` 是 `presses.csv` 的副本，填好 `label` 列（steel = 厚钢块，用来求系统柔度 c0；hard / soft / soft_edge）。
+同目录要有 `levels.csv`，或用 `--levels` 指定；合并多局时两个表都要合并。钢块、硬、软、邻硬软各至少 3 次有效，不够就不输出配置。
+除 `press.yaml` 外还会写 `press.calib.json`，记录用过哪些按压。仿真没有钢块时加 `--simulation`，得到的配置会标明不能用于真机。
+
+**盲测（blind）**：另采核对集，三类各至少 2 次。每次按压用冻结的配置按在线规则重放（逐级数据、停止原因、滑动），
+不是拿一个刚度数值比阈值。输出真值 × 判定矩阵，不确定和无效都留在分母里。以下任一条都不放行（退出码 1）：误判、
+正确次数不够、与在线判定不同、用了标定时的数据、没有钢块标定。通过也只表示数据条件满足，不能代替现场验收。
+
+**实验名单**：CSV，表头 `run_id,kind`，可以加其他列。`run_id` 写目录全名，或日期时间之前的计划名；`kind` 是 `formal`（正式首测）、
+`retake`（补测）或 `trial`（试录）。汇总只统计 `formal`，失败和缺失的局都留在分母里。平均用时、按压和得分只算**核验成功**的局：
+到达终点但走过真实软格的，列为“核验失败”。
 
 ### TDPA
 
