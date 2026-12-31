@@ -22,6 +22,7 @@ HEADERS = {
     'trajectory.csv': 't x_mm y_mm height_mm normal_force'.split(),
     'events.csv': 't event detail'.split()}
 SLACK = 2e-3        # 日志里的时刻保留 4 位小数
+FRAME = 0.02        # 一帧最长间隔：恢复后的一步从最后一个停车帧算起，比 release 早一帧 (s)
 MIN_FORCE_STEP = 0.3   # 力差小于它的停止点不参与计算 (N)
 
 
@@ -269,7 +270,7 @@ class Run:
 
     def _car(self):
         step, at, last, held = (self.run.get('times') or {}).get('car', 0.0), self.start, None, None
-        self.trail, self.hold_seconds = [self.start], 0.0
+        self.trail, self.hold_seconds, early = [self.start], 0.0, 0.0
         for t, kind, detail in self.events:
             if kind == 'start':
                 last = t
@@ -277,7 +278,7 @@ class Run:
                 held = t
             elif kind == 'release':
                 self.hold_seconds += t - held
-                last, held = t, None
+                last, held, early = t, None, FRAME
             elif kind == 'car':
                 cell = int(detail[1:]) - 1, 'ABCDE'.index(detail[0])
                 state = next(c for when, c in reversed(self.history) if when <= t + SLACK / 10)[cell]
@@ -287,9 +288,9 @@ class Run:
                     self.bad(f'小车从 {name(at)} 跳到 {detail}，不是相邻格')
                 if state != 'HARD':
                     self.bad(f'小车开进 {detail} 时，这一格是 {state}')
-                if last is not None and t - last < step - SLACK:
+                if last is not None and t - last < step - SLACK - early:
                     self.bad(f'小车开到 {detail} 只用了 {t - last:.3f} s，少于一步的 {step} s')
-                at, last = cell, t
+                at, last, early = cell, t, 0.0
                 self.trail.append(cell)
         if held is not None:
             self.hold_seconds += self.events[-1][0] - held

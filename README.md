@@ -420,7 +420,26 @@ RViz 里是同样的内容（文字用英文）：S / G = 起点 / 终点，橙�
 ### 常用参数
 
 `map:=1|2|random`，`seed:=…  n_soft:=6|8|10`（随机地图），`quarter_turns:=0..3 swap:=true|false`（布局），`log_dir:=…`，`trial_name:=…`。
-每次探索保存到 `logs/explore/<名字>/`：`presses.csv`（每次按压）、`levels.csv`（每一级的力和深度）、`trajectory.csv`（轨迹和力）、`result.json`（结果、核验和评分）。断线时错过的按压也逐条写入，`counted = 0`，不计入按压次数。
+每次探索保存到 `logs/explore/<run_id>/`，目录名就是 run_id（`trial_name` 或 `--name` 加日期时间，重置多次也不会覆盖）：
+
+| 文件 | 内容 | 何时写 |
+|---|---|---|
+| `run.json` | 提交号、是否有未提交修改、代码指纹、启动命令、全部参数、地图编号和种子、单位和时钟 | 开局 |
+| `presses.csv` | 每次按压一行。`t_start` = 开始接触，`t` = 得出结果。断线时错过的按压 `counted = 0`，不计次数 | 每次按压后 |
+| `levels.csv` | 每一级的力和深度，用 `run_id` + `press`（= `presses.csv` 的 `index`）关联 | 同上 |
+| `trajectory.csv` | 探头轨迹和力。一次按压对应 `t_start`–`t` 之间的行 | 逐帧 |
+| `events.csv` | `start`、`car`（小车每一步）、`hold` / `release`（停车与恢复）、`finish` | 发生时 |
+| `result.json` | 结局、核验和评分 | 结束 |
+| `truth.json` | 真实布局，只用于核验 | 结束 |
+
+从日志独立复算（不调用项目自己的规划和评分代码），有问题时退出码为 1：
+
+```bash
+python3 -m tactile_explorer.check_run logs/explore                  # 检查每一局；装了 ROS 后也可以 ros2 run tactile_explorer check_run
+python3 -m tactile_explorer.check_run logs/explore/<run_id> --trace # 另外打印从按压到评分的追溯表
+```
+
+加入 `run.json` 之前的旧记录会报“缺少文件”，不能用它检查。
 
 测量数据异常时不判软硬，格子保持原状态（未知格不能通行），并提示重新按压；连续 3 次会提示停下检查：
 
