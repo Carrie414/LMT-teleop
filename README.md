@@ -20,7 +20,7 @@ teleop_ws/
 │   ├── teleop_bridge/        ROS 2：UDP ↔ /teleop/* 桥接节点
 │   ├── teleop_controllers/   ROS 2：笛卡尔阻抗控制器插件（ros2_control）
 │   ├── teleop_bringup/       ROS 2：一键启动 Gazebo + 控制器 + 桥接
-│   ├── tactile_explorer/     Python：路径推荐、软硬判断、视觉、数字孪生、实验工具（核心不依赖 ROS）
+│   ├── tactile_explorer/     Python：路径推荐、材料判断、标定、视觉、数字孪生、实验工具（核心不依赖 ROS）
 │   └── follower_panda/       纯 C++：真机 Panda 从端（libfranka 0.9，colcon 默认跳过）
 └── tools/
     ├── netem/                延迟注入脚本
@@ -34,18 +34,19 @@ teleop_ws/
 
 | 部分 | 状态 |
 |---|---|
-| 逐级加力、刚度判定、最快路线、小车和评分（2026-12-31，`feature/step-press`） | C++ 和 Python 单元测试通过；mock_follower 端到端通过（真机增益 + 噪声，含超力、力失效、断流、急停的故障注入）。已在 ROS 2 Jazzy 里编译，并用 `explore_mock.launch.py auto:=true` 跑完整局，见[验收记录](doc/验收记录_M00_M01.md)。2027-01-01 复核的异常边界（E06–E12）已修复并复测。**Gazebo、真机从端还没有接入逐级加力**：`explorer_gazebo.yaml` 和 `explorer_real.yaml` 仍是 `press_source: stream`，`follower_panda` 没有调用 `requireRealParams` |
+| 三材料判定、最快路线、小车和评分（2027-01-02，`feature/step-press`） | C++ 和 Python 单元测试通过；模拟板整局、故障注入、标定流程和 125 位采集通过。见[验收记录](doc/验收记录_M00_M01.md)第 9 节 |
+| Gazebo 完整闭环（2027-01-02） | 云端用 conda 的 Gazebo Sim 8.16 + franka_ros2 v3.6.2 源码编译并运行：带球形探头的 fr3、40 mm 三材料板、控制器内逐级加力，自动操作者完成地图 2 一局并通过核验。**没有接实体 Falcon，没有在 Ubuntu 24.04 + apt 版 Gazebo 上运行，也没有开 Gazebo 图形窗口** |
 | 游戏窗口、热力图、力–位移曲线、剩余路线数、结束画面（2026-12-31） | 画面用模拟从端的真实对局检查过；独立窗口在虚拟显示器上打开运行过（Qt 后端）。已接真实 ROS 话题，在 Ubuntu 24.04 的虚拟显示器上看过窗口和 RViz（软件渲染）；RViz 里路线线条会挡住部分刚度数字 |
 | P-F、TDPA、单端口通信（2026-12-21） | 单元测试、mock 全链路、NAT 网络、32 / 64 位 ARM 模拟器通过；**真实 Falcon、树莓派未测** |
-| tactile_explorer（2026-12-21） | ROS 2 Jazzy 里自动操作者跑完整流程通过，RViz 画面已检查（软件渲染）；视觉只用合成图像测过；软硬板在 Gazebo 里单独测过，**和 fr3 一起未测** |
-| follower_panda（2026-12-21） | 用 libfranka 0.9.2 编译通过，安全逻辑有单元测试；**从未连接过真机** |
+| 视觉定位（2027-01-02） | 渲染图像上走完定位、5 点验收、遮挡和移板判断；**没有接过相机** |
+| follower_panda（2027-01-02） | 接入逐级加力和启动检查，用 libfranka 0.9.2 编译通过；参数检查、断联卸载和目标限制有单元测试；**从未连接过真机** |
 | teleop_common、leader_falcon、mock_follower、udp_baseline | 在 Ubuntu 24.04 / g++ 13 上编译通过（POSIX 后端），单元测试全部通过 |
 | Leader ↔ mock_follower 全链路（1 kHz、离合、P-P、看门狗、多次重启） | 本机实测通过：0 丢包，RTT ≈ 0.06 ms |
 | 分析脚本、扫档脚本 | 整改前版本用 mock + 模拟延迟 0/25/100/200 ms 跑通（RTT ≈ 2×延迟）。2026-11-30 按阶段 1 新逻辑整改（卡顿 / 会话 / 有效性、端口独占、结果存档），**整改后还没有运行过**：只做了 `bash -n` 语法检查和人工逐段检查，Python 部分没有在任何机器上执行过 |
 | 阶段 2 双机 LAN + netem 实验 | **未开始**（阶段 1 的 Gazebo 正弦闭环、真实 Falcon 尚未验收，见阶段 1 测试报告） |
 | DHD（Falcon）代码 | 只用桩头文件做了语法检查，**需要在有 SDK 和设备的机器上实测** |
 | Boost.Asio 后端 | 写好但本机没有 Boost，**未编译**；没装 Boost 时自动用 POSIX；编不过时加 `-DTELEOP_UDP_BACKEND=POSIX`，行为相同 |
-| teleop_bridge、teleop_controllers、launch | 已在 ROS 2 Jazzy + franka_ros2 源码上编译，并在 Gazebo 里用 mock Leader 跑过（logs/stage1_mock_*）；2026-11-26 默认增益改为 K=300/D=50、K_rot=10/D_rot=1（加大阻尼和刚度），**还没在 Gazebo 里重新跑** |
+| teleop_bridge、teleop_controllers、launch | 2026-11-26 的增益（K=300/D=50、K_rot=10/D_rot=1）已在 2027-01-02 的 Gazebo 闭环里使用，按压和移动稳定；没有重新做阶跃和正弦指标 |
 
 ---
 
@@ -341,7 +342,9 @@ ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true leader_ip:=
 
 ## 3d. 完整探索流程（tactile_explorer）
 
-玩家选格、接触 → 从端逐级加力并测刚度 → 更新数字孪生 → 推荐最快的路线 → 小车到达终点。规则见 `doc/LMT_项目方案_精简版_v6.pdf`。
+玩家选格、接触 → 从端逐级加力并测刚度 → 更新数字孪生 → 推荐最快的路线 → 小车到达终点。规则见 `doc/LMT_项目方案_精简版_v7.pdf`，通俗说明见 `doc/LMT_项目说明_v6.pdf`（可编辑源在 `doc/src`，`python3 doc/src/build.py` 重新生成）。
+
+板上有三种材料：**H 硬（松木/云杉）可以通行，M 中（EVA）和 S 软（PU 海绵）都不能通行**。“中”是有效结论，不是“没测准”。
 
 > **协议版本已升到 2**（监视包加入逐级加力数据）。树莓派和电脑必须用同一版代码重新编译，否则互相收不到包。
 
@@ -350,7 +353,7 @@ ros2 launch teleop_bringup teleop_sim.launch.py force_feedback:=true leader_ip:=
 | 从端 | 启动命令 | 用途 |
 |---|---|---|
 | 模拟板（mock_follower） | `ros2 launch tactile_explorer explore_mock.launch.py` | 只要 Falcon + 一台电脑，先练流程、调 P-F |
-| Gazebo fr3 + 软硬板 | `ros2 launch tactile_explorer explore_gazebo.launch.py` | 完整仿真 |
+| Gazebo fr3（带探头）+ 三材料板 | `ros2 launch tactile_explorer explore_gazebo.launch.py` | 完整仿真 |
 | 真机 Panda | `follower_panda` + `ros2 launch tactile_explorer explore_panda.launch.py` | 真机实验 |
 
 ### 编译（Ubuntu 24.04 + ROS 2 Jazzy；WSL、虚拟机相同）
@@ -371,9 +374,10 @@ source install/setup.bash
 tools/setup/build_leader.sh                                   # 编译 mock_follower 和 leader_falcon
 cd src/tactile_explorer
 python3 -m tactile_explorer.mock_game play --auto             # 自动操作者玩地图 2：应按 10 次到达终点
-python3 -m tactile_explorer.mock_game play --auto --realistic --map random --seed 7 --n_soft 8
+python3 -m tactile_explorer.mock_game play --auto --realistic --map random --seed 7 --n_blocked 8
 python3 -m tactile_explorer.mock_game play                    # 用 Falcon 玩：另开终端运行 leader_falcon（P-F 配置）
-python3 -m tactile_explorer.mock_game collect --reps 5 --realistic   # 5 轮 × 25 格，共 125 个计划位，约 12 分钟；只能采模拟板
+python3 -m tactile_explorer.mock_game collect --reps 5 --realistic   # 5 轮 × 25 格，共 125 个计划位，约 12 分钟
+python3 -m tactile_explorer.mock_game calibrate --board_id SIM-B01       # 演练标定：钢块 3 次，三种材料各 3 次
 ```
 
 ### 第 1 步：不接 Falcon，自动跑一遍
@@ -408,8 +412,8 @@ leader_falcon --config=src/leader_falcon/config/leader_stage3_pf.conf --pf_gain=
 
 **游戏窗口**（`dashboard`，独立进程，随 launch 启动，`dashboard:=false` 关闭；不用 ROS 时 `mock_game play --window`）：
 
-- 左：刚度热力图。灰 = 未知，深红 → 橙 → 黄 → 浅绿 → 深绿连续过渡，位置由标定阈值决定；斜线 = 待确认；蓝框 = 推荐格。
-  每格显示编号、刚度和按压次数。01 蓝色圆点、02 紫色方块、03 橙色三角是下一格不同的三条推荐路线
+- 左：刚度热力图。灰 = 未测；红 = 软，橙 = 中，绿 = 硬，按标定边界连续过渡；黄底斜线 = 待确认；蓝框 = 推荐格。
+  每格显示编号、类别、本次实测刚度和按压次数；点一格可看历史中位数、范围和只有下限的次数。底部注明数据来源、C0 和类别边界。01 蓝色圆点、02 紫色方块、03 橙色三角是下一格不同的三条推荐路线
 - 右上：力–位移曲线，加载为实线，卸载为虚线，红点为各级稳定点；保留到下一次按压
 - 右下：信息栏。结束后换成得分和对比，右上换成真实地图
 
@@ -419,7 +423,10 @@ RViz 里是同样的内容（文字用英文）：S / G = 起点 / 终点，橙�
 
 ### 常用参数
 
-`map:=1|2|random`，`seed:=…  n_soft:=6|8|10`（随机地图），`quarter_turns:=0..3 swap:=true|false`（布局），`log_dir:=…`，`trial_name:=…`。
+`map:=1|2|random`，`seed:=…  n_blocked:=6|8|10  medium_share:=0.4`（随机地图：不可通行格数和其中中等材料的比例），`materials:=sim_v1  property_seed:=…  noise_seed:=…  noise:=true|false`（仿真物性和噪声），`quarter_turns:=0..3 swap:=true|false`（布局），`log_dir:=…`，`trial_name:=…`。
+旧参数 `n_soft` 含义不变：全部不可通行格都是软格，与 `n_blocked` 同时给出会报错。
+仿真的每格刚度和阻尼由 `scene.py` 生成一份快照，再传给模拟板或 Gazebo，两者数值相同。区间在 `tactile_explorer/materials/sim_v1.json`，是**仿真假设，待实测替换**。
+
 每次探索保存到 `logs/explore/<run_id>/`，目录名就是 run_id（`trial_name` 或 `--name` 加日期时间，重置多次也不会覆盖）：
 
 | 文件 | 内容 | 何时写 |
@@ -428,9 +435,10 @@ RViz 里是同样的内容（文字用英文）：S / G = 起点 / 终点，橙�
 | `presses.csv` | 每次按压一行。`t_start` = 开始接触，`t` = 得出结果。断线时错过的按压 `counted = 0`，不计次数 | 每次按压后 |
 | `levels.csv` | 每一级的力和深度，用 `run_id` + `press`（= `presses.csv` 的 `index`）关联 | 同上 |
 | `trajectory.csv` | 探头轨迹和力。一次按压对应 `t_start`–`t` 之间的行 | 逐帧 |
-| `events.csv` | `start`、`car`（小车每一步）、`hold` / `release`（停车与恢复）、`finish` | 发生时 |
-| `result.json` | 结局、核验和评分 | 结束 |
-| `truth.json` | 真实布局，只用于核验 | 结束 |
+| `events.csv` | `start`、`car`（小车每一步）、`hold` / `release`（停车与恢复）、`linked` / `unlinked`（硬格连通与断开）、`finish` | 发生时 |
+| `result.json` | 结局、核验和评分；`link_times` 是首次连通、断开、最终连通和小车到达的时刻 | 结束 |
+| `truth.json` | 真实布局，只用于核验。`materials` 是 H/M/S，`rows` 是通行掩码（1 = 不能通行） | 结束 |
+| `scene.json` | 仿真用的每格真实刚度和阻尼；真机没有 | 结束 |
 
 从日志独立复算（不调用项目自己的规划和评分代码），有问题时退出码为 1：
 
@@ -439,14 +447,14 @@ python3 -m tactile_explorer.check_run logs/explore                  # 检查每�
 python3 -m tactile_explorer.check_run logs/explore/<run_id> --trace # 另外打印从按压到评分的追溯表
 ```
 
-加入 `run.json` 之前的旧记录会报“缺少文件”，不能用它检查；2026-12-31 之后的旧记录仍可检查。一局损坏不影响其他局，缺文件的局也会列出。
+加入 `run.json` 之前的旧记录会报“缺少文件”，不能用它检查；2026-12-31 之后的旧记录仍可检查，按当时的软硬二分类规则复算。一局损坏不影响其他局，缺文件的局也会列出。
 `--roster 名单.csv` 可以检查名单里的局是否都在（格式见下面的“实验名单”）。
 
 不同情况下应有的文件：
 
 | 情况 | 应有的文件 |
 |---|---|
-| 有真值的一局（模拟板、Gazebo、赛后填了 `truth_map` 的真机） | 上表七个文件齐全 |
+| 有真值的一局（模拟板、Gazebo、赛后填了 `truth_map` 的真机） | 上表前七个文件齐全，仿真另有 `scene.json` |
 | 没有真值 | 没有 `truth.json`；`result.json` 没有 `correct`，不给分数，汇总时列为“无法核验” |
 | 还没开局就保护停止 | 七个文件都在；`events.csv` 只有一行 `finish`，`t_start`、用时和分数为空，轨迹可以是空的 |
 | 中途退出 | 结局 `aborted`，没有 `finish` 事件和用时 |
@@ -467,9 +475,10 @@ python3 -m tactile_explorer.check_collect logs/collect/mock_follower --backend m
 - `presses.csv` 里的格子和 `label` 是**实际接触的那一格**；计划格在 `recommended_*` 和 `collect.csv` 里。
 - 续采要求地图、种子、参数和从端程序都相同，否则拒绝，要另立批次。
 - 2027-01-01 之前采的数据没有计划位，格子和标签直接取自计划，不能证明实际按的是哪一格，**不要用于正式统计**。
-- 目前没有 Gazebo 的采集程序；模拟板的数据不能标成 Gazebo。
+- Gazebo 采集：`ros2 launch tactile_explorer explore_gazebo.launch.py collect_reps:=5 headless:=true rviz:=false dashboard:=false`，续采加 `collect_resume:=<目录>`，数据在 `logs/explore/gazebo`。模拟板的数据不能标成 Gazebo。
+- 实验 A 的统计：`python3 -m tactile_explorer.experiment materials logs/collect/<从端>`，计划位、按压总数和可用刚度数分开列。
 
-测量数据异常时不判软硬，格子保持原状态（未知格不能通行），并提示重新按压；连续 3 次会提示停下检查：
+测量数据异常时不判材料，格子保持原状态（未知格不能通行），并提示重新按压；连续 3 次会提示停下检查：
 
 | 情况 | 处理 |
 |---|---|
@@ -491,7 +500,7 @@ python3 -m tactile_explorer.check_collect logs/collect/mock_follower --backend m
 | 上表的测量无效 | `INVALID` | 可以 | 继续 |
 | 力超过 8 N | `INVALID`，停止加力、卸载并暂停 | 恢复正常后可以 | 继续 |
 | 力信号失效、通信中断、卸载没有完成 | `FAULT`，暂停并检查设备 | 恢复正常后可以 | 继续 |
-| 刚度在软硬之间、接触不稳、超时 | `UNCERTAIN`，提示复测 | 可以 | 继续 |
+| 刚度在两类之间、接触不稳、超时 | `UNCERTAIN`，提示复测 | 可以 | 继续 |
 | Panda 碰撞保护、急停、外力超过 force_stop | 整局终止，无成绩 | 不可以 | 停止 |
 
 评分（`scoring.py`，`scoring_version = time_efficiency_v1`）：
@@ -509,7 +518,7 @@ python3 -m tactile_explorer.check_collect logs/collect/mock_follower --backend m
 
 结局的优先级：机械臂保护停止 > 超时 > 其他。用时达到上限的那一帧，即使小车本来会到终点，也算超时。
 
-候选路线数量（`RoutePlanner.stats()`，只在地图变化时重算）：全部 8512 条；`remaining` 只排除经过软格的，未知格和待确认格仍算可能；
+候选路线数量（`RoutePlanner.stats()`，只在地图变化时重算）：全部 8512 条；`remaining` 只排除经过中、软格的，未知格和待确认格仍算可能；
 `active` 是实际参与推荐的；`verified` 是全部格子都确认为硬的。复测纠错使路线恢复时，另记 `restored`。完成一局不需要排除到只剩一条。
 
 **小车走过的格子又测出相反结果时**，小车不再前进（正停在该格就退回上一个硬格），首选变为复测该格（路线已打通也一样）：
@@ -517,7 +526,7 @@ python3 -m tactile_explorer.check_collect logs/collect/mock_follower --backend m
 | 复测结论 | 处理 |
 |---|---|
 | 硬 | 继续前进 |
-| 软 | 本轮失败，结局 `false_pass`，`result.json` 的 `passed_soft` 记录误通行的格子 |
+| 中或软 | 本轮失败，结局 `false_pass`，`result.json` 的 `passed_blocked`（旧记录为 `passed_soft`）记录误通行的格子 |
 | 仍不能确认 | 小车能沿硬格到终点或回到起点就继续；否则本轮失败，结局 `cut_off` |
 
 断线和数据失效的检测（从端 `press_assist.hpp`，显示端 `press.py`、`explorer_node.py`）：
@@ -533,7 +542,7 @@ python3 -m tactile_explorer.check_collect logs/collect/mock_follower --backend m
 | 断线前已经看到接触的按压 | 接触位置可信，恢复后结果照常采用 |
 | 从端程序重启，按压编号从头开始 | 自动识别。局限：协议没有启动编号，断线期间重启又恰好按到相同编号时，只能靠“级数变少”识别 |
 
-“卡死”按读数一位不变来判断。Gazebo 静止时的读数是否也会有微小变化还没有验证，接入时要检查。
+“卡死”按读数一位不变来判断。Gazebo 控制器读到的力和高度加了有界噪声，不会误报；关掉噪声时另加极小的抖动。
 
 **暂停期间小车也不动**：从中止的那一刻起停车，恢复后重新等满一步再走；计时不停。结局一旦确定（包括急停），不会再被后面的事件改变。
 
@@ -553,8 +562,9 @@ python3 -m tactile_explorer.check_collect logs/collect/mock_follower --backend m
 
 8 N 是测量中止，不是安全保护。真机另有三层独立保护：`follower_panda` 的 `force_stop`、控制柜碰撞检测、急停按钮。
 
-逐级加力的参数在从端（mock_follower）用 `--assist_*` 设置，默认值就是方案 v6 的数值，**只能作为仿真初值**，全部列在
-`teleop_common/press_assist.hpp`。标定后 `--assist_k_hard`、`--assist_c0` 必须与 `explorer_*.yaml` 的 `k_hard_min`、`c0` 一致。
+逐级加力的参数在从端用 `assist_*` 设置（模拟板是命令行，Panda 写在 `panda.conf`，Gazebo 由启动文件生成），默认值**只能作为仿真初值**，全部列在
+`teleop_common/press_assist.hpp`。从端和探索程序的 `k_hard`、`c0`、`depth_tol`、`max_depth` 和参数版本必须相同：Gazebo 和真机开局前会核对，不一致就拒绝开局。
+力读数有低通或关节有摩擦时，`assist_load_gain` 要调小，否则力会来回振荡、加载超时（Gazebo 里从 40 调到 12 mm/s/N）。
 `--assist=false` 恢复为手直接控制下压。
 
 ### 离线实验、标定和汇总（不需要 ROS）
@@ -568,13 +578,25 @@ python3 -m tactile_explorer.experiment blind blind.csv --params press.yaml  # �
 python3 -m tactile_explorer.experiment summary <log_dir> --roster 名单.csv    # 汇总；不给名单时不能当作正式统计
 python3 -m pytest test                                       # 单元测试
 ```
-**标定（calibrate）**：`calib.csv` 是 `presses.csv` 的副本，填好 `label` 列（steel = 厚钢块，用来求系统柔度 c0；hard / soft / soft_edge）。
-同目录要有 `levels.csv`，或用 `--levels` 指定；合并多局时两个表都要合并。钢块、硬、软、邻硬软各至少 3 次有效，不够就不输出配置。
-除 `press.yaml` 外还会写 `press.calib.json`，记录用过哪些按压。仿真没有钢块时加 `--simulation`，得到的配置会标明不能用于真机。
+**标定**。先采样本，再拟合、核对、建档：
 
-**盲测（blind）**：另采核对集，三类各至少 2 次。每次按压用冻结的配置按在线规则重放（逐级数据、停止原因、滑动），
-不是拿一个刚度数值比阈值。输出真值 × 判定矩阵，不确定和无效都留在分母里。以下任一条都不放行（退出码 1）：误判、
-正确次数不够、与在线判定不同、用了标定时的数据、没有钢块标定。通过也只表示数据条件满足，不能代替现场验收。
+```bash
+ros2 launch tactile_explorer calibrate.launch.py board_id:=LMT-B01 map:=2               # 标定窗口；按实际接触的格子登记材料
+ros2 service call /calibration/steel std_srvs/srv/SetBool "{data: true}"               # 开始按厚钢块，按完设回 false
+python3 -m tactile_explorer.experiment calibrate logs/calib/<记录>/presses.csv --out press.yaml
+python3 -m tactile_explorer.experiment blind logs/calib/<核对记录>/presses.csv --params press.yaml      # 核对集用 purpose:=check 另采
+python3 -m tactile_explorer.board_record build --id LMT-B01 --params press.yaml --out boards logs/calib/<记录>/presses.csv
+python3 -m tactile_explorer.board_record show boards/LMT-B01.json                       # 授权复核；这一页含真值，正式局不打开
+```
+
+- 标签：steel（厚钢块，只求 C0）/ hard / medium / soft。旧标签 `soft_edge` 按 soft 读入并保留“邻硬”标记。钢块和三类各至少 3 次有效；柔度由逐级数据重算，只剩基准点或超时的按压不算有效。
+- 输出两个边界、四个数：`k_soft_max < k_medium_min ≤ k_medium_max < k_hard_min`，空隙是复测区。相邻两类重叠或相差不到 20% 时不输出，改为给出实测范围和换样建议。
+- 同时写 `press.calib.json`（全部生效参数、来源、用过的按压）和 `press.assist.conf`（从端要抄的值和参数版本）。
+- 不是真机数据、没有 `run.json`、没有钢块，都会标明只能用于仿真。
+- 游戏启动时加 `board_record:=boards/LMT-B01.json` 换用档案，只取 C0 和类别边界，不显示逐格参考值。
+
+**核对（blind）**：三类各至少 2 次，按冻结配置用在线规则重放，输出真值 × 判定矩阵、每类召回和等权平均，不确定和无效留在分母里。
+以下任一条都不放行（退出码 1）：误判、次数不够、与在线判定不同、采集时的参数与冻结配置不同、任何生效参数在标定后改过、用了标定时的数据、来源不是真机。通过也只表示数据条件满足，不能代替现场验收。
 
 **实验名单**：CSV，表头 `run_id,kind`，可以加其他列。`run_id` 写目录全名，或日期时间之前的计划名；`kind` 是 `formal`（正式首测）、
 `retake`（补测）或 `trial`（试录）。汇总只统计 `formal`，失败和缺失的局都留在分母里。平均用时、按压和得分只算**核验成功**的局：
@@ -600,7 +622,10 @@ build/panda/follower_panda --config=src/follower_panda/config/panda.conf
 4. P-F 从 `--pf_gain=0.1` 开始。
 5. 低力分别触发 `force_stop`、控制柜碰撞检测和急停，确认机械臂停下、探索程序显示“本轮终止”。没有验收前不做逐级加力。
 
-`follower_panda` 还没有接入逐级加力。接入时必须在启动处调用 `PressAssistParams::requireRealParams`：`panda.conf` 里没有逐项写明的参数会被拒绝。
+6. 前五步通过后才考虑 `assist = true`。`panda.conf` 里 15 项加力参数、`wrench_sign`、`assist_param_version` 和 `assist_confirmed_by` 都要写；缺项、带单位、量级不对、互相矛盾时，程序在连接机械臂之前退出。数值由标定和实验室确认，不能照抄仿真。
+
+探索程序：`ros2 launch tactile_explorer explore_panda.launch.py map:=2 use_vision:=true panda_conf:=<绝对路径>/panda.conf board_record:=boards/LMT-B01.json`。
+触觉来源是 Panda 关节力矩传感器加模型估算的外力（`O_F_ext_hat_K`），不是压力阵列。`wrench_log` 记录原始值、零偏、法向分量、位姿和有效性。外置力传感器只在 `readForce()` 预留了接口。
 
 外力超过 `force_stop`、按 Ctrl+C 或 libfranka 报错时程序会停止并退出，不会自动恢复。
 姿态保持启动时的值。显示和探索程序可以在另一个系统或机器上运行，把 `monitor_ip` 设为它的 IP。
@@ -609,8 +634,11 @@ build/panda/follower_panda --config=src/follower_panda/config/panda.conf
 
 `explore_panda.launch.py use_vision:=true`，需要另外启动相机驱动（发布 `/image_raw` 和 `/camera_info`）。
 四个角标记（默认 10、11、12、13 = 左上、右上、右下、左下，DICT_4X4_50）贴在板的**底座**上，不随板旋转；0、1 号贴在起点、终点旁边。
-手眼标定：探头尖端依次对准四个角标记中心，每次调用一次 `ros2 service call /board/add_point std_srvs/srv/Trigger`，
-误差小于格宽的 1/4 才会保存。板移动后调用 `/board/relocate`，再调用 `/explore/reset`。
+相机固定在外部，只定位，不识别材料。`probe_offset`、`surface_offset`、标记边长和中心距都要实测后写进 `explorer_real.yaml`。
+
+1. 外参：探头尖端依次对准四个角标中心，每次调用 `ros2 service call /board/add_point std_srvs/srv/Trigger`，误差小于格宽的 1/4 才保存。
+2. 定位完成后验收：探头依次轻碰 C3、A1、E1、E5、A5 的中心，每次调用 `/board/check_point`。最大平面误差**小于 10 mm**、探头整个落在模块内，才能开局；结果写进 `board_check.json`。
+3. 标记被挡住不影响使用；确认板被移动后本局暂停，要 `/board/relocate`、重新验收，再 `/explore/reset`。一局之内坐标不会改变。
 
 ---
 
