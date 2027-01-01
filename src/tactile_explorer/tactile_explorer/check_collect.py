@@ -173,10 +173,14 @@ def check_batch(parts):
 def chains(parts):
     """按 resumed_from 排成一批一批。返回 (各批, 问题列表)。"""
     by_id, problems = {p.dir.name: p for p in parts}, []
-    after = {}
+    names = [p.dir.name for p in parts]
+    problems += [f'{n} 出现了 {names.count(n)} 次：同一段不能算两遍' for n in sorted(set(names)) if names.count(n) > 1]
+    parts, after = list(by_id.values()), {}
     for p in parts:
         parent = p.config['resumed_from']
-        if parent and parent not in by_id:
+        if parent == p.dir.name:
+            problems.append(f'{p.dir.name} 记录为续采自它自己')
+        elif parent and parent not in by_id:
             problems.append(f'{p.dir.name} 续采自 {parent}，但没有找到（或没有通过读取）那个目录')
         elif parent in after:
             problems.append(f'{parent} 被续采了两次：{after[parent].dir.name} 和 {p.dir.name}')
@@ -189,6 +193,10 @@ def chains(parts):
             while batch[-1].dir.name in after:
                 batch.append(after[batch[-1].dir.name])
             out.append(batch)
+    used = {p.dir.name for batch in out for p in batch}
+    lost = [p.dir.name for p in parts if p.dir.name not in used]
+    if lost:            # 自指、循环或缺少前一段：从任何起点都走不到
+        problems.append(f'{"、".join(lost)} 不属于任何完整的批次（续采关系自指、成环或缺少起始段）')
     return out, problems
 
 
@@ -229,7 +237,7 @@ def main(argv=None):
         for line in found:
             print(f'✗ {line}')
         problems += found
-    ok = not failed and not problems
+    ok = bool(batches) and not failed and not problems
     print('\n结论：' + ('完整，通过' if ok else f'未通过（{failed} 个目录有问题，整批问题 {len(problems)} 个）'))
     return 0 if ok else 1
 

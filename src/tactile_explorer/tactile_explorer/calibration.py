@@ -11,14 +11,16 @@ CSV 直接用记录目录里的 presses.csv 的副本，填好 label 列：
 """
 import csv
 import hashlib
+import json
 import math
 import statistics
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .planner import Cell
-from .press import PressParams, Stop, judge_levels
+from .press import PressParams, Quality, Stop, judge_levels
+from .provenance import code_sha256
 
 LABELS = ('hard', 'soft', 'soft_edge')
 STEEL = 'steel'
@@ -26,6 +28,7 @@ FIT_MIN = {'steel': 3, 'hard': 3, 'soft': 3, 'soft_edge': 3}
 CHECK_MIN = {'hard': 2, 'soft': 2, 'soft_edge': 2}
 MIN_COMPLIANCE = -PressParams.depth_tol / 2   # 末段力差约 2 N；比它更负就不是读数误差 (mm/N)
 COMPLIANCE_TOL = 1e-3   # 日志小数位数造成的差异上限 (mm/N)
+STEEL_LEVELS = 3         # 钢块至少要有这么多级，末段柔度才可信
 VERDICTS = ('硬', '软', '不确定', '无效')
 NAMES = {'steel': '钢块', 'hard': '硬', 'soft': '软', 'soft_edge': '邻硬软'}
 
@@ -42,6 +45,15 @@ class Press:
     def usable(self):
         """测量有效，可以用来拟合。"""
         return self.row['quality'] in ('ok', 'uncertain') and self.row.get('counted', '1') != '0'
+
+    def compliance(self):
+        """由逐级数据重新算出的末段总柔度 (mm/N)；算不出来时为 None，这样的记录不能用于拟合。"""
+        if not self.usable or not self.staged or Stop[self.row['stop']] not in (Stop.HARD, Stop.DEPTH, Stop.MAX_FORCE):
+            return None
+        if self.label == STEEL and len(self.levels) < STEEL_LEVELS:
+            return None
+        again = self.replay(replace(PressParams(), max_slip=math.inf))   # c0 = 0：只看原始位移
+        return again.compliance if again.quality is not Quality.INVALID else None
 
     @property
     def staged(self):
@@ -120,7 +132,7 @@ def read_labeled(path, levels_path=None):
 
 
 def _require(presses, minimum, what):
-    have = Counter(p.label for p in presses if p.usable)
+    have = Counter(p.label for p in presses if p.compliance() is not None)
     short = [f'{NAMES[k]} {have[k]}/{n}' for k, n in minimum.items() if have[k] < n]
     if short:
         raise ValueError(f'{what}有效次数不够：{"，".join(short)}')
@@ -129,13 +141,7 @@ def _require(presses, minimum, what):
 def fit_c0(presses):
     """厚钢块上测得的总柔度中位数 (mm/N)。"""
     _require(presses, {STEEL: FIT_MIN[STEEL]}, '')
-    values = []
-    for p in presses:
-        if p.label == STEEL and p.usable:
-            if not p.row.get('compliance'):
-                raise ValueError(f'第 {p.line} 行：钢块记录没有 compliance（只有逐级加力的数据能求 c0）')
-            values.append(p.number('compliance'))
-    c0 = statistics.median(values)
+    c0 = statistics.median(p.compliance() for p in presses if p.label == STEEL and p.compliance() is not None)
     if not c0 >= MIN_COMPLIANCE:
         raise ValueError(f'厚钢块的柔度为 {c0:.3f} mm/N，明显为负：请检查位移测量和坐标方向')
     return max(0.0, c0)
@@ -147,16 +153,13 @@ def stiffness_rows(presses, c0, k_max=PressParams.k_max):
     for p in presses:
         if p.label == STEEL or not p.usable:
             continue
-        if p.row.get('compliance'):
-            own = p.number('compliance') - c0
-            if not own >= MIN_COMPLIANCE:
-                raise ValueError(f'第 {p.line} 行：扣除 c0 后柔度为 {own:.3f} mm/N，明显为负：请检查 c0 和坐标方向')
-            out.append((p.label, k_max if own * k_max < 1 else 1 / own))
+        total = p.compliance()
+        if total is None:       # 级数不够、超时或旧方法的记录：无法由原始数据复算，不用来拟合
             continue
-        k = p.number('stiffness') or p.number('effective_stiffness')
-        if not (math.isfinite(k) and k > 0):
-            raise ValueError(f'第 {p.line} 行：没有可用的刚度数据，不能用来拟合')
-        out.append((p.label, k))
+        own = total - c0
+        if not own >= MIN_COMPLIANCE:
+            raise ValueError(f'第 {p.line} 行：扣除 c0 后柔度为 {own:.3f} mm/N，明显为负：请检查 c0 和坐标方向')
+        out.append((p.label, k_max if own * k_max < 1 else 1 / own))
     return out
 
 
@@ -221,7 +224,44 @@ def evaluate(presses, params):
     return r
 
 
-def release_problems(report, presses, params, record):
+REAL_BACKENDS = ('panda',)    # 只有这些来源的数据能支持真机放行
+
+
+def read_sources(presses, csv_path):
+    """每个 run_id 的采集来源和当时生效的按压参数。
+
+    依次找 CSV 同目录的 <run_id>.run.json、run.json，以及上一级的 <run_id>/run.json。返回 {run_id: 内容或 None}。
+    """
+    folder, out = Path(csv_path).resolve().parent, {}
+    for run_id in {p.key[0] for p in presses}:
+        out[run_id] = None
+        for f in (folder / f'{run_id}.run.json', folder / 'run.json', folder.parent / run_id / 'run.json'):
+            try:
+                info = json.loads(f.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if isinstance(info, dict) and info.get('run_id') == run_id:
+                out[run_id] = {'backend': (info.get('config') or {}).get('backend'), 'press': info.get('press'),
+                               'program': (info.get('program') or {}).get('code_sha256')}
+                break
+    return out
+
+
+def source_problems(sources, params=None):
+    """采集来源是否齐全、是否来自真机；给出 params 时还要求采集时生效的参数与它完全相同。"""
+    out = [f'{r} 没有 run.json，不能证明数据从哪里来、用的什么参数' for r, s in sources.items() if s is None]
+    for r, s in sources.items():
+        if s is None:
+            continue
+        if s['backend'] not in REAL_BACKENDS:
+            out.append(f'{r} 来自 {s["backend"]}，不是真机数据')
+        if params is not None and s['press'] != params.to_dict():
+            diff = [k for k, v in params.to_dict().items() if (s['press'] or {}).get(k) != v]
+            out.append(f'{r} 采集时生效的参数与冻结配置不同：{"、".join(diff) or "字段不全"}')
+    return out
+
+
+def release_problems(report, presses, params, record, sources=None):
     """核对集能否支持真机放行：返回不满足的条件。record：标定时写的 *.calib.json，没有则为 None。"""
     out = []
     for k, n in CHECK_MIN.items():
@@ -238,9 +278,13 @@ def release_problems(report, presses, params, record):
     if record is None:
         return [*out, '没有标定记录（*.calib.json），不能证明核对集与拟合数据相互独立']
     if not record['releasable']:
-        out.append('这份配置标定时没有钢块数据，只能用于仿真')
-    if record['params'] != {k: getattr(params, k) for k in record['params']}:
-        out.append('配置在标定之后改过，与标定记录不符')
+        out.append('这份配置只能用于仿真：' + '；'.join(record.get('limits') or ['标定时没有钢块数据']))
+    if record.get('format') != RECORD_FORMAT:
+        out.append('标定记录是旧格式，没有保存完整的生效参数，请重新标定')
+    elif record['params'] != params.to_dict():
+        diff = [k for k, v in params.to_dict().items() if record['params'].get(k) != v]
+        out.append(f'配置在标定之后改过，与标定记录不符：{"、".join(diff)}')
+    out += source_problems(sources or {}, params) if sources else ['没有采集来源，不能证明核对集的参数']
     used = {tuple(k) for k in record['presses']}
     again = [p for p in presses if p.key in used]
     if again:
@@ -248,8 +292,12 @@ def release_problems(report, presses, params, record):
     return out
 
 
-def calibration_record(presses, params, releasable, source):
-    """随阈值一起保存：用了哪些按压、能否用于真机。盲测时用来核对独立性。"""
-    return {'params': params, 'releasable': releasable, 'presses': [list(p.key) for p in presses],
+RECORD_FORMAT = 2
+
+
+def calibration_record(presses, params, limits, source, sources):
+    """随阈值一起保存：全部生效参数（含默认值）、用了哪些按压、来源、能否用于真机。盲测时用来核对独立性。"""
+    return {'format': RECORD_FORMAT, 'params': params.to_dict(), 'releasable': not limits, 'limits': limits,
+            'sources': sources, 'code_sha256': code_sha256(), 'presses': [list(p.key) for p in presses],
             'counts': dict(Counter(p.label for p in presses if p.usable)),
             'source': str(source), 'source_sha256': hashlib.sha256(Path(source).read_bytes()).hexdigest()}

@@ -59,6 +59,7 @@ class ExplorerNode(Node):
         self.goal = tuple(int(v) for v in p('goal', [N - 1, N - 1]).value)
         self.probe_offset = float(p('probe_offset', 0.0).value)  # 末端坐标原点到探头尖端的距离 (m)
         self.wrench_timeout = float(p('wrench_timeout_ms', 100.0).value) / 1e3
+        p('backend', 'ros2')         # 数据来自哪种从端：mock_follower / gazebo / panda。只写进记录，标定放行时检查
         self.max_rate = float(p('max_rate_hz', 250.0).value)
         self.log_dir = p('log_dir', 'logs/explore').value
         self.name = p('trial_name', '').value
@@ -96,6 +97,7 @@ class ExplorerNode(Node):
         self.tip = None
         self.trail = deque(maxlen=1500)
         self.saved, self.retry_at = False, 0.0
+        self.closing = False         # 已要求重开，这一局不再更新，等记录保存成功
 
         self.markers = self.create_publisher(MarkerArray, '/explore/markers', LATCHED)
         self.advice_pub = self.create_publisher(String, '/explore/advice', LATCHED)
@@ -117,12 +119,13 @@ class ExplorerNode(Node):
 
     # ---------------- 流程 ----------------
     def begin(self):
-        self.session = Session(RoutePlanner(self.start, self.goal, self.times), PressDetector(self.press_params),
-                               self.cell * 1e3, self.time_limit,
-                               self.truth.is_soft if self.simulated and self.truth else None)
-        self.recorder = Recorder(self.log_dir, self.name)
-        self.recorder.begin({'backend': 'ros2', **self.config}, self.truth, session=self.session)
-        self.saved, self.result = False, None
+        session = Session(RoutePlanner(self.start, self.goal, self.times), PressDetector(self.press_params),
+                          self.cell * 1e3, self.time_limit,
+                          self.truth.is_soft if self.simulated and self.truth else None)
+        recorder = Recorder(self.log_dir, self.name)
+        recorder.begin(dict(self.config), self.truth, session=session)
+        self.session, self.recorder = session, recorder      # 记录目录建好之后才换成新的一局
+        self.saved, self.closing, self.result = False, False, None
         self.trail.clear()
         self.curve.clear()
         self.clear_markers = True    # 清掉上一局留下的标记
@@ -186,12 +189,17 @@ class ExplorerNode(Node):
             response.success = False
             response.message = '机械臂保护停止还没有解除：人工检查、在 Desk 里解除、重新启动从端程序之后再开局'
             return response
+        self.closing = True          # 从这里起上一局不再更新；没存好就停在这里，由 watch() 定时重试
         if not self.finish():
-            response.success, response.message = False, '上一局的记录还没有保存成功，先检查磁盘空间和目录权限'
+            response.success, response.message = False, '上一局的记录还没有保存成功，正在重试：先检查磁盘空间和目录权限，再重开一次'
             return response
         if self.use_vision and self.vision_cells:
             self.start, self.goal = self.vision_cells
-        self.begin()
+        try:
+            self.begin()
+        except OSError as e:
+            response.success, response.message = False, f'上一局已保存，但新的记录目录建不了：{e}'
+            return response
         response.success, response.message = True, str(self.recorder.dir)
         return response
 
@@ -221,7 +229,7 @@ class ExplorerNode(Node):
 
     def on_press(self, msg):
         self.press, self.press_time = PressTelemetry.from_values(msg.data), time.monotonic()
-        if self.robot_stopped() and self.session is not None and not self.session.finished:
+        if self.robot_stopped() and self.session is not None and not self.session.finished and not self.saved:
             self.session.robot_stop(self.press_time)   # 之后不会再有位姿，在这里直接结束
             self.announce()
             self.finish()
@@ -244,7 +252,7 @@ class ExplorerNode(Node):
         s, now = self.session, time.monotonic()
         if s is None:
             return
-        if s.finished:
+        if s.finished or self.closing:
             if not self.saved and now >= self.retry_at:
                 self.finish()
             return
@@ -292,7 +300,7 @@ class ExplorerNode(Node):
             self.watch()         # 位姿还在，但力或按压状态断了：不能用旧数据继续
             return
         self.recovered()
-        if self.session.finished:
+        if self.session.finished or self.closing:
             return
         x, y, h = (float(v) * 1e3 for v in self.frame.to_board(tip))
         press = self.press if self.press_source == 'assist' else None

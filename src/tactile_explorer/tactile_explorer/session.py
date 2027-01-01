@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from .planner import Cell, N, shortest_path
-from .press import HOLD_REASONS, PAUSE_STOPS, AssistState, AssistTracker, Phase, Quality, Stop, lost_press
+from .press import DATA_GAP, HOLD_REASONS, PAUSE_STOPS, AssistState, AssistTracker, Phase, Quality, Stop, lost_press
 from .route_planner import Option, RoutePlanner
 
 LIFT_MESSAGE = '测量完成，请抬起'
@@ -76,7 +76,7 @@ class Session:
         self._held = False
         self._tracker = AssistTracker(self.detector.params)
         self.routes = self.planner.stats()
-        self._car_time = None
+        self._car_time = self._last_frame = None
         self._refresh()
 
     # ---------------- 查询 ----------------
@@ -138,6 +138,12 @@ class Session:
         if self.t_start is None:
             self.t_start = self._car_time = t
             self.events.append((t, 'start', fmt(self.car)))
+        if self._last_frame is not None and t - self._last_frame > DATA_GAP:
+            # 主循环自己卡住，interrupt() 没有机会运行：从最后一帧起算停车。已经记过停车时不重复记
+            self._hold_car(self._last_frame, '数据中断')
+            if self.detector.phase is not Phase.AIR:
+                self.detector.reset()
+        self._last_frame = t
         self.tick(t)
         if self.finished:
             return []

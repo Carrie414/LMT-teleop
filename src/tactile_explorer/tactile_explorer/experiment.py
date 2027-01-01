@@ -17,7 +17,7 @@ from pathlib import Path
 import yaml
 
 from .calibration import (LABELS, NAMES, STEEL, VERDICTS, calibration_record, compute_thresholds, evaluate, fit_c0, read_labeled,
-                          release_problems, stiffness_rows)
+                          read_sources, release_problems, source_problems, stiffness_rows)
 from .check_run import Run, find_runs
 from .press import PressParams
 from .roster import match, read_roster
@@ -111,6 +111,7 @@ def print_summary(rows, roster=None):
         kind = kinds.get(n, '名单外' if roster else '-')
         if r is None:
             print(n, kind, '没有 result.json 或内容损坏')
+            problems.append(f'{n} 没有 result.json 或内容损坏（留在分母里，不计入平均）')
             continue
         if r['_errors']:
             print(n, kind, STATUS['damaged'])
@@ -167,7 +168,7 @@ def print_report(r):
 
 def calibrate(a):
     presses = read_labeled(a.csv, a.levels)
-    steel = [p for p in presses if p.label == STEEL and p.usable]
+    steel = [p for p in presses if p.label == STEEL]
     if steel or not a.simulation:
         c0 = fit_c0(presses)                 # 钢块不足 3 次就停，不会默认 c0 = 0
     else:
@@ -179,19 +180,21 @@ def calibrate(a):
     if check.false_pass or check.false_block:
         print_report(check)
         raise ValueError('用新阈值按在线规则重放标定数据就有误判，不输出配置')
-    releasable = not a.simulation
-    head = '' if releasable else '# 仅供仿真：没有经过钢块标定，不能用于真机\n'
+    sources = read_sources(presses, a.csv)
+    limits = (['标定时没有钢块数据，c0 按 0 处理'] if a.simulation else []) + source_problems(sources)
+    releasable = not limits
+    head = '' if releasable else '# 仅供仿真：' + '；'.join(limits) + '。不能用于真机\n'
     # 只写标定得到的三个值，不覆盖接触阈值等其他参数
     Path(a.out).write_text(head + yaml.safe_dump(found, sort_keys=False), encoding='utf-8')
-    _record_path(a.out).write_text(json.dumps(calibration_record(presses, found, releasable, a.csv), ensure_ascii=False,
-                                              indent=2), encoding='utf-8')
+    _record_path(a.out).write_text(json.dumps(calibration_record(presses, params, limits, a.csv, sources),
+                                              ensure_ascii=False, indent=2), encoding='utf-8')
     print(f'软 <= {soft_max:.3f} N/mm，硬 >= {hard_min:.3f} N/mm，之间为不确定；c0 = {c0:.4f} mm/N')
     print(f'已写入 {a.out} 和 {_record_path(a.out)}：把前者的三行合并到 explorer_*.yaml 的 press 部分')
     print(f'从端也要用同样的值：--assist_k_hard={found["k_hard_min"]} --assist_c0={found["c0"]}')
     print('用这份配置重放标定数据（不是盲测成绩）：')
     print_report(check)
     if not releasable:
-        print('注意：--simulation，这份配置不能用于真机')
+        print('注意：这份配置不能用于真机：' + '；'.join(limits))
     return 0
 
 
@@ -202,7 +205,8 @@ def blind(a):
     report = evaluate(presses, params)
     print_report(report)
     problems = release_problems(report, presses, params,
-                                json.loads(record.read_text(encoding='utf-8')) if record.is_file() else None)
+                                json.loads(record.read_text(encoding='utf-8')) if record.is_file() else None,
+                                read_sources(presses, a.csv))
     for line in problems:
         print(f'✗ {line}')
     print('结论：' + ('不满足真机放行条件' if problems else '核对集满足放行条件（只是数据条件，仍需现场验收签字）'))

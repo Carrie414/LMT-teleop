@@ -294,6 +294,7 @@ def test_arrival_around_the_deadline(tmp_path, offset, outcome):
     assert not s.finished and s.car == (3, 4)
     g.fake.t = s.t_start + s.time_limit + offset - 0.005
     s._car_time = 0.0
+    s._last_frame = g.fake.t     # 前面一直有数据，不是主循环卡住
     g.feed([g.fake.frame(0, 0, 20, 0, AssistState.FREE, g.fake.id)])
     run = g.finish()
     assert g.result['outcome'] == outcome and run.errors == []

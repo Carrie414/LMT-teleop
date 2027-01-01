@@ -255,9 +255,12 @@ def result_for(k, c0=0.0, params=PressParams()):
     return judge_levels(levels, stop, params, end)
 
 
-def labeled(root, name, rows):
-    """rows：[(标签, PressResult)]。写成与真实记录相同的 presses.csv + levels.csv。"""
+def labeled(root, name, rows, params=PressParams(), backend='panda'):
+    """rows：[(标签, PressResult)]。写成与真实记录相同的 run.json + presses.csv + levels.csv。
+
+    backend 只是测试里填的来源，用来检查放行规则；数据是合成的。"""
     rec = Recorder(root, name)
+    rec.begin({'backend': backend}, params=params)
     for i, (label, r) in enumerate(rows, start=1):
         rec.press(PressRecord(i, float(i), (0, 1), (0, 1), True, 1, r, r.verdict, routes=NO_ROUTES, t_start=i - 0.5), label)
     rec.close()
@@ -297,7 +300,7 @@ BLIND = [('hard', 8), ('hard', 7.5), ('soft', 0.4), ('soft', 0.39), ('soft_edge'
 
 def test_independent_check_set_passes(calibrated, tmp_path, capsys):
     _, params, out = calibrated
-    path = labeled(tmp_path, 'blind', rows_for(BLIND, params))
+    path = labeled(tmp_path, 'blind', rows_for(BLIND, params), params)
     assert experiment.main(['blind', str(path), '--params', str(out)]) == 0
     text = capsys.readouterr().out
     assert '共 6 次：正确 6，错误 0，不确定 0，无效 0' in text and '满足放行条件' in text

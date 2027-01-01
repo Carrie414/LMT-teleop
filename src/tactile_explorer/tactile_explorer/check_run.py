@@ -32,7 +32,8 @@ SLACK = 2e-3        # 不同日志之间对时刻的余量 (s)
 TICK = 1.1e-4       # CSV 里的时刻保留 4 位小数；只用来对账，不用来判断是否超时
 FRAME = 0.02        # 只为兼容 2027-01-01 之前的日志：那时恢复后的一步从最后一个停车帧算起，比 release 早一帧 (s)
 SCORING = 'time_efficiency_v1'   # 这里复算的是这一版评分规则
-MIN_FORCE_STEP = 0.3   # 力差小于它的停止点不参与计算 (N)
+MIN_FORCE_STEP = 0.3   # 力差小于它时刚度没有意义 (N)
+ROUND = 1e-4           # 日志里的力和深度保留 4 位小数
 
 
 def name(cell):
@@ -244,8 +245,17 @@ class Run:
 
         def own(a, b):
             return (b[1] - a[1]) / (b[0] - a[0]) - c0
-        if any(b[0] <= a[0] for a, b in zip(points, points[1:])):
-            self.bad(f'第 {i} 次按压的力没有逐级增加')
+        # 与在线相同的有效性要求；日志保留 4 位小数，两个数相减最多差 1e-4
+        if any(b[0] - a[0] < MIN_FORCE_STEP - ROUND for a, b in zip(points, points[1:])):
+            self.bad(f'第 {i} 次按压的相邻两级力差不足 {MIN_FORCE_STEP} N，不能算刚度')
+            return
+        pairs = [(b[0] - a[0], b[1] - a[1]) for j, a in enumerate(points) for b in points[j + 1:]]
+        tol = params['depth_tol'] + ROUND
+        if any(dx < -tol for _, dx in pairs):
+            self.bad(f'第 {i} 次按压的力在增加，深度却反向，不应得出结论')
+            return
+        if any(dx - c0 * df < -tol - ROUND * c0 for df, dx in pairs):
+            self.bad(f'第 {i} 次按压扣除 c0 后位移明显为负，不应得出结论')
             return
         parts = [own(a, b) for a, b in zip(points, points[1:])]
         if p['stop'] == 'HARD':
@@ -274,7 +284,6 @@ class Run:
         gaps = [(a, b) for a, b in zip(times, times[1:]) if b - a > 0.3]
         if gaps:
             self.notes.append(f'轨迹有 {len(gaps)} 处超过 0.3 s 的中断，最长 {max(b - a for a, b in gaps):.2f} s')
-        size = self.run.get('cell_size')
         for p in self.presses:
             if not finite(p['t_start'], p['t']):
                 continue
@@ -283,16 +292,34 @@ class Run:
             if not rows:
                 self.bad(f'第 {p["index"]} 次按压期间没有轨迹数据，请检查时钟是否一致')
                 continue
-            _, x, y, _, _ = rows[0]           # 接触瞬间的位置决定按的是哪一格
+            contact = self._contact(p['t_start'], rows)
+            if contact is None:
+                self.bad(f'第 {p["index"]} 次按压的接触时刻有多帧，位置落在不同的格子，无法确定按的是哪一格')
+                continue
+            x, y = contact                    # 接触瞬间的位置决定按的是哪一格
             p['xy'] = x, y
             if not finite(x, y):
                 self.bad(f'第 {p["index"]} 次按压接触时的位置不是有效数字')
                 continue
-            r, c = math.floor(N / 2 - y / size), math.floor(x / size + N / 2)
-            at = (r, c) if 0 <= r < N and 0 <= c < N else None
+            at = self._cell(x, y)
             if at != p['cell']:
                 self.bad(f'第 {p["index"]} 次按压记在 {p["cell"] and name(p["cell"])}，'
                          f'轨迹显示在 {at and name(at)}：检查行列是否写反')
+
+    def _cell(self, x, y):
+        size = self.run['cell_size']
+        r, c = math.floor(N / 2 - y / size), math.floor(x / size + N / 2)
+        return (r, c) if 0 <= r < N and 0 <= c < N else None
+
+    def _contact(self, t, rows):
+        """接触瞬间的 (x, y)：优先时刻完全相同的帧，其次是余量内最近的帧。同样近的几帧落在不同格子时返回 None。"""
+        best = min(abs(r[0] - t) for r in rows)
+        if best > SLACK:                     # 前后都没有足够近的帧：只能用接触之后的第一帧
+            return rows[0][1:3]
+        near_rows = [r for r in rows if abs(r[0] - t) <= best + 1e-9]
+        if all(finite(*r[1:3]) for r in near_rows) and len({self._cell(*r[1:3]) for r in near_rows}) > 1:
+            return None
+        return near_rows[0][1:3]
 
     # ---------------- 地图和路线 ----------------
     def _map(self):
@@ -422,12 +449,26 @@ class Run:
         if {tuple(c) for c in r['passed_soft']} != soft & set(self.trail) or (
                 r['outcome'] == 'false_pass') != bool(r['passed_soft']):
             self.bad(f"passed_soft = {r['passed_soft']} 与小车轨迹、地图或结局不符")
-        route = [tuple(c) for c in r['path']]
-        if r['outcome'] == 'done' and not route or route and (route[-1] != self.goal or any(
-                r['cells'][f'{c[0]},{c[1]}'] != 'HARD' for c in route)):
-            self.bad('path 不是一条全部确认为硬格、通往终点的路线')
+        self._path([tuple(c) for c in r['path']])
         if (r['outcome'] == 'done') != (self.trail[-1] == self.goal):
             self.bad(f'结局是 {r["outcome"]}，小车最后停在 {name(self.trail[-1])}')
+
+    def _path(self, route):
+        """path 是最后采用的路线（不含折返），与 car_trail（实际轨迹）不同：逐格相邻、不重复、全部确认为硬格。"""
+        if not route:
+            if self.result['outcome'] == 'done':
+                self.bad('到达终点却没有 path')
+            return
+        cells = self.result['cells']
+        if any(f'{c[0]},{c[1]}' not in cells for c in route):
+            self.bad('path 里有板外的格子')
+            return
+        if route[-1] != self.goal or any(cells[f'{c[0]},{c[1]}'] != 'HARD' for c in route):
+            self.bad('path 不是一条全部确认为硬格、通往终点的路线')
+        if any(b not in neighbours(a) for a, b in zip(route, route[1:])) or len(set(route)) != len(route):
+            self.bad('path 不是逐格相邻的路线，或重复经过同一格')
+        if route[0] != self.start and route[0] not in self.trail:      # 退路断开时从小车当时的位置出发
+            self.bad(f'path 的起点 {name(route[0])} 既不是起点，小车也没有到过')
 
     def _stopped_before_start(self, kinds):
         """还没收到第一帧就保护停止：只有停止时刻，没有起点、用时、按压和小车移动。"""

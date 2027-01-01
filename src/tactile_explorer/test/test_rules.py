@@ -519,8 +519,8 @@ def test_follower_restart_does_not_swallow_presses():
     assert len(s.presses) == 3 and s.planner.cells[(0, 2)] is Cell.HARD and not any('没有停止原因' in m for m in said)
 
 
-def one_step_from_goal():
-    """路线已打通，小车停在 E4，下一帧就会开进终点 E5。"""
+def one_step_from_goal(wait=0.0):
+    """路线已打通，小车停在 E4，下一帧就会开进终点 E5。wait：又过了这么久，期间一直有数据。"""
     s, fake = real_session(), FakePress()
     trail = [(0, 0), (0, 1), (0, 2), (1, 2), (1, 3), (1, 4), (2, 4), (3, 4)]
     for cell in (*trail, (4, 4)):
@@ -528,6 +528,8 @@ def one_step_from_goal():
     s.update(*fake.frame(0, 0, 20, 0, AssistState.FREE, 0))
     s._refresh()
     s.car, s.car_trail = trail[-1], list(trail)
+    fake.t += wait
+    s._last_frame = fake.t
     return s, fake
 
 
@@ -548,6 +550,7 @@ def must_stay(s, fake, outcome):
 def test_time_limit_is_checked_before_arrival(tmp_path, late, outcome):
     """这一帧小车本来会到终点：差 0.01 s 到上限算成功，到了上限就是超时。"""
     s, fake = one_step_from_goal()
+    s._last_frame = s.t_start + s.time_limit
     s.update(s.t_start + s.time_limit + late, *fake.frame(0, 0, 20, 0, AssistState.FREE, 0)[1:])
     assert s.outcome is outcome
     if outcome is Outcome.TIMEOUT:
@@ -562,15 +565,13 @@ def test_robot_stop_wins_over_timeout_in_the_same_frame():
 
 
 def test_control_case_reaches_goal_in_one_frame():
-    s, fake = one_step_from_goal()
-    fake.t += 5
+    s, fake = one_step_from_goal(wait=5)
     s.update(*fake.frame(0, 0, 20, 0, AssistState.FREE, 0))
     assert s.outcome is Outcome.DONE and s.car == (4, 4)     # 没有故障时，这一帧确实会到终点
 
 
 def test_robot_stop_wins_over_arrival_in_the_same_frame(tmp_path):
-    s, fake = one_step_from_goal()
-    fake.t += 5
+    s, fake = one_step_from_goal(wait=5)
     s.update(*fake.frame(0, 0, 5, 0, AssistState.LOAD, 0, Stop.ROBOT_STOP))
     must_stay(s, fake, Outcome.FAULT)
     r = Recorder(tmp_path).finish(s, truth=load_board(2))
@@ -638,8 +639,7 @@ def test_time_limit_still_counts_while_paused():
 
 
 def test_arrival_is_not_overwritten_by_a_later_stop():
-    s, fake = one_step_from_goal()
-    fake.t += 5
+    s, fake = one_step_from_goal(wait=5)
     s.update(*fake.frame(0, 0, 20, 0, AssistState.FREE, 0))
     s.robot_stop(s.t_end + 1)
     assert s.outcome is Outcome.DONE                 # 已经到达之后才急停，成绩有效
@@ -808,8 +808,7 @@ def test_online_planner_cannot_see_the_truth():
 
 def test_no_score_without_matching_truth(tmp_path):
     def finished():
-        s, fake = one_step_from_goal()
-        fake.t += 5
+        s, fake = one_step_from_goal(wait=5)
         s.update(*fake.frame(0, 0, 20, 0, AssistState.FREE, 0))
         assert s.outcome is Outcome.DONE
         return s
