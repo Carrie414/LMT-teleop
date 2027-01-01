@@ -23,11 +23,6 @@ from .press import BOUNDS, PressParams
 FORMAT = 1
 
 
-def params_version(params):
-    """同一组生效参数总是得到同一个版本号。从端配置里的 assist_param_version 也用它。"""
-    return hashlib.sha256(json.dumps(params.to_dict(), sort_keys=True).encode()).hexdigest()[:12]
-
-
 def _seal(data):
     return hashlib.sha256(json.dumps({k: v for k, v in data.items() if k != 'sha256'}, sort_keys=True,
                                      ensure_ascii=False).encode()).hexdigest()
@@ -53,7 +48,7 @@ def build(board_id, tables, params_file):
     data = {'format': FORMAT, 'board_id': board_id, 'created': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
             'units': {'stiffness': 'N/mm', 'compliance': 'mm/N', 'force': 'N', 'length': 'mm'},
             'releasable': calib['releasable'], 'limits': calib['limits'], 'params': params.to_dict(),
-            'params_version': params_version(params), 'sources': sources,
+            'params_version': params.version(), 'sources': sources,
             'steel': view['steel'], 'materials': view['materials'], 'cells': view['cells']}
     data = json.loads(json.dumps(data))      # 元组变成列表，指纹才与读回来的一致
     return {**data, 'sha256': _seal(data)}

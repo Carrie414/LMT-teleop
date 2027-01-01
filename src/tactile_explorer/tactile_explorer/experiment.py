@@ -248,7 +248,10 @@ def calibrate(a):
     print(f"软 <= {found['k_soft_max']:.3f}，中 {found['k_medium_min']:.3f}–{found['k_medium_max']:.3f}，硬 >= "
           f"{found['k_hard_min']:.3f} N/mm，之间的空隙要复测；c0 = {c0:.4f} mm/N")
     print(f'已写入 {a.out} 和 {_record_path(a.out)}：把前者的内容合并到 explorer_*.yaml 的 press 部分')
-    print(f'从端也要用同样的值：--assist_k_hard={found["k_hard_min"]} --assist_c0={found["c0"]}')
+    conf = Path(a.out).with_suffix('.assist.conf')
+    conf.write_text(head + '# 从端（follower_panda、Gazebo 控制器、mock_follower）必须使用的值，抄进它的配置文件\n'
+                    + ''.join(f'{k} = {v}\n' for k, v in params.assist_values().items()), encoding='utf-8')
+    print(f'从端也要用同样的值：{conf}（探索节点会核对，不一致就拒绝开局）')
     print('用这份配置重放标定数据（不是盲测成绩）：')
     print_report(check)
     if not releasable:

@@ -105,7 +105,9 @@ def test_every_backend_gets_the_same_snapshot(tmp_path):
     args = dict(a[2:].split('=', 1) for a in s.follower_args())
     mock = [float(v) for v in args['board_k_cells'].split(',')]
     sdf = make_sdf(s)
-    gazebo = [float(v) for v in re.findall(r'<spring_stiffness>([\d.]+)<', sdf)]
+    springs = [float(v) for v in re.findall(r'<spring_stiffness>([\d.]+)<', sdf)]
+    # 换算回静止时的力 / 位移：写进 SDF 的数值补偿了物理引擎在 1 ms 步长下的偏差
+    gazebo = [k / (1 + (d * 1e-3 + k * 1e-6) / 0.5) for k, d in zip(springs, s.damping)]
     assert len(mock) == len(gazebo) == 25 and args['board_map'] == '/'.join(s.board.materials)
     for k, a, g in zip(s.stiffness, mock, gazebo):
         assert a == pytest.approx(k * 1000, rel=1e-4) and g == pytest.approx(k * 1000, rel=1e-4)

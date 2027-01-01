@@ -28,7 +28,7 @@ from .board_record import load as load_record, press_params
 from .geometry import BoardFrame
 from .maps import HARD, MEDIUM, MEDIUM_SHARE, make_board
 from .planner import N
-from .press import DATA_GAP, AssistState, Phase, PressDetector, PressParams, Stop
+from .press import DATA_GAP, AssistState, Phase, PressDetector, PressParams, Stop, assist_mismatch
 from .protocol import PressTelemetry
 from .recorder import Recorder
 from .route_planner import RoutePlanner, Times
@@ -90,6 +90,13 @@ class ExplorerNode(Node):
             self.press_params = press_params(data, self.press_params)
             self.meta.update(board_id=data['board_id'], params_version=data['params_version'])
             self.config.update({f'press.{k}': v for k, v in self.press_params.to_dict().items()})
+        conf = p('assist_conf', '').value         # 从端的配置文件：真机和 Gazebo 必须给出，两边参数不一致就不开局
+        if conf and self.press_source == 'assist':
+            wrong = assist_mismatch(conf, self.press_params)
+            if wrong:
+                raise ValueError(f'从端配置 {conf} 与探索程序不一致：{"；".join(wrong)}')
+        elif self.press_source == 'assist' and self.config['backend'] in ('panda', 'gazebo'):
+            raise ValueError('逐级加力需要 assist_conf：写明从端用的配置文件，用来核对参数版本')
         if self.cell <= 0:
             raise ValueError('cell_size 必须 > 0')
         if self.truth and not self.use_vision and (self.truth.start, self.truth.goal) != (self.start, self.goal):
@@ -122,8 +129,11 @@ class ExplorerNode(Node):
         if self.use_vision:
             self.create_subscription(PoseStamped, '/board/pose', self.on_board, LATCHED)
             self.create_subscription(Int32MultiArray, '/board/start_goal', self.on_start_goal, LATCHED)
-            self.get_logger().info('等待 vision_node 给出板的位姿和起终点')
-        self.vision_cells = None
+            self.create_subscription(String, '/board/status', self.on_board_status, LATCHED)
+            self.get_logger().info('等待 board_vision 给出板的位姿、起终点，并通过 5 点验收')
+        self.vision_cells = self.next_frame = None
+        self.board_stale = False     # 这一局开始之后板动过或重新定位过：即使又验收通过，也要重新开局
+        self.board = {'state': 'searching', 'passed': False}     # 视觉定位的状态；不用视觉时不看它
         self.create_service(Trigger, '/explore/reset', self.on_reset)
         self.create_timer(0.05, self.watch)
         self.create_timer(DISPLAY_PERIOD, self.draw)
@@ -139,6 +149,7 @@ class ExplorerNode(Node):
         recorder.begin(dict(self.config), self.truth, session=session, scene=self.scene)
         self.session, self.recorder = session, recorder      # 记录目录建好之后才换成新的一局
         self.saved, self.closing, self.result = False, False, None
+        self.board_stale = False
         self.trail.clear()
         self.curve.clear()
         self.clear_markers = True    # 清掉上一局留下的标记
@@ -198,6 +209,9 @@ class ExplorerNode(Node):
         if self.session is None:
             response.success, response.message = False, '还没有板的位姿'
             return response
+        if self.board_problem():
+            response.success, response.message = False, f'{self.board_problem()}：先 /board/relocate，再用 /board/check_point 验收'
+            return response
         if self.robot_stopped():
             response.success = False
             response.message = '机械臂保护停止还没有解除：人工检查、在 Desk 里解除、重新启动从端程序之后再开局'
@@ -208,6 +222,7 @@ class ExplorerNode(Node):
             return response
         if self.use_vision and self.vision_cells:
             self.start, self.goal = self.vision_cells
+            self.frame = self.next_frame
         try:
             self.begin()
         except OSError as e:
@@ -219,10 +234,27 @@ class ExplorerNode(Node):
     # ---------------- 输入 ----------------
     def on_board(self, msg):
         p, q = msg.pose.position, msg.pose.orientation
-        if self.session is not None and self.session.presses:
-            return  # 已开始按压：冻结标定，避免中途跳变；移动板之后调用 /explore/reset
-        self.frame = BoardFrame.from_pose((p.x, p.y, p.z), (q.x, q.y, q.z, q.w))
+        self.next_frame = BoardFrame.from_pose((p.x, p.y, p.z), (q.x, q.y, q.z, q.w))
+        self.try_vision_start()      # 一局开始后坐标冻结：新的位姿只在下一局使用，按压途中不会突然切换
+
+    def on_board_status(self, msg):
+        before, self.board = self.board, json.loads(msg.data)
+        self.board_stale = self.board_stale or self.session is not None and not self.board['passed']
+        if self.board['state'] == 'moved' and before['state'] != 'moved':
+            text = '实验板被移动，本局已暂停（计时不停）：请固定好板，重新定位并验收，再重新开局'
+            self.get_logger().error(text)
+            self.set_text(text)
         self.try_vision_start()
+
+    def board_problem(self):
+        """视觉定位不允许现在探索的原因；没有问题返回 None。短时遮挡不算问题。"""
+        if not self.use_vision or self.board['passed']:
+            return None
+        return '实验板被移动' if self.board['state'] == 'moved' else '板的定位还没有通过验收'
+
+    def board_changed(self):
+        """本局的坐标是否已经作废。"""
+        return self.use_vision and self.session is not None and self.board_stale
 
     def on_start_goal(self, msg):
         if len(msg.data) == 4:
@@ -230,8 +262,9 @@ class ExplorerNode(Node):
             self.try_vision_start()
 
     def try_vision_start(self):
-        if self.session is None and self.frame is not None and self.vision_cells:
+        if self.session is None and self.next_frame is not None and self.vision_cells and self.board_problem() is None:
             self.start, self.goal = self.vision_cells
+            self.frame = self.next_frame
             if self.truth and (self.truth.start, self.truth.goal) != (self.start, self.goal):
                 self.get_logger().warn('视觉识别的起终点与 truth_map 布局不符，核验结果不可信')
             self.begin()
@@ -258,7 +291,9 @@ class ExplorerNode(Node):
             needed.append(('按压状态', self.press_time if self.press else None, PRESS_TIMEOUT))
         else:
             needed.append(('力', self.force_time, self.wrench_timeout))
-        return [name for name, at, limit in needed if at is None or now - at > limit]
+        names = [name for name, at, limit in needed if at is None or now - at > limit]
+        # 板动了之后，坐标和格子对不上：和数据中断一样停住小车、作废按压，直到重新开局
+        return [*names, '板定位'] if self.board_changed() else names
 
     def watch(self):
         """定时检查，不依赖任何一路数据到达：计时、超时，以及数据中断时的暂停。"""
@@ -279,7 +314,8 @@ class ExplorerNode(Node):
             seen = self.pose_time or self.force_time or self.press_time
             if seen and not self.silent and now - self.missing_since > WARN_AFTER:
                 self.silent = True
-                text = f"从端数据中断（{'、'.join(names)}），已暂停：请检查从端程序和网络，恢复后自动继续（计时不停）"
+                text = ('板动过或重新定位过，本局已暂停（计时不停）：验收通过后请重新开局' if self.board_changed() else
+                        f"从端数据中断（{'、'.join(names)}），已暂停：请检查从端程序和网络，恢复后自动继续（计时不停）")
                 self.get_logger().warn(text)
                 self.set_text(text)
         else:

@@ -18,6 +18,7 @@
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 
+#include "teleop_common/press_assist.hpp"
 #include "teleop_common/protocol.hpp"
 #include "teleop_common/udp.hpp"
 
@@ -79,11 +80,8 @@ class UdpMonitor : public rclcpp::Node {
       // 每包都发：探索节点靠它判断从端数据有没有中断，机械臂保护停止也由它通知
       {
         std_msgs::msg::Float64MultiArray m;
-        m.data = {double(p.press_id), double(p.press_done_id), double(p.press_state), double(p.press_stop),
-                  double(p.press_levels), double(p.press_bounces), p.press_target, p.press_force, p.press_depth,
-                  p.press_peak, p.press_end_force, p.press_end_depth};
-        for (float v : p.press_level_force) m.data.push_back(v);
-        for (float v : p.press_level_depth) m.data.push_back(v);
+        const auto v = pressValues(p);
+        m.data.assign(v.begin(), v.end());
         press_pub_->publish(m);
       }
       pose_pub_->publish(pose);

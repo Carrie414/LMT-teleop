@@ -15,7 +15,9 @@ set(THIS_PACKAGE_DEPS
   pluginlib
   rclcpp
   rclcpp_lifecycle
-  realtime_tools)
+  realtime_tools
+  std_msgs
+  teleop_common)
 
 find_package(ament_cmake REQUIRED)
 find_package(Eigen3 REQUIRED)
@@ -27,7 +29,7 @@ add_library(${PROJECT_NAME} SHARED src/cartesian_impedance_teleop_controller.cpp
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
-target_link_libraries(${PROJECT_NAME} Eigen3::Eigen)
+target_link_libraries(${PROJECT_NAME} Eigen3::Eigen teleop_common::teleop_common)
 ament_target_dependencies(${PROJECT_NAME} ${THIS_PACKAGE_DEPS})
 target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra)
 

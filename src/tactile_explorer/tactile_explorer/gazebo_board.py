@@ -14,7 +14,21 @@ from .planner import N
 from .scene import N_PER_M, make_scene
 
 
-def make_sdf(scene, origin=(0.5, 0.0, 0.30), yaw_deg=-90.0, cell=0.04, gap=0.001, travel=0.03, mass=0.05):
+STEP = 0.001      # Gazebo 物理步长 (s)，empty.sdf 的默认值
+
+
+def joint_spring(k, d, mass, dt=STEP):
+    """写进 SDF 的弹簧刚度 (N/m)，使压板静止时的 力 / 位移 正好等于 k。
+
+    DART 把关节弹簧和阻尼按隐式处理，接触力另外求解；压板很轻时，静态位移会偏大 1 + (d·dt + k·dt²) / m 倍
+    （2027-01-02 用砝码静压验证：50 g 的压板在 2 / 8 N/mm 下偏大 44% / 56%）。这里反过来解出要写的刚度。
+    """
+    if k * dt * dt >= 0.5 * mass:
+        raise ValueError(f'压板质量 {mass} kg 太小，{dt * 1e3:g} ms 步长下算不准 {k:g} N/m 的弹簧')
+    return k * (1 + d * dt / mass) / (1 - k * dt * dt / mass)
+
+
+def make_sdf(scene, origin=(0.5, 0.0, 0.30), yaw_deg=-90.0, cell=0.04, gap=0.001, travel=0.03, mass=0.5):
     """scene：场景快照；origin：板面中心（基座系，m）。SDF 用国际单位：N/m、N·s/m。
 
     格宽 40 mm、模块 39 mm、缝 1 mm，配合约 10 mm 的球形探头使用；法兰直径约 63 mm，不能直接拿来按。"""
@@ -40,7 +54,7 @@ def make_sdf(scene, origin=(0.5, 0.0, 0.30), yaw_deg=-90.0, cell=0.04, gap=0.001
       <parent>base</parent><child>pad_{r}_{c}</child>
       <axis><xyz>0 0 1</xyz>
         <limit><lower>{-travel}</lower><upper>0</upper></limit>
-        <dynamics><spring_reference>0</spring_reference><spring_stiffness>{k:.3f}</spring_stiffness><damping>{d:.2f}</damping></dynamics>
+        <dynamics><spring_reference>0</spring_reference><spring_stiffness>{joint_spring(k, d, mass):.3f}</spring_stiffness><damping>{d:.2f}</damping></dynamics>
       </axis>
     </joint>''')
     return f'''<?xml version="1.0"?>

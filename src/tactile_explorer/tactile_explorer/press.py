@@ -17,9 +17,12 @@
 
 单位：长度 mm，力 N，刚度 N/mm，速度 mm/s，时间 s。
 """
+import hashlib
+import json
 import math
 from dataclasses import asdict, dataclass, field
 from enum import Enum, IntEnum
+from pathlib import Path
 
 from .planner import Cell
 
@@ -83,6 +86,39 @@ class PressParams:
 
     def to_dict(self):
         return asdict(self)
+
+    def version(self):
+        """同一组生效参数总是得到同一个版本号。从端配置里的 assist_param_version 必须与它相同。"""
+        return hashlib.sha256(json.dumps(self.to_dict(), sort_keys=True).encode()).hexdigest()[:12]
+
+    def assist_values(self):
+        """从端必须与这里一致的参数（名称和单位与 press_assist.hpp 相同：N/mm、mm/N、mm）。"""
+        return {'assist_k_hard': self.k_hard_min, 'assist_c0': self.c0, 'assist_depth_tol': self.depth_tol,
+                'assist_max_depth': self.max_depth, 'assist_param_version': self.version()}
+
+
+def read_assist_conf(path):
+    """从端的 key = value 配置文件。"""
+    out = {}
+    for line in Path(path).read_text(encoding='utf-8').splitlines():
+        key, eq, value = line.split('#')[0].partition('=')
+        if eq:
+            out[key.strip()] = value.strip()
+    return out
+
+
+def assist_mismatch(path, params):
+    """从端配置与探索程序的参数哪里不同；空列表 = 一致。两边不一致时，从端停止加力的依据和这里下结论的依据就不是同一套。"""
+    conf, out = read_assist_conf(path), []
+    for k, want in params.assist_values().items():
+        have = conf.get(k, '')
+        try:
+            same = have == want if isinstance(want, str) else abs(float(have) - want) < 1e-9
+        except ValueError:
+            same = False
+        if not same:
+            out.append(f'{k}：从端是 {have or "没有写"}，探索程序是 {want}')
+    return out
 
 
 class AssistState(IntEnum):

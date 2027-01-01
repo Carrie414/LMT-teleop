@@ -18,6 +18,7 @@ add_executable(teleop_bridge src/bridge_node.cpp)
 target_link_libraries(teleop_bridge
   rclcpp::rclcpp
   ${geometry_msgs_TARGETS}
+  ${std_msgs_TARGETS}
   teleop_common::teleop_common)
 target_compile_options(teleop_bridge PRIVATE -Wall -Wextra)
 

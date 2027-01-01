@@ -42,6 +42,7 @@ CallbackReturn CartesianImpedanceTeleopController::on_init() {
     auto_declare<double>("max_angular_velocity", 1.0);        // rad/s
     auto_declare<bool>("follow_target_orientation", true);    // false：保持激活时的姿态
     auto_declare<int>("publish_decimation", 1);               // 每 N 个周期发布一次末端状态
+    auto_declare<std::string>("assist_config", "");          // key = value 文件，空 = 不用逐级加力
     auto_declare<std::vector<double>>("workspace_min", {0.25, -0.40, 0.05});
     auto_declare<std::vector<double>>("workspace_max", {0.75, 0.40, 0.80});
   } catch (const std::exception& e) {
@@ -91,6 +92,33 @@ CallbackReturn CartesianImpedanceTeleopController::on_configure(const rclcpp_lif
 
   robot_model_ = std::make_unique<franka_semantic_components::FrankaRobotModel>(
       arm_id_ + "/" + k_robot_model_interface_name_, arm_id_ + "/" + k_robot_state_interface_name_);
+
+  assist_config_ = node->get_parameter("assist_config").as_string();
+  if (!assist_config_.empty()) {
+    try {
+      teleop::Config c;
+      c.loadFile(assist_config_);
+      if (!c.has("assist_surface_z")) throw std::runtime_error("缺少 assist_surface_z");
+      assist_params_ = teleop::PressAssistParams::fromConfig(c, 0.0, true, max_lin_vel_);
+      noise_n_ = c.getDouble("sim_noise_n", 0.0);
+      noise_m_ = c.getDouble("sim_noise_mm", 0.0) * 1e-3;
+      noise_ = std::make_unique<teleop::BoundedNoise>(static_cast<unsigned>(c.getInt("sim_seed", 1)),
+                                                      c.getDouble("sim_noise_bound", 3.0));
+    } catch (const std::exception& e) {
+      RCLCPP_ERROR(node->get_logger(), "逐级加力配置 %s 无效：%s", assist_config_.c_str(), e.what());
+      return CallbackReturn::ERROR;
+    }
+    operator_sub_ = node->create_subscription<OperatorMsg>(
+        "/teleop/operator", rclcpp::QoS(1).reliable(),
+        [this](std::shared_ptr<OperatorMsg> m) { if (m->data.size() == 3) operator_buffer_.writeFromNonRT(m); });
+    wrench_sub_ = node->create_subscription<WrenchMsg>(
+        "/teleop/ee_wrench", rclcpp::SensorDataQoS().keep_last(1),
+        [this](std::shared_ptr<WrenchMsg> m) { wrench_buffer_.writeFromNonRT(m); });
+    press_pub_raw_ = node->create_publisher<OperatorMsg>("/teleop/press", rclcpp::SensorDataQoS());
+    press_pub_ = std::make_unique<realtime_tools::RealtimePublisher<OperatorMsg>>(press_pub_raw_);
+    press_pub_->msg_.data.resize(teleop::kPressValues);
+    RCLCPP_INFO(node->get_logger(), "逐级加力已启用：板面对应的末端高度 %.3f m，%s", assist_params_.surface_z, assist_config_.c_str());
+  }
 
   target_sub_ = node->create_subscription<geometry_msgs::msg::PoseStamped>(
       target_topic_, rclcpp::QoS(1).reliable(),
@@ -158,6 +186,14 @@ CallbackReturn CartesianImpedanceTeleopController::on_activate(const rclcpp_life
   target_buffer_.writeFromNonRT(nullptr);
   last_msg_.reset();
   cycle_ = 0;
+  if (!assist_config_.empty()) {
+    operator_buffer_.writeFromNonRT(nullptr);
+    wrench_buffer_.writeFromNonRT(nullptr);
+    last_operator_.reset();
+    last_wrench_.reset();
+    operator_age_ = wrench_age_ = 1e9;
+    assist_ = std::make_unique<teleop::PressAssist>(assist_params_, teleop::Vec3(p0.x(), p0.y(), p0.z()));
+  }
 
   RCLCPP_INFO(node->get_logger(), "已激活，位姿 p=(%.3f %.3f %.3f) q=(%.3f %.3f %.3f %.3f)", position_d_.x(),
               position_d_.y(), position_d_.z(), orientation_d_.x(), orientation_d_.y(), orientation_d_.z(),
@@ -194,6 +230,32 @@ void CartesianImpedanceTeleopController::processNewTarget(const geometry_msgs::m
   }
 }
 
+// 逐级加力：输入手的目标和传感器读数，返回这一周期的末端目标。全部判断都在控制循环里完成
+Eigen::Vector3d CartesianImpedanceTeleopController::assistTarget(const Eigen::Vector3d& position, double dt) {
+  constexpr double kCommandTimeout = 0.1, kWrenchTimeout = 0.05;  // s，与 bridge.yaml 的看门狗一致
+  const auto op = *operator_buffer_.readFromRT();
+  const auto w = *wrench_buffer_.readFromRT();
+  operator_age_ = op && op != last_operator_ ? 0.0 : operator_age_ + dt;
+  wrench_age_ = w && w != last_wrench_ ? 0.0 : wrench_age_ + dt;
+  last_operator_ = op;
+  last_wrench_ = w;
+  const bool fresh = op && operator_age_ <= kCommandTimeout;
+  const bool force_ok = w && wrench_age_ <= kWrenchTimeout;
+  // 噪声每个周期只在这里加一次；发布的位姿和外力话题仍是原始值
+  const double fz = (w ? w->wrench.force.z : 0.0) + (*noise_)(noise_n_ + 1e-6);
+  const teleop::Vec3 measured(position.x(), position.y(), position.z() + (*noise_)(noise_m_ + 1e-9));
+  const teleop::Vec3 out = assist_->update(dt, teleop::Vec3(goal_position_.x(), goal_position_.y(), goal_position_.z()),
+                                           op && op->data[1] > 0.5, fresh, force_ok, measured, fz, op && op->data[2] > 0.5);
+  if (cycle_ % 5 == 0 && press_pub_->trylock()) {
+    teleop::MonitorPacket m{};
+    teleop::fillPress(m, assist_->report());
+    const auto v = teleop::pressValues(m);
+    std::copy(v.begin(), v.end(), press_pub_->msg_.data.begin());
+    press_pub_->unlockAndPublish();
+  }
+  return Eigen::Vector3d(out.x, out.y, out.z).cwiseMax(ws_min_).cwiseMin(ws_max_);
+}
+
 CartesianImpedanceTeleopController::Vector7d CartesianImpedanceTeleopController::saturateTorqueRate(
     const Vector7d& tau_d, const Vector7d& tau_prev) const {
   Vector7d out;
@@ -216,15 +278,6 @@ controller_interface::return_type CartesianImpedanceTeleopController::update(con
     last_msg_ = msg;
   }
 
-  // ---- 目标限速（位置 + 姿态） ----
-  Eigen::Vector3d step = goal_position_ - position_d_;
-  const double max_step = max_lin_vel_ * dt;
-  if (step.norm() > max_step) step *= max_step / step.norm();
-  position_d_ += step;
-  const double ang = orientation_d_.angularDistance(goal_orientation_);
-  const double max_ang = max_ang_vel_ * dt;
-  if (ang > 1e-9) orientation_d_ = orientation_d_.slerp(std::min(1.0, max_ang / ang), goal_orientation_);
-
   // ---- 机器人状态与模型 ----
   Vector7d q, dq;
   const bool joints_ok = readJointState(q, dq);
@@ -236,6 +289,16 @@ controller_interface::return_type CartesianImpedanceTeleopController::update(con
   Eigen::Affine3d T(Eigen::Matrix4d::Map(pose_arr.data()));
   const Eigen::Vector3d position = T.translation();
   Eigen::Quaterniond orientation(T.rotation());
+
+  // ---- 目标限速（位置 + 姿态） ----
+  const Eigen::Vector3d goal = assist_ ? assistTarget(position, dt) : goal_position_;
+  Eigen::Vector3d step = goal - position_d_;
+  const double max_step = max_lin_vel_ * dt;
+  if (step.norm() > max_step) step *= max_step / step.norm();
+  position_d_ += step;
+  const double ang = orientation_d_.angularDistance(goal_orientation_);
+  const double max_ang = max_ang_vel_ * dt;
+  if (ang > 1e-9) orientation_d_ = orientation_d_.slerp(std::min(1.0, max_ang / ang), goal_orientation_);
 
   // ---- 误差 ----
   Eigen::Matrix<double, 6, 1> error;

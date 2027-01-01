@@ -25,6 +25,6 @@ target_compile_options(follower_panda PRIVATE -Wall -Wextra)
 
 add_executable(test_safety test/test_safety.cpp)
 target_include_directories(test_safety PRIVATE src)
-target_link_libraries(test_safety Eigen3::Eigen)
+target_link_libraries(test_safety Eigen3::Eigen teleop_common::teleop_common)
 enable_testing()
 add_test(NAME test_safety COMMAND test_safety)

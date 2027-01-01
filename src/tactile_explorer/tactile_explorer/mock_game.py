@@ -297,7 +297,7 @@ def main(argv=None):
         import yaml
         params = PressParams.from_dict(yaml.safe_load(Path(a.params).read_text(encoding='utf-8')))
     # 标定时从端先不扣 C0（还不知道）；之后从端用的边界和 C0 必须与探索程序相同
-    options = (REALISTIC if a.realistic else []) + [f'--assist_k_hard={params.k_hard_min}', f'--assist_c0={params.c0}'] + extra
+    options = (REALISTIC if a.realistic else []) + [f'--{k}={v}' for k, v in params.assist_values().items()] + extra
     auto = a.auto or a.command == 'collect'
     if a.command == 'collect' and (a.reps < 1 or a.max_attempts < 1):
         ap.error('--reps 和 --max_attempts 必须 >= 1')

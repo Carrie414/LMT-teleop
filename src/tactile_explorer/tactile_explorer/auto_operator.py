@@ -2,6 +2,7 @@
 
 直接用 UDP 协议给从端发命令包，用来在没有 Falcon 时自动跑完一局，验证整条链路。
 只允许连模拟从端：收到的状态包没有 kStatusSimulated 标志时立即退出，不会驱动真机。
+Gazebo 的状态包由桥接节点发出，启动文件在仿真里把桥接节点的 simulated 参数设为 true。
 """
 import json
 import socket
@@ -25,6 +26,7 @@ class AutoOperator(Node):
         self.pilot = Autopilot(speed=float(self.declare_parameter('speed', 0.08).value),
                                press_speed=float(self.declare_parameter('press_speed', 0.05).value),
                                hover=float(self.declare_parameter('hover', 0.02).value))
+        self.probe_offset = float(self.declare_parameter('probe_offset', 0.0).value)   # 末端到探头尖端 (m)，探头竖直向下
         self.advice, self.state = None, AssistState.FREE
         self.simulated = self.pos = None
         latched = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -63,7 +65,10 @@ class AutoOperator(Node):
                 self.get_logger().info('探索结束')
                 break
             if self.pos is not None:
-                target = self.pilot.step(dt, self.pos, advice['target'] if advice else None, self.state)
+                goal = advice['target'] if advice else None
+                if goal:
+                    goal = [goal[0], goal[1], goal[2] + self.probe_offset]
+                target = self.pilot.step(dt, self.pos, goal, self.state)
             seq += 1
             self.sock.sendto(pack_command(seq, target), (self.target_ip, 50001))
             tick += dt

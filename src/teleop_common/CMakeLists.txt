@@ -35,6 +35,7 @@ add_library(teleop_common STATIC ${UDP_SRC})
 target_include_directories(teleop_common PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
+set_target_properties(teleop_common PROPERTIES POSITION_INDEPENDENT_CODE ON)   # 要链接进 ros2_control 插件（动态库）
 target_link_libraries(teleop_common PUBLIC Threads::Threads)
 # GCC 8（较旧的树莓派系统）的 std::filesystem 在单独的库里
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)

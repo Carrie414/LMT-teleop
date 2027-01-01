@@ -26,6 +26,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -85,7 +86,7 @@ struct PressAssistParams {
   double near_speed = 5.0;       // 慢速下压 (mm/s)
   double retry_speed = 2.5;      // 重试时的下压速度 (mm/s)
   double load_speed = 30.0;      // 加载时目标移动的速度上限 (mm/s)
-  double load_gain = 40.0;       // 力误差 -> 目标速度 (mm/s/N)
+  double load_gain = 40.0;       // 力误差 -> 目标速度 (mm/s/N)。力读数有低通或关节摩擦时要调小，否则会来回振荡
   double settle_s = 0.15;        // 连续稳定多久算接触稳定
   double settle_timeout_s = 1.5;
   double lost_s = 0.25;          // 持续低于 release_force 多久算离开
@@ -140,7 +141,7 @@ struct PressAssistParams {
     std::string missing;
     for (const char* k : {"assist_surface_z", "assist_contact_force", "assist_release_force", "assist_force_step",
                           "assist_max_depth", "assist_abort_force", "assist_load_timeout_s", "assist_unload_timeout_s",
-                          "assist_near_speed", "assist_load_speed", "assist_max_lead_mm", "assist_k_hard", "assist_c0",
+                          "assist_near_speed", "assist_load_speed", "assist_load_gain", "assist_max_lead_mm", "assist_k_hard", "assist_c0",
                           "assist_depth_tol"})
       if (!c.has(k)) missing += std::string(missing.empty() ? "" : "、") + k;
     if (!missing.empty()) throw std::runtime_error("真机必须逐项确认并写明逐级加力参数，缺少：" + missing);
@@ -564,6 +565,21 @@ inline void fillPress(MonitorPacket& m, const PressReport& r) {
     m.press_level_force[i] = static_cast<float>(r.levels[i].force);
     m.press_level_depth[i] = static_cast<float>(r.levels[i].depth);
   }
+}
+
+// /teleop/press 的 22 个数，顺序与 tactile_explorer/protocol.py 的 PressTelemetry.from_values 一致。
+// udp_monitor（模拟板、真机）和 Gazebo 控制器都用它，保证三种从端的格式相同
+constexpr int kPressValues = 12 + 2 * kPressLevels;
+inline std::array<double, kPressValues> pressValues(const MonitorPacket& p) {
+  std::array<double, kPressValues> v{double(p.press_id),     double(p.press_done_id), double(p.press_state),
+                                     double(p.press_stop),   double(p.press_levels),  double(p.press_bounces),
+                                     p.press_target,         p.press_force,           p.press_depth,
+                                     p.press_peak,           p.press_end_force,       p.press_end_depth};
+  for (int i = 0; i < kPressLevels; ++i) {
+    v[12 + i] = p.press_level_force[i];
+    v[12 + kPressLevels + i] = p.press_level_depth[i];
+  }
+  return v;
 }
 
 }  // namespace teleop
