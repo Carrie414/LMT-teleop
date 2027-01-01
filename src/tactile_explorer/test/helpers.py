@@ -3,6 +3,14 @@ from tactile_explorer.press import AssistState, Stop
 from tactile_explorer.protocol import PressTelemetry
 
 
+TRUE_K = {'H': 8.0, 'M': 1.8, 'S': 0.4}    # 合成数据用的刚度 (N/mm)，不代表实物
+UNSURE_K = 2.75      # 落在中、硬之间的复测区
+
+
+def true_k(board, cell):
+    return TRUE_K[board.material(cell)]
+
+
 def levels_for(k, c0=0.0):
     """线性格子的 (各级数据, 停止原因, 停止点)，规则与 press_assist.hpp 相同。"""
     c, out = 1 / k + c0, [(1.0, 0.0)]

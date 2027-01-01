@@ -6,12 +6,12 @@
 //
 // 模型：末端是一个质量 m 的点，受笛卡尔阻抗 K(p_t - p) - D·v 驱动（和真控制器同一形式），
 //       可选一面虚拟墙（z < wall_z 时产生向上的接触力），用来体验 P-P 的“摸到东西”。
-//       或 --board_map=…：5×5 软硬实验板（见 board_sim.hpp），配合 tactile_explorer 跑完整探索流程。
+//       或 --board_map=…：5×5 三材料实验板（见 board_sim.hpp），配合 tactile_explorer 跑完整探索流程。
 //       目标处理与真控制器一致：工作空间盒裁剪 + 限速；看门狗超时保持最后目标。
 //       有实验板时默认启用逐级加力（press_assist.hpp）；--assist=false 恢复为手直接控制下压。
 //
 // --sim_noise_mm / --sim_noise_n / --sim_bias_n / --sim_c0：给位姿和外力读数加噪声、零偏和系统变形 (mm/N)，
-//       用来检查刚度测量在接近真机的读数下是否仍然可靠。默认全为 0，只留极小的抖动（真实读数不会一位不变）。
+//       噪声截到 ±--sim_noise_bound 倍标准差（默认 3）。用来检查刚度测量在接近真机的读数下是否仍然可靠。默认全为 0，只留极小的抖动（真实读数不会一位不变）。
 //
 // --sim_fault=force_spike|force_lost|force_frozen|pose_frozen|pose_jump|comm_lost|monitor_lost|robot_stop：第 --sim_fault_press 次按压加载时注入一次故障，
 //       持续 --sim_fault_s 秒（robot_stop 模拟碰撞保护或急停：发出通知后退出）。用来测试中止和恢复。
@@ -36,13 +36,13 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
-#include <random>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "teleop_common/async_logger.hpp"
 #include "teleop_common/board_sim.hpp"
+#include "teleop_common/bounded_noise.hpp"
 #include "teleop_common/config.hpp"
 #include "teleop_common/log_rows.hpp"
 #include "teleop_common/net_stats.hpp"
@@ -125,8 +125,7 @@ int main(int argc, char** argv) {
   }
   const double noise_z = cfg.getDouble("sim_noise_mm", 0.0) * 1e-3, noise_f = cfg.getDouble("sim_noise_n", 0.0);
   const double bias_f = cfg.getDouble("sim_bias_n", 0.0), sim_c0 = cfg.getDouble("sim_c0", 0.0) * 1e-3;
-  std::mt19937 rng(static_cast<unsigned>(cfg.getInt("sim_seed", 1)));
-  std::normal_distribution<double> gauss(0.0, 1.0);
+  BoundedNoise noise(static_cast<unsigned>(cfg.getInt("sim_seed", 1)), cfg.getDouble("sim_noise_bound", 3.0));
   Vec3 f_meas, p_meas = p;  // 上一周期的读数，和真机一样有一个周期的滞后
   const std::string fault = cfg.getString("sim_fault", "");
   const std::vector<std::string> kinds{"", "force_spike", "force_lost", "force_frozen", "pose_frozen", "pose_jump",
@@ -279,11 +278,11 @@ int main(int argc, char** argv) {
     p += v * dt;
     const Vec3 f_before = f_meas, p_before = p_meas;
     f_meas = f_contact;
-    f_meas.z += 1e-6 * gauss(rng);
-    if (board->enabled()) f_meas.z += bias_f + noise_f * gauss(rng);
+    f_meas.z += noise(1e-6);
+    if (board->enabled()) f_meas.z += bias_f + noise(noise_f);
     if (faulty && fault == "force_spike") f_meas.z += 12.0;
     p_meas = p;
-    p_meas.z += -f_contact.z * sim_c0 + (noise_z + 1e-9) * gauss(rng);
+    p_meas.z += -f_contact.z * sim_c0 + noise(noise_z + 1e-9);
     if (faulty && fault == "force_frozen") f_meas = f_before;
     if (faulty && fault == "pose_frozen") p_meas = p_before;
     if (faulty && fault == "pose_jump" && fault_t < 0.01) p_meas.z -= 0.02;

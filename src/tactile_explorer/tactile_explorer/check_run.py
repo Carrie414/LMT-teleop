@@ -31,6 +31,9 @@ HEADERS = {
 SLACK = 2e-3        # 不同日志之间对时刻的余量 (s)
 TICK = 1.1e-4       # CSV 里的时刻保留 4 位小数；只用来对账，不用来判断是否超时
 FRAME = 0.02        # 只为兼容 2027-01-01 之前的日志：那时恢复后的一步从最后一个停车帧算起，比 release 早一帧 (s)
+READINGS = {'硬': 'HARD', '中': 'MEDIUM', '软': 'SOFT'}
+BLOCKED = ('MEDIUM', 'SOFT')     # 不能通行
+MATERIALS = {'H': 'HARD', 'M': 'MEDIUM', 'S': 'SOFT'}
 SCORING = 'time_efficiency_v1'   # 这里复算的是这一版评分规则
 MIN_FORCE_STEP = 0.3   # 力差小于它时刚度没有意义 (N)
 ROUND = 1e-4           # 日志里的力和深度保留 4 位小数
@@ -66,8 +69,8 @@ def simple_paths(start, goal, blocked=()):
 
 def ideal_seconds(rows, start, goal, times):
     """知道真实布局时最快多久：最短可通行路线逐格按，小车同时跟进。返回 (秒, 步数)。"""
-    soft = {(r, c) for r in range(N) for c in range(N) if rows[r][c] == '1'}
-    paths = simple_paths(start, goal, soft)
+    blocked = {(r, c) for r in range(N) for c in range(N) if rows[r][c] == '1'}
+    paths = simple_paths(start, goal, blocked)
     if not paths:
         return None
     # 相邻格距离都是 1，所以等长路线用时相同：第 i 格在 i × (移动 + 按压) 时确认，小车确认后才能开进去
@@ -264,8 +267,8 @@ class Run:
             verdict = '硬' if fits else '不确定'
         else:
             c = own(points[held - 2], points[held - 1]) if held >= 2 else parts[-1]
-            verdict = '软' if min(parts) >= 0.99 / params['k_soft_max'] else '不确定'
-        said = p['reason'] if p['reason'] in ('硬', '软') else '不确定'
+            verdict = self._slow_verdict(c, parts, params)
+        said = p['reason'] if p['reason'] in READINGS else '不确定'
         if said != verdict and not (said == '不确定' and p['reason'].startswith('临界')):
             self.bad(f'第 {i} 次按压记为“{p["reason"]}”，按各级数据应为“{verdict}”')
         p['recomputed'] = k_max if c * k_max < 1 else 1 / c
@@ -273,6 +276,19 @@ class Run:
             self.bad(f'第 {i} 次按压的 capped = {p["capped"]}，与各级数据不符')
         if not near(p['stiffness'], p['recomputed'], 0.02 * p['recomputed']):
             self.bad(f'第 {i} 次按压的刚度记为 {p["stiffness"]}，按各级数据应为 {p["recomputed"]:.4g}')
+
+    @staticmethod
+    def _slow_verdict(c, parts, params):
+        """正常压到最后的按压。c：最后两个保持级的柔度；parts：每一段的柔度。用柔度比较，留 1% 舍入余量。
+
+        2027-01 之前的记录没有 k_medium_*，按当时的软硬二分类复算。"""
+        if min(parts) >= 0.99 / params['k_soft_max']:
+            return '软'
+        lo, hi = params.get('k_medium_min', 0), params.get('k_medium_max', 0)
+        if hi and len(parts) >= 2 and 0.99 / hi <= c <= 1.01 / lo and all(
+                0.99 / params['k_hard_min'] < v < 1.01 / params['k_soft_max'] for v in parts):
+            return '中'
+        return '不确定'
 
     def _trajectory(self):
         times = [row[0] for row in self.track]
@@ -327,6 +343,10 @@ class Run:
         for k in ('start', 'goal'):
             if self.result[k] != self.run[k]:
                 self.bad(f'result.json 的 {k} = {self.result[k]}，run.json 是 {self.run[k]}')
+        model = 'three_class_v1' if (self.run.get('press') or {}).get('k_medium_max') else 'two_class_v1'
+        for f, data in (('run.json', self.run), ('result.json', self.result)):      # 旧记录没有这一项
+            if data.get('material_model', model) != model:
+                self.bad(f"{f} 的 material_model = {data['material_model']}，按压参数对应的是 {model}")
         cells = {(r, c): 'UNKNOWN' for r in range(N) for c in range(N)}
         cells[self.start] = 'HARD'
         paths = [frozenset(p) for p in simple_paths(self.start, self.goal)]
@@ -337,16 +357,16 @@ class Run:
             if cell is None:
                 continue
             i, old, new = p['index'], cells[cell], p['decision']
-            if p['reason'] in ('硬', '软'):
-                read.setdefault(cell, set()).add({'硬': 'HARD', '软': 'SOFT'}[p['reason']])
+            if p['reason'] in READINGS:
+                read.setdefault(cell, set()).add(READINGS[p['reason']])
             if p['quality'] in ('invalid', 'fault') and new != old:
                 self.bad(f'第 {i} 次按压无效，{name(cell)} 却从 {old} 变成 {new}')
             # 旧方法的原因文字更长，只对逐级加力的记录核对“有读数才有结论”
-            if new != old and new in ('HARD', 'SOFT') and p['stop'] != 'NONE' and new not in read.get(cell, ()):
+            if new != old and new in READINGS.values() and p['stop'] != 'NONE' and new not in read.get(cell, ()):
                 self.bad(f'第 {i} 次按压后 {name(cell)} 记为 {new}，但从没有测到过这个结果')
             cells[cell] = new
-            soft = {c for c, s in cells.items() if s == 'SOFT'}
-            now = {k for k, path in enumerate(paths) if not path & soft}
+            blocked = {c for c, s in cells.items() if s in BLOCKED}
+            now = {k for k, path in enumerate(paths) if not path & blocked}
             count = (len(now), len(possible - now), len(now - possible))
             if count != (p['remaining_routes'], p['newly_eliminated_routes'], p['restored_routes']):
                 self.bad(f'第 {i} 次按压后的路线数（剩余、新排除、恢复）应为 {count}，记录为 '
@@ -361,6 +381,7 @@ class Run:
             self.bad(f"result.json 的剩余路线数 {self.result['routes']['remaining_routes']} 与最后一次按压不一致")
 
     def _car(self):
+        linked = False
         step, at, last, held, before = self.run['times']['car'], self.start, None, None, -math.inf
         self.trail, self.hold_seconds, early = [self.start], 0.0, 0.0
         for line, (t, kind, detail) in enumerate(self.events, start=2):
@@ -398,14 +419,46 @@ class Run:
                     self.bad(f'小车开到 {detail} 只用了 {t - last:.3f} s，少于一步的 {step} s')
                 at, last, early = cell, t, 0.0
                 self.trail.append(cell)
+            elif kind in ('linked', 'unlinked'):
+                linked = kind == 'linked'
+                if linked != self._connected(t):
+                    self.bad(f'{where}：记为 {kind}，与当时已确认的硬格不符')
             elif kind != 'finish':
                 self.bad(f'{where}：不认识的事件 {kind!r}')
         if held is not None:
             self.hold_seconds += self.events[-1][0] - held
+        if 'link_times' in self.result:
+            self._link_times(linked)
         if self.trail != [tuple(c) for c in self.result['car_trail']]:
             self.bad('events.csv 里的小车轨迹与 result.json 不一致')
         if self.result['car_steps'] != len(self.trail) - 1:
             self.bad(f"result.json 的 car_steps = {self.result['car_steps']}，按 events.csv 应为 {len(self.trail) - 1}")
+
+    def _connected(self, t):
+        """时刻 t 起点到终点是否已由确认的硬格连通。"""
+        cells = next(c for when, c in reversed(self.history) if when <= t + SLACK / 10)
+        seen, todo = {self.start}, [self.start]
+        while todo:
+            for nxt in neighbours(todo.pop()):
+                if nxt not in seen and cells[nxt] == 'HARD':
+                    seen.add(nxt)
+                    todo.append(nxt)
+        return self.goal in seen
+
+    def _link_times(self, linked):
+        """首次连通、断开和再连通、最终连通、小车到达的时刻。"""
+        said, zero = self.result['link_times'], self.events[0][0] if self.events else 0.0
+        if linked != self._connected(math.inf):
+            self.bad('events.csv 漏记了硬格连通或断开')
+        log = [(k, t - zero) for t, k, _ in self.events if k in ('linked', 'unlinked')]
+        on = [t for k, t in log if k == 'linked']
+        want = dict(first_linked=on[0] if on else None, final_linked=on[-1] if linked else None,
+                    car_arrived=self.events[-1][0] - zero if self.result['outcome'] == 'done' else None)
+        for k, v in want.items():
+            if not (v is None and said[k] is None or near(v, said[k], 2 * TICK)):
+                self.bad(f'result.json 的 {k} = {said[k]}，按 events.csv 应为 {v}')
+        if [k for k, _ in said['changes']] != [k for k, _ in log[1:]]:
+            self.bad('result.json 的连通变化次数与 events.csv 不一致')
 
     # ---------------- 结局和分数 ----------------
     def _ending(self):
@@ -445,10 +498,10 @@ class Run:
         over = self.seconds >= limit - 1e-6
         if (r['outcome'] == 'timeout') != over and r['outcome'] != 'fault':
             self.bad(f'用时 {self.seconds:.4f} s、上限 {limit:.4f} s，与结局 {r["outcome"]} 矛盾')
-        soft = {tuple(map(int, k.split(','))) for k, s in r['cells'].items() if s == 'SOFT'}
-        if {tuple(c) for c in r['passed_soft']} != soft & set(self.trail) or (
-                r['outcome'] == 'false_pass') != bool(r['passed_soft']):
-            self.bad(f"passed_soft = {r['passed_soft']} 与小车轨迹、地图或结局不符")
+        blocked = {tuple(map(int, k.split(','))) for k, s in r['cells'].items() if s in BLOCKED}
+        passed = r['passed_blocked'] if 'passed_blocked' in r else r['passed_soft']      # 旧记录用后一个名字
+        if {tuple(c) for c in passed} != blocked & set(self.trail) or (r['outcome'] == 'false_pass') != bool(passed):
+            self.bad(f"passed_blocked = {passed} 与小车轨迹、地图或结局不符")
         self._path([tuple(c) for c in r['path']])
         if (r['outcome'] == 'done') != (self.trail[-1] == self.goal):
             self.bad(f'结局是 {r["outcome"]}，小车最后停在 {name(self.trail[-1])}')
@@ -496,9 +549,10 @@ class Run:
         if r['truth'] != rows or r['board'] != self.truth['board']:
             self.bad('result.json 里的真实布局与 truth.json 不一致')
         states = {tuple(map(int, k.split(','))): v for k, v in r['cells'].items()}
+        self._materials(rows, states)
         driven = {c for c in self.trail if rows[c[0]][c[1]] == '1'}
         passed = sorted(driven | {c for c, s in states.items() if s == 'HARD' and rows[c[0]][c[1]] == '1'})
-        blocked = sorted(c for c, s in states.items() if s == 'SOFT' and rows[c[0]][c[1]] == '0')
+        blocked = sorted(c for c, s in states.items() if s in BLOCKED and rows[c[0]][c[1]] == '0')
         if passed != sorted(map(tuple, r['false_pass'])) or blocked != sorted(map(tuple, r['false_block'])):
             self.bad(f'误通行、误封锁应为 {passed}、{blocked}，记录为 {r["false_pass"]}、{r["false_block"]}')
         ideal = ideal_seconds(rows, self.start, self.goal, self.run['times'])
@@ -522,6 +576,19 @@ class Run:
         extra = None if self.score is None else max(0.0, self.seconds - self.ideal)
         if not (extra is None and r['extra_time'] is None or near(extra, r['extra_time'], 0.006)):
             self.bad(f'多用时间应为 {extra}，记录为 {r["extra_time"]}')
+
+    def _materials(self, rows, states):
+        """材料布置与通行掩码一致；中、软认错的格子单独核对，它不影响能否通行。旧记录只有掩码。"""
+        layout = self.truth.get('materials')
+        if layout is None:
+            return
+        mask = [''.join('0' if v == 'H' else '1' for v in r) for r in layout]
+        if mask != rows or self.result['truth_materials'] != layout:
+            self.bad('truth.json 的材料布置与通行掩码或 result.json 不一致')
+        wrong = sorted(c for c, s in states.items() if s in BLOCKED and rows[c[0]][c[1]] == '1'
+                       and s != MATERIALS[layout[c[0]][c[1]]])
+        if wrong != sorted(map(tuple, self.result['wrong_material'])):
+            self.bad(f"中、软认错的格子应为 {wrong}，记录为 {self.result['wrong_material']}")
 
     # ---------------- 输出 ----------------
     def trace(self):

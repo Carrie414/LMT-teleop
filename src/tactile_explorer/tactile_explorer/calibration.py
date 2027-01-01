@@ -1,12 +1,13 @@
 """标定与盲测。
 
 两件事分开做，数据也必须分开：
-  * 阈值拟合：厚钢块求系统柔度 c0，硬、软、邻硬软三类各至少 3 次，拟合 k_soft_max 和 k_hard_min
+  * 阈值拟合：厚钢块求系统柔度 c0，硬、中、软三类各至少 3 次，拟合软/中、中/硬两个边界，各留一段复测区
   * 实际系统盲测：配置冻结之后，用另外采的核对集（三类各至少 2 次），按在线判定的完整规则重放每一次按压
     （逐级数据、停止原因、滑动），不能只拿一个刚度数值去比阈值
 
 CSV 直接用记录目录里的 presses.csv 的副本，填好 label 列：
-  steel（厚钢块）/ hard / soft / soft_edge（紧邻硬块的软区，按软处理）
+  steel（厚钢块，只用来求 c0）/ hard（木块）/ medium（EVA）/ soft（PU 海绵）
+旧记录里的 soft_edge（紧邻硬块的软区）按 soft 读入，并保留“邻硬”标记；它从来不是中等材料。
 逐级数据取自同目录的 levels.csv，按 run_id + index 关联；合并多局时把两个表都合并。
 """
 import csv
@@ -22,15 +23,16 @@ from .planner import Cell
 from .press import PressParams, Quality, Stop, judge_levels
 from .provenance import code_sha256
 
-LABELS = ('hard', 'soft', 'soft_edge')
+LABELS = ('hard', 'medium', 'soft')
+OLD_EDGE = 'soft_edge'     # 旧标签：软格，紧邻硬块
 STEEL = 'steel'
-FIT_MIN = {'steel': 3, 'hard': 3, 'soft': 3, 'soft_edge': 3}
-CHECK_MIN = {'hard': 2, 'soft': 2, 'soft_edge': 2}
+FIT_MIN = {'steel': 3, 'hard': 3, 'medium': 3, 'soft': 3}
+CHECK_MIN = {'hard': 2, 'medium': 2, 'soft': 2}
 MIN_COMPLIANCE = -PressParams.depth_tol / 2   # 末段力差约 2 N；比它更负就不是读数误差 (mm/N)
 COMPLIANCE_TOL = 1e-3   # 日志小数位数造成的差异上限 (mm/N)
 STEEL_LEVELS = 3         # 钢块至少要有这么多级，末段柔度才可信
-VERDICTS = ('硬', '软', '不确定', '无效')
-NAMES = {'steel': '钢块', 'hard': '硬', 'soft': '软', 'soft_edge': '邻硬软'}
+VERDICTS = ('硬', '中', '软', '不确定', '无效')
+NAMES = {'steel': '钢块', 'hard': '硬', 'medium': '中', 'soft': '软'}
 
 
 @dataclass
@@ -40,6 +42,7 @@ class Press:
     label: str
     row: dict
     levels: tuple       # ((力, 深度), ...)；旧方法（stream）没有
+    edge: bool = False  # 紧邻硬块（旧标签 soft_edge，或 near_hard 列为 1）
 
     @property
     def usable(self):
@@ -90,7 +93,7 @@ def verdict_of(quality, reason):
     """记录当时的在线判定，归为四类之一。"""
     if quality in ('invalid', 'fault'):
         return '无效'
-    return next((w for w in ('硬', '软') if reason.startswith(w)), '不确定')
+    return next((w for w in ('硬', '中', '软') if reason.startswith(w)), '不确定')
 
 
 def category(result):
@@ -115,6 +118,8 @@ def read_labeled(path, levels_path=None):
         for line, row in enumerate(reader, start=2):
             row = {k: (v or '').strip() for k, v in row.items() if k}
             label, key = row['label'], (row['run_id'], row['index'])
+            edge = label == OLD_EDGE or row.get('near_hard') == '1'
+            label = 'soft' if label == OLD_EDGE else label
             if label not in (*LABELS, STEEL):
                 raise ValueError(f'{path} 第 {line} 行：label 必须是 {(*LABELS, STEEL)}，现在是 {label!r}')
             if key in keys:
@@ -123,7 +128,7 @@ def read_labeled(path, levels_path=None):
             points = sorted(levels.get(key, ()))
             if [n for n, *_ in points] != list(range(len(points))):
                 raise ValueError(f'{path} 第 {line} 行：levels.csv 里的级数不连续或重复')
-            press = Press(key, line, label, row, tuple((a, b) for _, a, b in points))
+            press = Press(key, line, label, row, tuple((a, b) for _, a, b in points), edge)
             if press.staged and press.usable and not press.levels:
                 raise ValueError(f'{path} 第 {line} 行：{levels_path} 里没有这次按压的逐级数据')
             press.check_numbers()
@@ -163,25 +168,43 @@ def stiffness_rows(presses, c0, k_max=PressParams.k_max):
     return out
 
 
-def compute_thresholds(rows, band=0.3):
-    """软硬两类在对数刚度上分开时，把间隙中间的 band 比例留作“不确定”区。
+class Inseparable(ValueError):
+    """材料的实测响应分不开。ranges：{标签: (最小, 最大)}，作为证据一起给出。"""
 
-    返回 (k_soft_max, k_hard_min)。两类重叠时抛出异常，不强行给阈值。三类各至少 3 次，普通软和邻硬软分开计数。
+    def __init__(self, message, ranges):
+        super().__init__(message)
+        self.ranges = ranges
+
+
+ADVICE = {('soft', 'medium'): '换更硬的 EVA 或更软的海绵，或检查两种样品的厚度和固定方式',
+          ('medium', 'hard'): '换更软或更厚的 EVA，检查木块是否松动、探头大小和 c0'}
+
+
+def compute_thresholds(rows, band=0.3, k_max=PressParams.k_max):
+    """三类在对数刚度上依次分开时，把每个间隙中间的 band 比例留作复测区。
+
+    返回四个边界 {k_soft_max, k_medium_min, k_medium_max, k_hard_min}。任意相邻两类重叠时抛出 Inseparable，
+    说明重叠的范围和建议，不强行给阈值，也不建议加大力：力的上限由安全参数决定。三类各至少 3 次。
     """
     have = Counter(label for label, _ in rows)
     short = [f'{NAMES[k]} {have[k]}/{FIT_MIN[k]}' for k in LABELS if have[k] < FIT_MIN[k]]
     if short:
         raise ValueError(f'有效次数不够：{"，".join(short)}')
-    hard = [k for label, k in rows if label == 'hard']
-    soft = [k for label, k in rows if label != 'hard']
-    if min(soft) <= 0:
+    groups = {label: [k for name, k in rows if name == label] for label in LABELS}
+    if min(map(min, groups.values())) <= 0:
         raise ValueError('刚度必须 > 0，请检查力的符号和单位')
-    lo, hi = math.log(max(soft)), math.log(min(hard))
-    if lo >= hi:
-        raise ValueError(f'软硬两类重叠：软区最大 {max(soft):.3f} N/mm，硬块最小 {min(hard):.3f} N/mm。'
-                         '请检查材料、探头大小，或增大目标力')
-    mid, half = (lo + hi) / 2, (hi - lo) * band / 2
-    return math.exp(mid - half), math.exp(mid + half)
+    ranges = {label: (min(v), max(v)) for label, v in groups.items()}
+    text = '，'.join(f'{NAMES[k]} {ranges[k][0]:.3f}–{ranges[k][1]:.3f}（n = {have[k]}）' for k in reversed(LABELS))
+    found = {}
+    for low, high, names in (('soft', 'medium', ('k_soft_max', 'k_medium_min')),
+                             ('medium', 'hard', ('k_medium_max', 'k_hard_min'))):
+        lo, hi = ranges[low][1], ranges[high][0]
+        if lo >= hi or lo >= k_max:
+            raise Inseparable(f'{NAMES[low]}、{NAMES[high]}两类重叠，分不开：{NAMES[low]}最大 {lo:.3f} N/mm，{NAMES[high]}最小 '
+                              f'{hi:.3f} N/mm。实测范围 (N/mm)：{text}。建议：{ADVICE[low, high]}；不要为此加大按压力', ranges)
+        mid, half = (math.log(lo) + math.log(hi)) / 2, (math.log(hi) - math.log(lo)) * band / 2
+        found[names[0]], found[names[1]] = math.exp(mid - half), math.exp(mid + half)
+    return found
 
 
 @dataclass
@@ -190,20 +213,31 @@ class Report:
     matrix: dict        # 标签 -> Counter(判定)，含无效；每行合计就是原始分母
     changed: list       # (Press, 原判定, 重放判定)
     unreplayable: int   # 旧方法的记录，只能用原判定
-    false_pass: list    # 软或邻硬软判成硬
-    false_block: list   # 硬判成软
+    false_pass: list    # 软或中判成硬：最危险，停止整图
+    false_block: list   # 硬判成软或中
+    mixed: list         # 中和软互相认错：都不能通行，不影响安全，但算判断错误
 
     @property
     def total(self):
         return sum(sum(c.values()) for c in self.matrix.values())
 
     def correct(self, label):
-        return self.matrix[label]['硬' if label == 'hard' else '软']
+        return self.matrix[label][NAMES[label]]
+
+    def recall(self, label):
+        """这一类判断正确的比例；无效和不确定留在分母里。没有数据时为 None。"""
+        n = sum(self.matrix[label].values())
+        return self.correct(label) / n if n else None
+
+    def balanced(self):
+        """三类召回的等权平均；缺任何一类时为 None。"""
+        found = [self.recall(k) for k in LABELS]
+        return None if None in found else sum(found) / len(found)
 
 
 def evaluate(presses, params):
     """实际系统盲测：每次按压按在线规则重放。无效和不确定单列，都留在分母里。"""
-    r = Report({k: Counter() for k in LABELS}, [], 0, [], [])
+    r = Report({k: Counter() for k in LABELS}, [], 0, [], [], [])
     for p in presses:
         if p.label == STEEL:
             continue
@@ -219,8 +253,10 @@ def evaluate(presses, params):
         r.matrix[p.label][new] += 1
         if p.label != 'hard' and new == '硬':
             r.false_pass.append(p)
-        if p.label == 'hard' and new == '软':
+        if p.label == 'hard' and new in ('中', '软'):
             r.false_block.append(p)
+        if p.label != 'hard' and new in ('中', '软') and new != NAMES[p.label]:
+            r.mixed.append((p, new))
     return r
 
 
@@ -268,9 +304,11 @@ def release_problems(report, presses, params, record, sources=None):
         if report.correct(k) < n:
             out.append(f'{NAMES[k]}判断正确 {report.correct(k)} 次，至少要 {n} 次')
     if report.false_pass:
-        out.append(f'软格误判为硬 {len(report.false_pass)} 次：停止整图，先查压点偏移、材料和单位')
+        out.append(f'软格或中等格误判为硬 {len(report.false_pass)} 次：停止整图，先查压点偏移、材料和单位')
     if report.false_block:
-        out.append(f'硬格误判为软 {len(report.false_block)} 次')
+        out.append(f'硬格误判为不可通行 {len(report.false_block)} 次')
+    if report.mixed:
+        out.append(f'中和软互相认错 {len(report.mixed)} 次：三类还没有可靠分开')
     if report.changed:
         out.append(f'{len(report.changed)} 次在线判定与冻结配置的重放不同：采核对集时用的不是这份配置')
     if report.unreplayable:
@@ -280,7 +318,7 @@ def release_problems(report, presses, params, record, sources=None):
     if not record['releasable']:
         out.append('这份配置只能用于仿真：' + '；'.join(record.get('limits') or ['标定时没有钢块数据']))
     if record.get('format') != RECORD_FORMAT:
-        out.append('标定记录是旧格式，没有保存完整的生效参数，请重新标定')
+        out.append('标定记录是旧格式（二分类，或没有完整的生效参数），请重新标定')
     elif record['params'] != params.to_dict():
         diff = [k for k, v in params.to_dict().items() if record['params'].get(k) != v]
         out.append(f'配置在标定之后改过，与标定记录不符：{"、".join(diff)}')
@@ -292,12 +330,12 @@ def release_problems(report, presses, params, record, sources=None):
     return out
 
 
-RECORD_FORMAT = 2
+RECORD_FORMAT = 3     # 3：三材料；2 及更早是软硬二分类或没有完整参数，要重新标定
 
 
 def calibration_record(presses, params, limits, source, sources):
     """随阈值一起保存：全部生效参数（含默认值）、用了哪些按压、来源、能否用于真机。盲测时用来核对独立性。"""
-    return {'format': RECORD_FORMAT, 'params': params.to_dict(), 'releasable': not limits, 'limits': limits,
+    return {'format': RECORD_FORMAT, 'material_model': params.material_model, 'params': params.to_dict(), 'releasable': not limits, 'limits': limits,
             'sources': sources, 'code_sha256': code_sha256(), 'presses': [list(p.key) for p in presses],
             'counts': dict(Counter(p.label for p in presses if p.usable)),
             'source': str(source), 'source_sha256': hashlib.sha256(Path(source).read_bytes()).hexdigest()}

@@ -5,7 +5,7 @@ import types
 from collections import defaultdict
 
 import pytest
-from helpers import FakePress
+from helpers import FakePress, true_k
 
 
 class Msg:
@@ -135,7 +135,7 @@ def test_full_game_through_node(node_module, tmp_path, monkeypatch):
     while s.target:
         advice = json.loads(node.published['/explore/advice'][-1].data)
         assert advice['action'] == 'press' and tuple(advice['cell']) == s.target and len(advice['options']) <= 3
-        feed(fake.press(*s.cell_center(s.target), 0.4 if node.truth.is_soft(s.target) else 30.0))
+        feed(fake.press(*s.cell_center(s.target), {'H': 30.0}.get(node.truth.material(s.target), true_k(node.truth, s.target))))
     feed(fake.idle(3))
     assert s.outcome.value == 'done'
     assert json.loads(node.published['/explore/advice'][-1].data)['action'] == 'finished'
@@ -145,7 +145,7 @@ def test_full_game_through_node(node_module, tmp_path, monkeypatch):
     texts = [m.text for m in node.published['/explore/markers'][-1].markers if m.ns == 'labels' and m.action == 0]
     assert '>=15' in texts
     state = json.loads(node.published['/explore/state'][-1].data)
-    assert state['final']['score'] == result['score'] and state['final']['truth'] == list(node.truth.rows)
+    assert state['final']['score'] == result['score'] and state['final']['truth'] == list(node.truth.materials)
     assert node.on_reset(None, Msg()).success and node.session is not s
 
 
@@ -267,7 +267,7 @@ def test_markers_leave_nothing_behind(node_module, tmp_path, monkeypatch):
     assert not any(ns in ('truth', 'optimal', 'path') for ns, _ in visible(node))      # 结束前不公布真实布局
     assert json.loads(node.published['/explore/state'][-1].data)['final'] is None
     while s.target:
-        feed(fake.press(*s.cell_center(s.target), 0.4 if node.truth.is_soft(s.target) else 8.0))
+        feed(fake.press(*s.cell_center(s.target), true_k(node.truth, s.target)))
         shown = visible(node)
         assert sum(ns == 'route' for ns, _ in shown) == len(s.options if not s.route else [])
     feed(fake.idle(5))

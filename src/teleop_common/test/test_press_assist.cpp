@@ -240,10 +240,11 @@ static void testSharedCases() {
   while (std::getline(f, line)) {
     if (line.empty() || line[0] == '#') continue;
     std::stringstream row(line);
-    std::string name, c0, want, points, pt;
+    std::string name, c0, want, material, points, pt;
     std::getline(row, name, ',');
     std::getline(row, c0, ',');
     std::getline(row, want, ',');
+    std::getline(row, material, ',');  // 类别由探索程序判断，这里只检查两者不矛盾
     std::getline(row, points);
     PressLevel l[kPressLevels];
     int n = 0;
@@ -256,9 +257,21 @@ static void testSharedCases() {
     int k = 0;
     while (k < 5 && want != names[k]) ++k;
     CHECK(k < 5 && got == stops[k], "%s：预期 %s，得到 %d", name.c_str(), want.c_str(), int(got));
+    CHECK((want == "hard") == (material == "hard") || material == "invalid", "%s：停止和类别矛盾", name.c_str());
     ++count;
   }
   CHECK(count >= 20, "只读到 %d 条用例", count);
+}
+
+// 中等材料：压到最后一级为止，不提前停，也不比别的材料多加力
+static void testMediumUsesTheSameLoad() {
+  for (double k : {1.3, 1.5, 2.1, 2.5}) {
+    Plant q;
+    q.k_top = q.k_low = k;
+    Result o = run(q, PressAssistParams{}, pushy);
+    CHECK(o.r.stop == PressStop::MaxForce && o.r.n_levels == kPressLevels && o.reached_wait && o.max_force < 6.5,
+          "中等 k=%.1f stop=%d 级数 %d 力 %.1f", k, int(o.r.stop), o.r.n_levels, o.max_force);
+  }
 }
 
 // 测量异常时要停止加力并抬起，不能报成硬
@@ -568,6 +581,7 @@ int main() {
   testStopLogic();
   testRecovery();
   testSharedCases();
+  testMediumUsesTheSameLoad();
   testBadMeasurement();
   testClassification();
   testInterruptions();

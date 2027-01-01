@@ -7,9 +7,9 @@ import statistics
 from pathlib import Path
 
 import pytest
-from helpers import FakePress, levels_for
+from helpers import UNSURE_K, FakePress, levels_for, true_k
 
-from tactile_explorer.maps import Board, load_board, make_board, random_board, verify_run
+from tactile_explorer.maps import MATERIAL_WORD, Board, load_board, make_board, random_board, verify_run
 from tactile_explorer.offline_sim import reference_run, run_fast
 from tactile_explorer.planner import Cell
 from tactile_explorer.press import AssistState, PressDetector, PressParams, Quality, Stop, check_levels, judge_levels
@@ -18,7 +18,7 @@ from tactile_explorer.route_planner import CarSim, RoutePlanner, Times, all_rout
 from tactile_explorer.scoring import SCORING_VERSION, optimal_reference, simulate_route, time_score
 from tactile_explorer.session import Outcome, Session, fmt
 
-DOC_ORDER = 'B1硬 B2软 C2硬 C1硬 D2硬 D3软 E3硬 E2硬 E4硬 E5硬'  # 方案 v6 第 6 页
+DOC_ORDER = 'B1硬 B2中 C2硬 C1硬 D2硬 D3中 E3硬 E2硬 E4硬 E5硬'  # 方案 v6 第 6 页的顺序，B2、D3 现在是中等材料
 
 
 # ---------------- 逐级加力判定 ----------------
@@ -27,7 +27,8 @@ def judge(k, c0=0.0, params=None):
     return judge_levels(levels, stop, params or PressParams(c0=c0), end)
 
 
-@pytest.mark.parametrize('k,verdict', [(0.3, Cell.SOFT), (0.4, Cell.SOFT), (0.9, Cell.SOFT), (1.5, Cell.UNKNOWN),
+@pytest.mark.parametrize('k,verdict', [(0.3, Cell.SOFT), (0.4, Cell.SOFT), (0.9, Cell.SOFT), (1.5, Cell.MEDIUM), (2.5, Cell.MEDIUM),
+                                       (1.1, Cell.UNKNOWN), (2.75, Cell.UNKNOWN),
                                        (2.8, Cell.UNKNOWN), (3.5, Cell.HARD), (8.0, Cell.HARD)])
 def test_judge_linear(k, verdict):
     r = judge(k, c0=0.05)
@@ -120,13 +121,19 @@ CASES = Path(__file__).resolve().parents[2] / 'teleop_common/test/press_cases.cs
 
 @pytest.mark.parametrize('line', [v for v in CASES.read_text(encoding='utf-8').splitlines() if v and v[0] != '#'])
 def test_cases_shared_with_cpp(line):
-    name, c0, want, points = line.split(',')
+    name, c0, want, material, points = line.split(',')
     levels = [tuple(float(v) for v in p.split(':')) for p in points.split()]
     p = PressParams(c0=float(c0))
     got = check_levels(levels, p)
     assert got.name.lower() == want, name
-    # 即使从端误报 HARD 或 DEPTH，异常数据也不能得出软硬
-    if want not in ('none', 'hard'):
+    end = judge_levels(levels, Stop.HARD if want == 'hard' else Stop.MAX_FORCE, p, end=levels[-1])
+    assert end.verdict.name.lower() == {'uncertain': 'unknown', 'invalid': 'unknown'}.get(material, material), name
+    if material in ('medium', 'soft'):      # 同样的数据，没有正常压到最后就不能判成中或软
+        for stop in (Stop.TIMEOUT, Stop.UNSETTLED, Stop.OPERATOR_LIFT, Stop.FORCE_ABORT, Stop.COMM_LOST, Stop.NONE):
+            assert judge_levels(levels, stop, p, end=levels[-1]).verdict is Cell.UNKNOWN
+    # 即使从端误报 HARD 或 DEPTH，异常数据也不能得出结论
+    assert (material == 'invalid') == (want not in ('none', 'hard'))
+    if material == 'invalid':
         for stop in (Stop.HARD, Stop.DEPTH, Stop.MAX_FORCE):
             r = judge_levels(levels, stop, p, end=levels[-1])
             assert r.verdict is Cell.UNKNOWN and r.quality is Quality.INVALID and r.stiffness is None
@@ -215,7 +222,7 @@ def test_longer_route_is_accepted():
     b = load_board(2)
     p = RoutePlanner(b.start, b.goal)
     for cell in p.cells:
-        p.cells[cell] = Cell.SOFT if b.is_soft(cell) else Cell.HARD
+        p.cells[cell] = Cell.SOFT if b.is_blocked(cell) else Cell.HARD
     p.cells[(1, 3)] = Cell.PENDING
     assert len(p.hard_path()) - 1 == 10
 
@@ -299,7 +306,7 @@ def test_session_reports_conflict_restoring_routes():
 
 # ---------------- 完整一局 ----------------
 def new_session(board, **kw):
-    return Session(RoutePlanner(board.start, board.goal), PressDetector(PressParams()), 40.0, hazard=board.is_soft, **kw)
+    return Session(RoutePlanner(board.start, board.goal), PressDetector(PressParams()), 40.0, hazard=board.is_blocked, **kw)
 
 
 def do_press(s, fake, cell, k=None, **kw):
@@ -321,8 +328,8 @@ def test_full_game_matches_document(tmp_path):
     s, fake, order = new_session(b), FakePress(), []
     while s.target:
         cell = s.target
-        do_press(s, fake, cell, 0.4 if b.is_soft(cell) else 8.0)
-        order.append(f'{fmt(cell)}{"软" if b.is_soft(cell) else "硬"}')
+        do_press(s, fake, cell, true_k(b, cell))
+        order.append(f'{fmt(cell)}{MATERIAL_WORD[b.material(cell)]}')
     assert ' '.join(order) == DOC_ORDER
     wait_end(s, fake)
     assert s.outcome is Outcome.DONE and s.car == (4, 4) and s.advice_text().startswith('到达终点')
@@ -364,9 +371,9 @@ def test_car_moves_while_pressing_and_backs_out():
 def test_retest_then_pending_then_other_way():
     s, fake = new_session(load_board(2)), FakePress()
     first = s.target
-    do_press(s, fake, first, 1.7)
+    do_press(s, fake, first, UNSURE_K)
     assert s.target == first and '复测' in s.advice_text()
-    do_press(s, fake, first, 1.7)
+    do_press(s, fake, first, UNSURE_K)
     assert s.planner.cells[first] is Cell.PENDING and all(first not in o.route for o in s.options)
     assert s.invalid == 0
 
@@ -409,7 +416,7 @@ def test_misjudged_cell_gets_car_stuck(tmp_path):
 
 def finish_game(s, fake, b):
     while s.target:
-        do_press(s, fake, s.target, 0.4 if b.is_soft(s.target) else 8.0)
+        do_press(s, fake, s.target, true_k(b, s.target))
     wait_end(s, fake)
 
 
@@ -578,7 +585,7 @@ def test_robot_stop_wins_over_arrival_in_the_same_frame(tmp_path):
     assert r['outcome'] == 'fault' and not r['correct'] and r['score'] is None
 
 
-@pytest.mark.parametrize('k,outcome', [(0.4, Outcome.FALSE_PASS), (1.8, Outcome.CUT_OFF)])
+@pytest.mark.parametrize('k,outcome', [(0.4, Outcome.FALSE_PASS), (UNSURE_K, Outcome.CUT_OFF), (2.0, Outcome.FALSE_PASS)])
 def test_failed_retest_wins_over_arrival_in_the_same_frame(k, outcome):
     """走过的 B1 正在复测，得出结论的那一帧小车也到了移动时刻。"""
     s, fake = one_step_from_goal()
@@ -685,9 +692,9 @@ def test_cell_already_driven_over_turns_soft(tmp_path):
     drive(s, fake, ((0, 1), 8.0), ((0, 2), 8.0), ((0, 1), 0.4))
     assert s.car == (0, 2) and s.target == (0, 1) and s.outcome is Outcome.RUNNING   # 等复测
     drive(s, fake, ((0, 1), 0.4))
-    assert s.outcome is Outcome.FALSE_PASS and s.passed_soft == [(0, 1)] and 'B1' in s.advice_text()
+    assert s.outcome is Outcome.FALSE_PASS and s.passed_blocked == [(0, 1)] and 'B1' in s.advice_text()
     r = Recorder(tmp_path).finish(s)
-    assert r['outcome'] == 'false_pass' and r['passed_soft'] == [(0, 1)]
+    assert r['outcome'] == 'false_pass' and r['passed_blocked'] == [(0, 1)]
 
 
 def test_driven_cell_confirmed_hard_goes_on():
@@ -712,10 +719,10 @@ def test_unconfirmable_cell_behind_the_car():
     """复测后仍不能确认：小车前方有确认的路就继续，没有就明确失败。"""
     first = [((0, 1), 8.0), ((0, 2), 8.0), ((0, 1), 0.4)]
     s, fake = real_session(), FakePress()
-    drive(s, fake, *first, *A2_DOWN, *BOTTOM, ((0, 1), 1.8))
-    assert s.outcome is Outcome.CUT_OFF and '退路断开' in s.advice_text() and s.passed_soft == []
+    drive(s, fake, *first, *A2_DOWN, *BOTTOM, ((0, 1), UNSURE_K))
+    assert s.outcome is Outcome.CUT_OFF and '退路断开' in s.advice_text() and s.passed_blocked == []
     s, fake = real_session(), FakePress()
-    drive(s, fake, *first, *(((r, 2), 8.0) for r in range(1, 5)), ((4, 3), 8.0), ((4, 4), 8.0), ((0, 1), 1.8))
+    drive(s, fake, *first, *(((r, 2), 8.0) for r in range(1, 5)), ((4, 3), 8.0), ((4, 4), 8.0), ((0, 1), UNSURE_K))
     wait_end(s, fake)
     assert s.outcome is Outcome.DONE
 
@@ -735,8 +742,8 @@ def test_never_stuck_without_advice(seed):
             break
         known = [c for c, v in s.planner.cells.items() if v in (Cell.HARD, Cell.SOFT) and c != b.start]
         cell = rng.choice(known) if known and rng.random() < 0.35 else s.target
-        wrong, k = rng.random(), 0.4 if b.is_soft(cell) else 8.0
-        do_press(s, fake, cell, 1.8 if wrong < 0.12 else (8.4 - k if wrong < 0.3 else k))
+        wrong, k = rng.random(), true_k(b, cell)
+        do_press(s, fake, cell, UNSURE_K if wrong < 0.12 else rng.choice([0.4, 2.0, 8.0]) if wrong < 0.3 else k)
         for frame in fake.idle(rng.choice([0.1, 1, 2])):
             s.update(*frame)
 
@@ -793,7 +800,7 @@ def test_reference_on_random_maps(n_soft):
         b = random_board(seed, n_soft)
         ref = optimal_reference(b)
         assert ref.length == ref.presses == b.shortest_length() == len(ref.path) - 1
-        assert ref.path[0] == b.start and ref.path[-1] == b.goal and not any(b.is_soft(c) for c in ref.path)
+        assert ref.path[0] == b.start and ref.path[-1] == b.goal and not any(b.is_blocked(c) for c in ref.path)
         assert reference_run(b)[1] >= ref.seconds - 1e-9       # 不知道布局，不会比理想用时更快
 
 
@@ -802,7 +809,7 @@ def test_online_planner_cannot_see_the_truth():
     import tactile_explorer.session as se
     for module in (rp, se):
         text = Path(module.__file__).read_text(encoding='utf-8')
-        assert 'is_soft' not in text.replace('hazard=board.is_soft', '') and 'optimal_reference' not in text
+        assert 'is_soft' not in text.replace('hazard=board.is_blocked', '') and 'optimal_reference' not in text
         assert 'from .maps' not in text and 'from .scoring' not in text
 
 
@@ -843,6 +850,6 @@ def test_time_limit_covers_every_route():
 
 def test_verify_run_allows_longer():
     b = load_board(2)
-    cells = {(r, c): Cell.SOFT if b.is_soft((r, c)) else Cell.HARD for r in range(5) for c in range(5)}
+    cells = {(r, c): Cell.SOFT if b.is_blocked((r, c)) else Cell.HARD for r in range(5) for c in range(5)}
     long_way = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (4, 1), (4, 2), (3, 2), (3, 3), (3, 4), (4, 4)]
     assert verify_run(b, cells, long_way, True)[0] and not verify_run(b, cells, long_way[:-1], True)[0]

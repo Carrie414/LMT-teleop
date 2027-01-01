@@ -1,12 +1,13 @@
 """不需要 ROS、Gazebo 和机械臂：启动 mock_follower，在终端里玩一局或批量采集按压数据。
 
   python3 -m tactile_explorer.mock_game play --auto                      # 自动操作者玩地图 2
-  python3 -m tactile_explorer.mock_game play --map random --seed 7 --n_soft 8   # 用 Falcon 玩，另开终端运行 leader_falcon
+  python3 -m tactile_explorer.mock_game play --map random --seed 7 --n_blocked 8   # 用 Falcon 玩，另开终端运行 leader_falcon
   python3 -m tactile_explorer.mock_game collect --reps 5                 # 5 轮，每轮 25 格各一次，共 125 个计划位
   python3 -m tactile_explorer.mock_game collect --reps 5 --resume <上一批的目录>   # 接着采没完成的计划位，写进新目录
 
   --follower 指定 mock_follower 的路径（默认依次找 build/leader/teleop_common 和 PATH）
-  --realistic 使用真机的从端增益，并加入读数噪声、零偏和系统变形
+  --realistic 使用真机的从端增益，并加入读数噪声（幅值见材料配置）、零偏和系统变形；不加时没有噪声
+  --materials、--property_seed 决定每格的真实刚度和阻尼，局内固定
   最后面可以用 -- 追加 mock_follower 的参数，例如 -- --board_cover_mm=3
 """
 import argparse
@@ -21,19 +22,20 @@ from pathlib import Path
 from .autopilot import Autopilot
 from .collect import collect, make_plan, part_of, resume_plan
 from .geometry import BoardFrame
-from .maps import make_board
+from .maps import MATERIAL_CELL, MATERIAL_WORD, MEDIUM_SHARE, make_board
 from .press import DATA_GAP, AssistState, PressDetector, PressParams
 from .provenance import file_sha256
 from .protocol import pack_command, parse_monitor, parse_state
 from .recorder import Recorder
 from .route_planner import RoutePlanner, Times
+from .scene import DEFAULT_MATERIALS, make_scene
 from .session import Session, fmt
 from .view import CurveBuffer, snapshot
 
 ORIGIN, YAW, CELL = (0.5, 0.0, 0.40), -90.0, 0.04   # 与 mock_follower 的 board_* 默认值一致
 SIM_C0 = 0.05
 BACKEND = 'mock_follower'   # 这个程序只会启动模拟板；写进每份记录，不能改成别的
-REALISTIC = ['--stiffness=200', '--damping=30', '--max_target_speed=0.1', '--sim_noise_mm=0.05', '--sim_noise_n=0.1',
+REALISTIC = ['--stiffness=200', '--damping=30', '--max_target_speed=0.1',
              '--sim_bias_n=0.3', f'--sim_c0={SIM_C0}', f'--assist_c0={SIM_C0}']
 
 
@@ -53,7 +55,7 @@ def find_follower(path):
 class Link:
     """mock_follower 进程 + 监视包接收 +（可选）自动操作者的命令发送。"""
 
-    def __init__(self, board, follower, auto, port=50001, extra=()):
+    def __init__(self, scene, follower, auto, port=50001, extra=()):
         self.frame = BoardFrame.from_yaw(ORIGIN, YAW)
         self.pilot = Autopilot() if auto else None
         self.monitor_sock = self._socket(port + 2)
@@ -61,8 +63,8 @@ class Link:
         self.port, self.seq, self.pos, self.state = port, 0, None, AssistState.FREE
         self.process = subprocess.Popen(
             [follower, '--leader_ip=127.0.0.1', '--monitor_ip=127.0.0.1', f'--cmd_port={port}',
-             f'--state_port={port + 1}', f'--monitor_port={port + 2}', f'--board_map={board.as_text()}',
-             '--log=false', *extra], stdout=subprocess.DEVNULL)
+             f'--state_port={port + 1}', f'--monitor_port={port + 2}', '--log=false',
+             *scene.follower_args(), *extra], stdout=subprocess.DEVNULL)
 
     @staticmethod
     def _socket(port):
@@ -138,14 +140,14 @@ class Link:
         self.close()
 
 
-def play(board, params, link, recorder, times=Times(), say=print, choose=None, window=None, config=None):
+def play(board, params, link, recorder, times=Times(), say=print, choose=None, window=None, config=None, scene=None):
     """玩一局，返回 (Session, 结果字典)。choose(session) 可以代替首选格，模拟玩家自己选格。window：WindowProcess。
 
     config：写进 run.json 的设置。从端程序中途退出时也先保存记录（结局 aborted），再抛出异常。
     """
     session = Session(RoutePlanner(board.start, board.goal, times), PressDetector(params), CELL * 1e3,
-                      hazard=board.is_soft)
-    recorder.begin(config or {}, board, session=session)
+                      hazard=board.is_blocked)
+    recorder.begin(config or {}, board, session=session, scene=scene)
     choose = choose or (lambda s: s.target)
     say(f'>>> {session.advice_text()}')
     pick, curve, shown = {'n': -1, 'cell': None}, CurveBuffer(), 0.0
@@ -208,10 +210,10 @@ def report(board, records, slots, say=print):
             other = sum(s.cell == (r, c) and status != 'ok' for s, status, _ in records)
             planned = sum(s.cell == (r, c) for s in slots)
             ks = [p.stiffness for p in mine if p.stiffness is not None and not p.capped]
-            good = sum(p.verdict.name == ('SOFT' if board.is_soft((r, c)) else 'HARD') for p in mine)
+            good = sum(p.verdict is MATERIAL_CELL[board.material((r, c))] for p in mine)
             mean = f'{statistics.mean(ks):.2f}' if ks else '—'
             sd = f'{statistics.stdev(ks):.3f}' if len(ks) > 1 else '—'
-            say(f"{fmt((r, c))}    {'软' if board.is_soft((r, c)) else '硬'}   {len(mine)}/{planned}    {mean:>6}    {sd:>6}   "
+            say(f"{fmt((r, c))}    {MATERIAL_WORD[board.material((r, c))]}   {len(mine)}/{planned}    {mean:>6}    {sd:>6}   "
                 f"{good}/{len(mine)}   {other}")
 
 
@@ -223,7 +225,11 @@ def main(argv=None):
     ap.add_argument('command', choices=['play', 'collect'])
     ap.add_argument('--map', default='2', help='1、2 或 random')
     ap.add_argument('--seed', type=int, default=0, help='随机地图编号；collect 时也决定按压顺序')
-    ap.add_argument('--n_soft', type=int, default=8)
+    ap.add_argument('--n_blocked', type=int, help='随机地图里不可通行的格数，6、8 或 10；默认 8')
+    ap.add_argument('--medium_share', type=float, default=MEDIUM_SHARE, help='不可通行格里中等材料的比例')
+    ap.add_argument('--n_soft', type=int, help='旧参数，含义不变：全部不可通行格都是软格。不能与 --n_blocked 同时用')
+    ap.add_argument('--materials', default=DEFAULT_MATERIALS, help='材料配置：sim_v1、legacy_v0 或 JSON 文件')
+    ap.add_argument('--property_seed', type=int, help='每格物性的种子，默认与 --seed 相同')
     ap.add_argument('--auto', action='store_true', help='自动操作者（collect 总是自动）')
     ap.add_argument('--window', action='store_true', help='打开游戏窗口（需要 python3-matplotlib 和 python3-tk）')
     ap.add_argument('--reps', type=int, default=5)
@@ -235,7 +241,11 @@ def main(argv=None):
     ap.add_argument('--log_dir', help='默认 play 用 logs/explore，collect 用 logs/collect；collect 会再按从端类型分目录')
     ap.add_argument('--name', help='记录目录的前缀，例如 SIM_P01_S06_R01；后面自动加时间，不会重名')
     a = ap.parse_args(argv)
-    board = make_board(a.map, a.seed, a.n_soft)
+    try:
+        board = make_board(a.map, a.seed, a.n_blocked, medium_share=a.medium_share, n_soft=a.n_soft)
+    except ValueError as e:
+        ap.error(str(e))
+    property_seed = a.seed if a.property_seed is None else a.property_seed
     params = PressParams(c0=SIM_C0 if a.realistic else 0.0)
     options = (REALISTIC if a.realistic else []) + extra
     auto = a.auto or a.command == 'collect'
@@ -245,8 +255,10 @@ def main(argv=None):
         ap.error('这里的数据来自模拟板，名字里不能写 gazebo 或 panda')
     follower = find_follower(a.follower)
     config = {'backend': BACKEND, 'command': a.command, 'operator': 'auto' if auto else 'human',
-              'map': a.map, 'seed': a.seed, 'n_soft': a.n_soft if a.map == 'random' else None, 'quarter_turns': 0,
+              'map': a.map, 'seed': a.seed, 'n_soft': a.n_soft, 'n_blocked': a.n_blocked, 'medium_share': a.medium_share, 'quarter_turns': 0,
               'swap': False, 'realistic': a.realistic, 'follower_args': options, 'follower_sha256': file_sha256(follower)}
+    scene = make_scene(board, a.materials, a.seed, property_seed, a.seed + 1, noise=a.realistic)
+    config['physics_sha'] = scene.physics_sha()
     slots = None
     if a.command == 'collect':
         config['reps'] = a.reps
@@ -258,13 +270,13 @@ def main(argv=None):
         config['part'] = part_of(a.resume) + 1 if a.resume else 0
         # 每一批换一个噪声种子，否则续采会重复上一批的噪声；自己用 -- --sim_seed 指定时以它为准
         config['sim_seed'] = a.seed + 1 + 1000 * config['part']
-        options = [f"--sim_seed={config['sim_seed']}", *options]
+        scene = make_scene(board, a.materials, a.seed, property_seed, config['sim_seed'], noise=a.realistic)
         if all(s.done_in for s in slots):
             ap.error('上一批已经全部完成')
         recorder = Recorder(Path(a.log_dir or 'logs/collect') / BACKEND, a.name or a.command)
     else:
         recorder = Recorder(a.log_dir or 'logs/explore', a.name or a.command)
-    with Link(board, follower, auto, a.port, options) as link:
+    with Link(scene, follower, auto, a.port, options) as link:
         if a.command == 'play':
             if not auto:
                 print('等待 leader_falcon（P-F 配置见 leader_stage3_pf.conf）……')
@@ -272,9 +284,9 @@ def main(argv=None):
             if a.window:
                 from .dashboard import WindowProcess   # 只有要窗口时才需要 matplotlib
                 window = WindowProcess()
-            play(board, params, link, recorder, window=window, config=config)
+            play(board, params, link, recorder, window=window, config=config, scene=scene)
         else:
-            recorder.begin({**config, 'max_attempts': a.max_attempts, 'cell_size': CELL * 1e3}, board, params)
+            recorder.begin({**config, 'max_attempts': a.max_attempts, 'cell_size': CELL * 1e3}, board, params, scene=scene)
             try:
                 report(board, collect(board, params, link, recorder, slots, CELL * 1e3, a.max_attempts,
                                       config['resumed_from']), slots)

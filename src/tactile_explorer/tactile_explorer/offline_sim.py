@@ -4,7 +4,7 @@
   A0 A1 A2   旧规则（planner.py），只能按相邻格，要求验证最短；保留作对照
 
   python3 -m tactile_explorer.offline_sim                       # 672 次：2 地图 × 4 方向 × 4 规则 × (1 + 20)
-  python3 -m tactile_explorer.offline_sim --random_maps 1000 --n_soft 8   # 另加随机地图（无噪声）
+  python3 -m tactile_explorer.offline_sim --random_maps 1000 --n_blocked 8   # 另加随机地图（无噪声）
 
 噪声：每次按压从标定范围（对数正态）里采样刚度，按“地图、种子、格子、复按序号”配对，
 所以同一条件下不同策略按同一格得到相同读数，差异只来自策略。
@@ -19,7 +19,7 @@ import zlib
 from pathlib import Path
 
 from .calibration import STEEL, compute_thresholds, fit_c0, read_labeled, stiffness_rows
-from .maps import MAPS, load_board, random_board, verify
+from .maps import MAPS, MATERIAL_CELL, MATERIAL_LABEL, load_board, medium_count, random_board, verify
 from .planner import Action, Cell, FINISHED, POLICIES, Planner
 from .press import PressParams, classify
 from .route_planner import CarSim, RoutePlanner, Times
@@ -28,13 +28,11 @@ from .scoring import optimal_reference, time_score
 RULES = POLICIES + ('FAST',)
 
 # 假设值：类别 -> (刚度中位数 N/mm, 对数标准差)
-DEFAULT_STIFFNESS = {'hard': (8.0, 0.35), 'soft': (0.4, 0.35), 'soft_edge': (0.7, 0.35)}
+DEFAULT_STIFFNESS = {'hard': (8.0, 0.20), 'medium': (1.75, 0.10), 'soft': (0.4, 0.25)}
 
 
 def label_of(board, cell):
-    if not board.is_soft(cell):
-        return 'hard'
-    return 'soft_edge' if board.near_hard(cell) else 'soft'
+    return MATERIAL_LABEL[board.material(cell)]
 
 
 def sample_stiffness(model, label, key):
@@ -48,7 +46,7 @@ def read_cell(board, cell, seed, model, params):
     label = label_of(board, cell)
     for attempt in (1, 2):
         if seed is None:
-            verdict = Cell.HARD if label == 'hard' else Cell.SOFT
+            verdict = MATERIAL_CELL[board.material(cell)]
         else:
             verdict = classify(sample_stiffness(model, label, (board.name, seed, cell, attempt)), params)
         if verdict is not Cell.UNKNOWN:
@@ -58,14 +56,14 @@ def read_cell(board, cell, seed, model, params):
 
 def reference_run(board, times=Times()):
     """不知道布局、判断全对、每次都按首选时的（按压次数, 总用时, 路线步数）。用来核对推荐规则。"""
-    row, path = _run_fast(board, lambda cell: (Cell.SOFT if board.is_soft(cell) else Cell.HARD, 1), times)
+    row, path = _run_fast(board, lambda cell: (MATERIAL_CELL[board.material(cell)], 1), times)
     if not path:
         raise ValueError(f'{board.name} 没有可走的路线')
     return row['presses'], row['seconds'], len(path) - 1
 
 
 def run_fast(board, seed, model, params):
-    """最快路线规则，每次都按首选。correct = 路线上没有误判的软格。"""
+    """最快路线规则，每次都按首选。correct = 路线上没有误判的格子。"""
     row, _ = _run_fast(board, lambda cell: read_cell(board, cell, seed, model, params), Times())
     return {**row, 'seed': '' if seed is None else seed}
 
@@ -92,7 +90,7 @@ def _run_fast(board, read, times):
         if again and verdict is Cell.UNKNOWN:
             planner.exhausted.add(cell)
     _, false_pass, false_block = verify(board, planner.cells, ())
-    correct = bool(path) and not any(board.is_soft(c) for c in path)
+    correct = bool(path) and not any(board.is_blocked(c) for c in path)
     seconds = clock + car.finish() if path else clock
     score = time_score(seconds, optimal_reference(board, times).seconds) if correct else ''
     return dict(board=board.name, policy='FAST', seed='', outcome='done' if path else 'no_path', correct=int(correct),
@@ -166,14 +164,14 @@ def model_from_calibration(path):
     if not steel:
         print('注意：没有钢块数据，按 c0 = 0 处理；离线仿真可以，不能据此设置真机')
     rows = stiffness_rows(presses, fit_c0(presses) if steel else 0.0)
-    soft_max, hard_min = compute_thresholds(rows)
+    bounds = compute_thresholds(rows)
     model = {}
     for label in DEFAULT_STIFFNESS:
         logs = [math.log(k) for name, k in rows if name == label and math.isfinite(k)]
         if len(logs) < 3:
             raise ValueError(f'标定数据里 {label} 的有限刚度少于 3 次')
         model[label] = (math.exp(statistics.median(logs)), statistics.stdev(logs))
-    return model, PressParams(k_soft_max=soft_max, k_hard_min=hard_min).validate()
+    return model, PressParams(**bounds).validate()
 
 
 def main(argv=None):
@@ -181,7 +179,7 @@ def main(argv=None):
                                  epilog=f'默认刚度假设（中位数 N/mm，对数标准差）：{DEFAULT_STIFFNESS}')
     ap.add_argument('--seeds', type=int, default=20, help='噪声种子数')
     ap.add_argument('--random_maps', type=int, default=0, help='额外的随机可解地图数量（无噪声）')
-    ap.add_argument('--n_soft', type=int, default=8, help='随机地图的软格数')
+    ap.add_argument('--n_blocked', type=int, default=8, help='随机地图里不可通行的格数')
     ap.add_argument('--calibration', help='标定 CSV；不给则使用假设值')
     ap.add_argument('--out', default='logs/offline', help='输出目录')
     args = ap.parse_args(argv)
@@ -198,9 +196,9 @@ def main(argv=None):
     print_summary('无噪声', [r for r in rows if r['seed'] == ''])
     print_summary('有噪声', [r for r in rows if r['seed'] != ''])
     if args.random_maps:
-        extra = [run_once(random_board(i, args.n_soft), p, None, model, params) for i in range(args.random_maps)
+        extra = [run_once(random_board(i, args.n_blocked, medium_count(args.n_blocked)), p, None, model, params) for i in range(args.random_maps)
                  for p in RULES]
-        print_summary(f'随机地图 {args.random_maps} 张，每张 {args.n_soft} 个软格（无噪声）', extra)
+        print_summary(f'随机地图 {args.random_maps} 张，每张 {args.n_blocked} 个不可通行格（无噪声）', extra)
         rows += extra
 
     out = Path(args.out)

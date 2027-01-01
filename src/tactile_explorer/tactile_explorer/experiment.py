@@ -157,9 +157,15 @@ def print_report(r):
     for k in LABELS:
         row = r.matrix[k]
         print(f'{NAMES[k]:<8}' + '  '.join(f'{row[v]:>5}' for v in VERDICTS) + f'  {sum(row.values()):>5}')
-    wrong = len(r.false_pass) + len(r.false_block)
+    wrong = len(r.false_pass) + len(r.false_block) + len(r.mixed)
     unsure, invalid = (sum(c[v] for c in r.matrix.values()) for v in ('不确定', '无效'))
     print(f'共 {r.total} 次：正确 {r.total - wrong - unsure - invalid}，错误 {wrong}，不确定 {unsure}，无效 {invalid}')
+    rates = '，'.join(f'{NAMES[k]} ' + ('—' if r.recall(k) is None else f'{r.recall(k):.0%}') for k in LABELS)
+    balanced = r.balanced()
+    print(f'每类召回：{rates}；三类等权平均 ' + ('—（缺一类）' if balanced is None else f'{balanced:.0%}'))
+    edge = [p for p in r.false_pass if p.edge]
+    if edge:
+        print(f'误放行里有 {len(edge)} 次按在紧邻硬块的位置')
     for p in r.false_pass:
         print(f'✗ 误放行：{p.key[0]} 第 {p.key[1]} 次按压，{NAMES[p.label]}格判成硬')
     for p, old, new in r.changed:
@@ -173,23 +179,24 @@ def calibrate(a):
         c0 = fit_c0(presses)                 # 钢块不足 3 次就停，不会默认 c0 = 0
     else:
         c0 = 0.0
-    soft_max, hard_min = compute_thresholds(stiffness_rows(presses, c0))
-    found = dict(k_soft_max=round(soft_max, 4), k_hard_min=round(hard_min, 4), c0=round(c0, 5))
+    bounds = compute_thresholds(stiffness_rows(presses, c0))
+    found = {**{k: round(v, 4) for k, v in bounds.items()}, 'c0': round(c0, 5)}
     params = PressParams.from_dict(found)    # 检查取值
     check = evaluate(presses, params)        # 拟合值与在线判定的规则不完全相同，用同一批数据核对一遍
-    if check.false_pass or check.false_block:
+    if check.false_pass or check.false_block or check.mixed:
         print_report(check)
         raise ValueError('用新阈值按在线规则重放标定数据就有误判，不输出配置')
     sources = read_sources(presses, a.csv)
     limits = (['标定时没有钢块数据，c0 按 0 处理'] if a.simulation else []) + source_problems(sources)
     releasable = not limits
     head = '' if releasable else '# 仅供仿真：' + '；'.join(limits) + '。不能用于真机\n'
-    # 只写标定得到的三个值，不覆盖接触阈值等其他参数
+    # 只写标定得到的值，不覆盖接触阈值等其他参数
     Path(a.out).write_text(head + yaml.safe_dump(found, sort_keys=False), encoding='utf-8')
     _record_path(a.out).write_text(json.dumps(calibration_record(presses, params, limits, a.csv, sources),
                                               ensure_ascii=False, indent=2), encoding='utf-8')
-    print(f'软 <= {soft_max:.3f} N/mm，硬 >= {hard_min:.3f} N/mm，之间为不确定；c0 = {c0:.4f} mm/N')
-    print(f'已写入 {a.out} 和 {_record_path(a.out)}：把前者的三行合并到 explorer_*.yaml 的 press 部分')
+    print(f"软 <= {found['k_soft_max']:.3f}，中 {found['k_medium_min']:.3f}–{found['k_medium_max']:.3f}，硬 >= "
+          f"{found['k_hard_min']:.3f} N/mm，之间的空隙要复测；c0 = {c0:.4f} mm/N")
+    print(f'已写入 {a.out} 和 {_record_path(a.out)}：把前者的内容合并到 explorer_*.yaml 的 press 部分')
     print(f'从端也要用同样的值：--assist_k_hard={found["k_hard_min"]} --assist_c0={found["c0"]}')
     print('用这份配置重放标定数据（不是盲测成绩）：')
     print_report(check)

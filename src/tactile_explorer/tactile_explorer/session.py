@@ -6,7 +6,7 @@
 from dataclasses import dataclass, field
 from enum import Enum
 
-from .planner import Cell, N, shortest_path
+from .planner import BLOCKED, Cell, N, shortest_path
 from .press import DATA_GAP, HOLD_REASONS, PAUSE_STOPS, AssistState, AssistTracker, Phase, Quality, Stop, lost_press
 from .route_planner import Option, RoutePlanner
 
@@ -20,8 +20,8 @@ class Outcome(Enum):
     RUNNING = 'running'
     DONE = 'done'          # 小车到达终点
     NO_PATH = 'no_path'    # 没有可走的路线
-    STUCK = 'stuck'        # 小车开上误判的软格（只有仿真能当场知道）
-    FALSE_PASS = 'false_pass'  # 小车走过的格子经复测确认是软格
+    STUCK = 'stuck'        # 小车开上误判的格子，实际不能通行（只有仿真能当场知道）
+    FALSE_PASS = 'false_pass'  # 小车走过的格子经复测确认不能通行
     CUT_OFF = 'cut_off'    # 小车走过的格子始终不能确认，退路断开，也没有通往终点的路
     TIMEOUT = 'timeout'
     FAULT = 'fault'        # 机械臂碰撞保护或急停，人工检查后才能重新开局
@@ -48,7 +48,7 @@ class Session:
     detector: object            # PressDetector；从端有逐级加力时只用它的参数
     cell_size: float            # mm
     time_limit: float = None    # s；None = 按最慢路线自动计算
-    hazard: object = None       # 函数 cell -> 是否真的是软格。只有仿真评估端提供，推荐不使用
+    hazard: object = None       # 函数 cell -> 是否真的不能通行。只有仿真评估端提供，推荐不使用
     presses: list = field(default_factory=list)
     invalid: int = 0            # 无效按压
     mistakes: int = 0           # 其中由操作造成的，只作统计
@@ -56,7 +56,7 @@ class Session:
     paused: str = None          # 暂停原因；从端恢复正常后清空。期间小车不动，计时不停，地图和路线都保留
     car: tuple = None
     car_trail: list = None
-    passed_soft: list = field(default_factory=list)   # 走过之后才确认是软格的格子
+    passed_blocked: list = field(default_factory=list)   # 走过之后才确认不能通行的格子
     t_start: float = None
     t_end: float = None
     outcome: Outcome = Outcome.RUNNING
@@ -73,7 +73,7 @@ class Session:
         self._streak = 0
         self._retest = None
         self._press_cell = self._press_start = None
-        self._held = False
+        self._held = self._linked = False
         self._tracker = AssistTracker(self.detector.params)
         self.routes = self.planner.stats()
         self._car_time = self._last_frame = None
@@ -251,14 +251,30 @@ class Session:
         self.probe = cell
         self.presses.append(PressRecord(index, t, cell, advised, cell == advised, attempt, result,
                                         self.planner.cells[cell], routes=self.routes, t_start=self._press_start))
-        if self.planner.cells[cell] is Cell.SOFT and cell in self.car_trail:
-            self.passed_soft.append(cell)
+        self._note_link(t)
+        if self.planner.cells[cell] in BLOCKED and cell in self.car_trail:
+            self.passed_blocked.append(cell)
             self._finish(t, Outcome.FALSE_PASS)
             return [message]
         self._refresh()
         if self._cut_off:
             self._finish(t, Outcome.CUT_OFF)
         return [message]
+
+    def _note_link(self, t):
+        """记录起点到终点由已确认硬格连通、断开、再连通的时刻。与小车到达分开；不影响计分。"""
+        linked = self.planner.hard_path() is not None
+        if linked != self._linked:
+            self._linked = linked
+            self.events.append((t, 'linked' if linked else 'unlinked', ''))
+
+    def link_times(self):
+        """相对开局的时刻 (s)：首次连通、各次断开和再连通、最终稳定连通、小车到达。没有发生的为 None。"""
+        zero = self.t_start
+        log = [(name, t - zero) for t, name, _ in self.events if name in ('linked', 'unlinked')]
+        on = [t for name, t in log if name == 'linked']
+        return dict(first_linked=on[0] if on else None, changes=log[1:], final_linked=on[-1] if self._linked else None,
+                    car_arrived=self.seconds if self.outcome is Outcome.DONE else None)
 
     def _learn(self, cell, result):
         """按读数更新地图，返回提示文字。"""
@@ -281,7 +297,7 @@ class Session:
             self._retest = None
 
         if result.verdict is Cell.UNKNOWN:
-            if state in (Cell.HARD, Cell.SOFT):
+            if state in KNOWN:
                 return f'{name} 这次没测准，保持原判断'
             if state is Cell.PENDING:  # 补测后仍不行
                 self._conflicts.discard(cell)
@@ -299,9 +315,14 @@ class Session:
         if cell in self._conflicts:
             self._conflicts.discard(cell)
             last = readings[-3:]
-            cells[cell] = Cell.HARD if last.count(Cell.HARD) > last.count(Cell.SOFT) else Cell.SOFT
+            cells[cell] = Cell.HARD if last.count(Cell.HARD) > len(last) / 2 else _common(last)
             return f'{name} 三次多数为{WORDS[cells[cell]]}{value}'
-        if state in (Cell.HARD, Cell.SOFT) and state is not result.verdict:
+        if state in BLOCKED and result.verdict in BLOCKED:
+            # 都不能通行：只按多数修正材料名称，格子始终是阻断的，路线不会临时开放
+            cells[cell] = _common(readings)
+            return f'{name} 判定为{WORDS[cells[cell]]}{value}' + ('' if state is cells[cell] is result.verdict else
+                                                               f'（这次读为{WORDS[result.verdict]}，仍不能通行）')
+        if state in KNOWN and state is not result.verdict:
             cells[cell] = Cell.PENDING
             self._conflicts.add(cell)
             self._retest = cell
@@ -391,9 +412,9 @@ class Session:
     def advice_text(self):
         texts = {Outcome.DONE: f'到达终点：按压 {self.press_count} 次，小车走了 {self.car_steps} 步',
                  Outcome.NO_PATH: '结束：没有找到可走的路线',
-                 Outcome.STUCK: f'陷车：{fmt(self.car)} 其实是软格，本轮失败',
-                 Outcome.FALSE_PASS: f'本轮失败：小车走过的 {"、".join(map(fmt, self.passed_soft))} '
-                                     '经复测确认是软格（误通行）',
+                 Outcome.STUCK: f'陷车：{fmt(self.car)} 其实不能通行，本轮失败',
+                 Outcome.FALSE_PASS: f'本轮失败：小车走过的 {"、".join(map(fmt, self.passed_blocked))} '
+                                     '经复测确认不能通行（误通行）',
                  Outcome.CUT_OFF: '本轮失败：小车走过的格子不能确认，退路断开，也没有通往终点的路',
                  Outcome.TIMEOUT: '结束：超过时间限制',
                  Outcome.FAULT: '本轮终止：机械臂触发碰撞保护或急停。请人工检查并解除后，再重新开局'}
@@ -408,7 +429,14 @@ class Session:
         return f'请按压 {fmt(self.target)}{again}' + (f'，也可以选 {others}' if others else '')
 
 
-WORDS = {Cell.HARD: '硬', Cell.SOFT: '软', Cell.PENDING: '待确认'}
+KNOWN = (Cell.HARD, *BLOCKED)      # 已有结论的状态
+WORDS = {Cell.HARD: '硬', Cell.MEDIUM: '中', Cell.SOFT: '软', Cell.PENDING: '待确认'}
+
+
+def _common(readings):
+    """不能通行的读数里最多的一类；并列取最近一次。"""
+    blocked = [v for v in readings if v in BLOCKED]
+    return max(reversed(blocked), key=blocked.count)
 
 
 def cell_at(x, y, size):

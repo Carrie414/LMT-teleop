@@ -15,6 +15,7 @@ import random
 from dataclasses import dataclass
 from pathlib import Path
 
+from .maps import MATERIAL_LABEL
 from .planner import N
 from .press import AssistTracker, Quality, lost_press
 from .route_planner import RouteStats
@@ -24,7 +25,8 @@ PLAN_COLUMNS = ['plan_id', 'round', 'row', 'col', 'attempts_before', 'done_in']
 COLLECT_COLUMNS = ['press', 'plan_id', 'attempt', 'planned_row', 'planned_col', 'actual_row', 'actual_col', 'x_mm', 'y_mm',
                    'status', 'run_id']
 NO_ROUTES = RouteStats(0, 0, 0, 0)   # 批量采集不规划路线
-SAME = ('backend', 'map', 'seed', 'n_soft', 'reps', 'realistic', 'follower_args', 'follower_sha256')   # 续采时必须相同
+SAME = ('backend', 'map', 'seed', 'n_soft', 'n_blocked', 'medium_share', 'physics_sha', 'reps', 'realistic', 'follower_args',
+        'follower_sha256')   # 续采时必须相同
 STATUS = {'ok': '有效', 'invalid': '无效', 'off_target': '按偏到别的格', 'off_board': '按在板外', 'lost': '断线，没看到接触'}
 
 
@@ -96,7 +98,7 @@ def collect(board, params, link, recorder, slots, cell_size, max_attempts=3, res
         rec = PressRecord(len(records) + 1, t, cell, slot.cell, cell == slot.cell, slot.attempts, result, result.verdict,
                           counted=seen, routes=NO_ROUTES, t_start=tracker.began if seen else None)
         records.append((slot, status, rec))
-        recorder.press(rec, '' if cell is None else 'soft' if board.is_soft(cell) else 'hard')
+        recorder.press(rec, '' if cell is None else MATERIAL_LABEL[board.material(cell)])
         out.writerow([rec.index, slot.plan_id, slot.attempts, *slot.cell, *(cell or ('', '')),
                       *((f'{v:.3f}' for v in tracker.origin) if seen else ('', '')),
                       status, recorder.run_id])

@@ -25,12 +25,13 @@ from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker, MarkerArray
 
 from .geometry import BoardFrame
-from .maps import make_board
+from .maps import HARD, MEDIUM, MEDIUM_SHARE, make_board
 from .planner import N
 from .press import DATA_GAP, AssistState, Phase, PressDetector, PressParams, Stop
 from .protocol import PressTelemetry
 from .recorder import Recorder
 from .route_planner import RoutePlanner, Times
+from .scene import Scene
 from .session import ABORT_MESSAGE, LIFT_MESSAGE, Outcome, Session, fmt
 from .view import RAMP, ROUTE_STYLE, CurveBuffer, cell_view, snapshot
 
@@ -38,6 +39,7 @@ POSE_TIMEOUT = PRESS_TIMEOUT = DATA_GAP   # 超过这么久没有更新就算中
 WARN_AFTER = 1.0      # 中断持续这么久才提示，短暂抖动只暂停不提示 (s)
 SAVE_RETRY = 1.0      # 记录写入失败后隔多久再试 (s)
 DISPLAY_PERIOD = 0.1  # RViz 和窗口的刷新周期 (s)
+TRUTH_COLOR = {HARD: RAMP[-1], MEDIUM: (0.95, 0.52, 0.15), 'S': (0.85, 0.1, 0.1)}
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
@@ -64,9 +66,13 @@ class ExplorerNode(Node):
         self.log_dir = p('log_dir', 'logs/explore').value
         self.name = p('trial_name', '').value
         truth_map = str(p('truth_map', '0').value)      # '0' = 不核验，'1'、'2' 或 'random'
-        seed, n_soft = int(p('map_seed', 0).value), int(p('n_soft', 8).value)
+        seed, n_soft = int(p('map_seed', 0).value), int(p('n_soft', 0).value)    # n_soft：旧参数，0 = 不用
+        n_blocked, share = int(p('n_blocked', 0).value), float(p('medium_share', MEDIUM_SHARE).value)
         turns, swap = int(p('quarter_turns', 0).value), bool(p('swap', False).value)
-        self.truth = make_board(truth_map, seed, n_soft, turns, swap) if truth_map != '0' else None
+        scene_file = p('scene_file', '').value          # 仿真场景快照：启动文件生成，从端用的是同一份
+        self.scene = Scene.load(scene_file) if scene_file else None
+        self.truth = self.scene.board if self.scene else None if truth_map == '0' else make_board(
+            truth_map, seed, n_blocked or None, turns, swap, share, n_soft or None)
         self.simulated = bool(p('simulated', False).value)   # 仿真：小车开上误判的软格时当场陷车
         self.press_source = p('press_source', 'assist').value
         if self.press_source not in ('assist', 'stream'):
@@ -121,9 +127,9 @@ class ExplorerNode(Node):
     def begin(self):
         session = Session(RoutePlanner(self.start, self.goal, self.times), PressDetector(self.press_params),
                           self.cell * 1e3, self.time_limit,
-                          self.truth.is_soft if self.simulated and self.truth else None)
+                          self.truth.is_blocked if self.simulated and self.truth else None)
         recorder = Recorder(self.log_dir, self.name)
-        recorder.begin(dict(self.config), self.truth, session=session)
+        recorder.begin(dict(self.config), self.truth, session=session, scene=self.scene)
         self.session, self.recorder = session, recorder      # 记录目录建好之后才换成新的一局
         self.saved, self.closing, self.result = False, False, None
         self.trail.clear()
@@ -453,8 +459,8 @@ class ExplorerNode(Node):
                 hatch.points += [Point(x=float(w[0]), y=float(w[1]), z=float(w[2])) for w in
                                  (self.frame.to_base((x + u * k, y + w * k, 0.002)) for u, w in (a, b))]
             self.keep(arr, hatch, v['pending'])
-            # 结束后公布真实布局：每格右上角一个小方块，绿 = 硬，红 = 软
-            real = self.marker('truth', i, Marker.CUBE, RAMP[4] if truth and not truth.is_soft((r, c)) else (0.85, 0.1, 0.1),
+            # 结束后公布真实布局：每格右上角一个小方块，绿 = 硬，橙 = 中，红 = 软
+            real = self.marker('truth', i, Marker.CUBE, TRUTH_COLOR[truth.material((r, c)) if truth else HARD],
                                (k * 0.16, k * 0.16, 0.006), self.frame.to_base((x + 0.36 * k, y + 0.36 * k, 0.004)))
             self.keep(arr, real, truth is not None)
 

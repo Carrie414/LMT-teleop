@@ -325,7 +325,7 @@ DAMAGE = {
     '重复的 hold': lambda d: (insert(1, 'hold')(d), insert(1, 'hold')(d)),
     '无效或倒退': lambda d: edit_csv(d, 'events.csv', lambda r: r[2].update(t='1.0')),
     '不认识的事件': insert(1, 'jump'),
-    '格号': lambda d: edit_csv(d, 'events.csv', lambda r: r[1].update(detail='Z9')),
+    '格号': lambda d: edit_csv(d, 'events.csv', lambda r: next(e for e in r if e['event'] == 'car').update(detail='Z9')),
     '缺少文件：presses.csv': lambda d: (d / 'presses.csv').rename(d / 'x.bak'),
     '缺少文件：run.json': lambda d: (d / 'run.json').rename(d / 'x.bak'),
     '缺少文件：result.json': lambda d: (d / 'result.json').rename(d / 'x.bak'),

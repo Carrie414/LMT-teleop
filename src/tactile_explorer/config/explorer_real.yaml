@@ -13,6 +13,8 @@ explorer:
       target_force: 5.0
       max_depth: 8.0
       k_soft_max: 1.0                # <<< 标定结果
+      k_medium_min: 1.2              # <<< 标定结果
+      k_medium_max: 2.5              # <<< 标定结果
       k_hard_min: 3.0                # <<< 标定结果
       c0: 0.0                        # <<< 标定结果：系统自身柔度 (mm/N)
 board_vision:

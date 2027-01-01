@@ -178,7 +178,7 @@ def test_frozen_parameters_pass(calibrated, tmp_path, capsys):  # noqa: F811
 
 
 @pytest.mark.parametrize('name,value', [('max_slip', 999.0), ('depth_tol', 0.2), ('k_max', 20.0), ('max_depth', 9.0),
-                                        ('k_soft_max', 1.5)])
+                                        ('k_medium_min', 1.3)])
 def test_changed_replay_parameter(calibrated, tmp_path, capsys, name, value):  # noqa: F811
     """配置文件里只写了三个标定值，其余用默认值；任何一个生效参数变了都要重新标定。"""
     _, params, out = calibrated

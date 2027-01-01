@@ -14,5 +14,7 @@ explorer:
       target_force: 8.0
       max_depth: 15.0
       k_soft_max: 1.0
+      k_medium_min: 1.2
+      k_medium_max: 2.5
       k_hard_min: 3.0
       max_slip: 15.0

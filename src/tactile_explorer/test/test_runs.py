@@ -6,7 +6,7 @@ import shutil
 import time
 
 import pytest
-from helpers import FakePress
+from helpers import TRUE_K, UNSURE_K, FakePress, true_k
 
 from tactile_explorer import check_run, mock_game
 from tactile_explorer.maps import Board, load_board, random_board
@@ -16,7 +16,7 @@ from tactile_explorer.recorder import Recorder
 from tactile_explorer.route_planner import RoutePlanner
 from tactile_explorer.session import Outcome, Session, fmt
 
-DOC_ORDER = 'B1硬 B2软 C2硬 C1硬 D2硬 D3软 E3硬 E2硬 E4硬 E5硬'
+DOC_ORDER = 'B1硬 B2中 C2硬 C1硬 D2硬 D3中 E3硬 E2硬 E4硬 E5硬'
 
 
 class Game:
@@ -25,7 +25,7 @@ class Game:
     def __init__(self, root, board, name='game', **kw):
         self.board, self.fake = board, FakePress(t=100.0)
         self.s = Session(RoutePlanner(board.start, board.goal), PressDetector(PressParams()), 40.0,
-                         hazard=kw.pop('hazard', board.is_soft), **kw)
+                         hazard=kw.pop('hazard', board.is_blocked), **kw)
         self.rec = Recorder(root, name)
         self.rec.begin({'backend': 'synthetic'}, board, session=self.s)
 
@@ -39,7 +39,7 @@ class Game:
 
     def press(self, cell, k=None, **kw):
         if k is None and 'stop' not in kw:
-            k = 0.4 if self.board.is_soft(cell) else 8.0
+            k = true_k(self.board, cell)
         self.feed(self.fake.press(*self.s.cell_center(cell), k, **kw))
 
     def idle(self, seconds):
@@ -119,7 +119,7 @@ def failing_games(root):
         g.idle(1.2)
     yield 'false_pass', g
     g = Game(root, b, 'cut_off', hazard=None)
-    for cell, k in (((0, 1), 8.0), ((0, 2), 8.0), ((0, 1), 0.4), ((0, 1), 1.8)):
+    for cell, k in (((0, 1), 8.0), ((0, 2), 8.0), ((0, 1), 0.4), ((0, 1), UNSURE_K)):
         g.press(cell, k)
         g.idle(1.2)
     yield 'cut_off', g
@@ -141,10 +141,10 @@ def test_failed_games_have_time_and_reason_but_no_score(tmp_path):
 # ---------------- 规划器无真值输入 ----------------
 def test_advice_depends_only_on_what_was_measured(tmp_path):
     """两块板在已按过的格子上相同、其余完全相反：推荐、路线和小车必须一模一样。"""
-    a = Board(['00011', '01000', '00110', '01000', '00010'])
+    a = load_board(2)
     known = [(0, 1), (1, 1), (1, 2), (0, 2)]
-    flip = [[('1' if v == '0' else '0') if (r, c) not in known + [(0, 0), (4, 4)] else v for c, v in enumerate(row)]
-            for r, row in enumerate(a.rows)]
+    flip = [[{'H': 'M', 'M': 'S', 'S': 'H'}[v] if (r, c) not in known + [(0, 0), (4, 4)] else v for c, v in enumerate(row)]
+            for r, row in enumerate(a.materials)]
     games = [Game(tmp_path, a), Game(tmp_path, Board([''.join(r) for r in flip]))]
     for cell in known:
         for g in games:
@@ -160,16 +160,18 @@ def test_layout_is_not_written_before_the_end(tmp_path):
     g.press((0, 1))
     assert sorted(f.name for f in g.rec.dir.iterdir()) == ['events.csv', 'levels.csv', 'presses.csv', 'run.json',
                                                            'trajectory.csv']
-    assert g.board.rows[1] not in (g.rec.dir / 'run.json').read_text(encoding='utf-8')
+    text = (g.rec.dir / 'run.json').read_text(encoding='utf-8')
+    assert not any(r in text for r in (*g.board.rows, *g.board.materials))
     g.finish()
-    assert json.loads((g.rec.dir / 'truth.json').read_text(encoding='utf-8'))['rows'] == list(g.board.rows)
+    truth = json.loads((g.rec.dir / 'truth.json').read_text(encoding='utf-8'))
+    assert truth['rows'] == list(g.board.rows) and truth['materials'] == list(g.board.materials)
 
 
 # ---------------- 小车、暂停和计时 ----------------
 @pytest.mark.parametrize('seed', range(25))
 def test_random_games_survive_the_audit(tmp_path, seed):
     """随机地图、随机选格、误读、早抬、故障：小车从不穿越未知格，日志总能独立复算。"""
-    rng, b = random.Random(seed), random_board(seed, rng_soft(seed))
+    rng, b = random.Random(seed), random_board(seed, rng_soft(seed), rng_soft(seed) // 2)
     g = Game(tmp_path, b, hazard=None)
     for _ in range(80):
         if g.s.finished:
@@ -179,9 +181,9 @@ def test_random_games_survive_the_audit(tmp_path, seed):
         if roll < 0.15:
             g.press(cell, stop=rng.choice([Stop.OPERATOR_LIFT, Stop.FORCE_ABORT, Stop.COMM_LOST, Stop.BAD_DATA]))
         elif roll < 0.25:
-            g.press(cell, 1.8)
+            g.press(cell, UNSURE_K)
         elif roll < 0.35:
-            g.press(cell, 8.0 if b.is_soft(cell) else 0.4)
+            g.press(cell, rng.choice([k for k in TRUE_K.values() if k != true_k(b, cell)]))
         else:
             g.press(cell)
         g.idle(rng.choice([0.1, 0.6, 2.0]))

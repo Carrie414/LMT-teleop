@@ -3,7 +3,7 @@ import json
 import math
 
 import pytest
-from helpers import FakePress
+from helpers import FakePress, true_k
 
 from tactile_explorer.maps import load_board
 from tactile_explorer.planner import Cell
@@ -16,7 +16,7 @@ from tactile_explorer.view import RAMP, CurveBuffer, heat_color, snapshot
 
 def new_game():
     b = load_board(2)
-    return b, Session(RoutePlanner(b.start, b.goal), PressDetector(PressParams()), 40.0, hazard=b.is_soft), FakePress()
+    return b, Session(RoutePlanner(b.start, b.goal), PressDetector(PressParams()), 40.0, hazard=b.is_blocked), FakePress()
 
 
 def play(s, fake, cell, k):
@@ -32,7 +32,7 @@ def test_heat_color_is_continuous_and_follows_thresholds():
     ks = [0.05 * 1.02 ** i for i in range(320)]
     colors = [heat_color(k, p) for k in ks]
     assert max(abs(a - b) for u, v in zip(colors, colors[1:]) for a, b in zip(u, v)) < 0.03
-    assert heat_color(2.0, PressParams(k_soft_max=2.0)) == pytest.approx(RAMP[1])       # 跟着标定阈值变
+    assert heat_color(1.1, PressParams(k_soft_max=1.1)) == pytest.approx(RAMP[1])       # 跟着标定阈值变
 
 
 def test_snapshot_never_leaks_the_truth(tmp_path):
@@ -41,15 +41,15 @@ def test_snapshot_never_leaks_the_truth(tmp_path):
         v = json.loads(json.dumps(snapshot(s, fake.t)))
         assert v['final'] is None and 'truth' not in json.dumps(v)
         assert len(v['options']) <= 3 and v['info']['remaining_routes'] >= 326
-        play(s, fake, s.target, 0.4 if b.is_soft(s.target) else 8.0)
+        play(s, fake, s.target, true_k(b, s.target))
     for frame in fake.idle(5):
         s.update(*frame)
     result = Recorder(tmp_path).finish(s, truth=b)
     v = snapshot(s, fake.t, result=result)
-    assert v['final']['truth'] == b.rows and v['final']['score'] == result['score'] and v['final']['reason'] == ''
+    assert v['final']['truth'] == b.materials and v['final']['score'] == result['score'] and v['final']['reason'] == ''
     assert v['info']['elapsed'] == pytest.approx(s.seconds, abs=0.1)
     cells = {c['name']: c for c in v['cells']}
-    assert cells['B1']['text'] == '8.00' and cells['B2']['text'] == '0.40' and cells['A5']['text'] == '--'
+    assert cells['B1']['text'] == '8.00' and cells['B2']['text'] == '1.80' and cells['C3']['text'] == '--' and cells['A5']['text'] == '--'
     assert cells['B1']['count'] == 1 and cells['A5']['count'] == 0
 
 
@@ -118,7 +118,7 @@ def test_window_draws_every_stage(tmp_path):
     s.planner.cells[(3, 3)] = Cell.PENDING
     curve_press(curve, FakePress(), 1, 2.0)
     while s.target:
-        play(s, fake, s.target, 0.4 if b.is_soft(s.target) else 8.0)
+        play(s, fake, s.target, true_k(b, s.target))
         window.render(json.loads(json.dumps(snapshot(s, fake.t, curve=curve))))
     assert window.upper.get_xlabel().startswith('Indentation')
     drawn = list(window.board.texts)

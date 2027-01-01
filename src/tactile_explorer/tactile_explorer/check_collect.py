@@ -121,7 +121,8 @@ class Part(Run):
 def check_batch(parts):
     """parts：同一批的各段，按先后排列。返回 (问题列表, 报告各行)。"""
     problems, first = [], parts[0]
-    truths = [p.truth['rows'] for p in parts if p.truth]
+    truths = [p.truth.get('materials') or [''.join('S' if v == '1' else 'H' for v in r) for r in p.truth['rows']]
+              for p in parts if p.truth]        # 旧记录只有 0/1，1 是软格
     if not truths:
         problems.append('整批都没有 truth.json，无法核对标签')
     elif any(t != truths[0] for t in truths):
@@ -139,7 +140,7 @@ def check_batch(parts):
             continue
         for p in part.presses if truths else ():
             c = p['cell']
-            label = '' if c is None else 'soft' if truths[0][c[0]][c[1]] == '1' else 'hard'
+            label = '' if c is None else {'H': 'hard', 'M': 'medium', 'S': 'soft'}[truths[0][c[0]][c[1]]]
             if p['label'] != label:
                 problems.append(f'{part.dir.name} 第 {p["index"]} 次按压的标签是 {p["label"]!r}，这一格的真值是 {label!r}')
         if part.config['part'] != k:
@@ -158,7 +159,7 @@ def check_batch(parts):
     for cell in ((r, c) for r in range(N) for c in range(N)):
         slots = [i for i, _, c in plan if c == cell]
         mine = [filled[i][1] for i in slots if i in filled]
-        unsure = sum(p['reason'] not in ('硬', '软') for p in mine)
+        unsure = sum(p['reason'] not in ('硬', '中', '软') for p in mine)
         other = '/'.join(str(sum(i in slots and s == k for i, s in tries))
                          for k in ('invalid', 'off_target', 'off_board', 'lost'))
         out.append(f'{name(cell)}    {len(mine)}/{len(slots)}        {unsure}          {other}')

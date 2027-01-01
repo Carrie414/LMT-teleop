@@ -5,7 +5,8 @@
   trajectory.csv  探头轨迹；一次按压对应 t_start 到 t 之间的行
   events.csv      开局、小车每一步、停车与恢复、结局
   result.json     结束时写：结局、核验和评分
-  truth.json      结束时写：真实布局，只用于核验
+  truth.json      结束时写：真实布局，只用于核验。materials 是 H/M/S，rows 是通行掩码（1 = 不能通行）
+  scene.json      结束时写：仿真用的每格真实刚度和阻尼（见 scene.py）；真机没有
 
 全部时刻 t 来自同一个单调时钟（秒），只能在同一局内比较；run.json 的 clock 给出它与日历时间的对应。
 check_run.py 用这些文件独立复算一局。
@@ -17,7 +18,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from .maps import verify_run
+from .maps import HARD, MEDIUM, SOFT, verify_run, wrong_material
 from .provenance import program_info
 from .scoring import SCORING_VERSION, optimal_reference, time_score
 from .session import Outcome
@@ -43,7 +44,7 @@ class Recorder:
         self.run_id = self.dir.name
         self._written = self._events = 0
         self._begun = self._closed = self._track_lost = False
-        self._result = None
+        self._result = self.scene = None
         self._open_tables()
         self._track_file = open(self.dir / 'trajectory.csv', 'w', encoding='utf-8', newline='')
         self._track = csv.writer(self._track_file)
@@ -67,20 +68,26 @@ class Recorder:
         part.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
         os.replace(part, path)
 
-    def begin(self, config, board=None, params=None, session=None):
-        """写 run.json。config：调用者的设置（地图编号、种子、从端参数……）；board 只取名称和软格数，不写布局。"""
+    def begin(self, config, board=None, params=None, session=None, scene=None):
+        """写 run.json。config：调用者的设置（地图编号、种子、从端参数……）；board 只取名称和各材料格数，不写布局。
+
+        scene：仿真场景，只写版本、种子和指纹；各格数值留到结束时写进 scene.json。"""
+        self.scene = scene
         info = {'run_id': self.run_id, 'units': {'t': 's', 'length': 'mm', 'force': 'N', 'stiffness': 'N/mm'},
                 'clock': {'monotonic': time.monotonic(), 'wall': time.strftime('%Y-%m-%dT%H:%M:%S%z')},
                 'program': program_info(), 'config': config}
         if board is not None:
-            info['map'] = {'name': board.name, 'n_soft': sum(r.count('1') for r in board.rows),
-                           'start': board.start, 'goal': board.goal}
+            info['map'] = {'name': board.name, 'n_hard': board.count(HARD), 'n_medium': board.count(MEDIUM),
+                           'n_soft': board.count(SOFT), 'start': board.start, 'goal': board.goal}
+        if scene is not None:
+            info['scene'] = scene.summary()
         if session is not None:
             params = session.detector.params
             info.update(start=session.planner.start, goal=session.planner.goal, cell_size=session.cell_size,
                         time_limit=session.time_limit, times=asdict(session.planner.times))
         if params is not None:
             info['press'] = params.to_dict()
+            info['material_model'] = params.material_model
         self.save('run.json', info)
         self._begun = True
 
@@ -154,7 +161,8 @@ class Recorder:
             'bounces': sum(p.result.bounces for p in session.presses),
             'off_advice_presses': sum(p.counted and not p.followed for p in session.presses),
             'car_steps': session.car_steps, 'car_trail': session.car_trail, 'path': session.route or [],
-            'passed_soft': session.passed_soft, 'routes': session.routes.to_dict(),
+            'passed_blocked': session.passed_blocked, 'link_times': session.link_times(),
+            'material_model': session.detector.params.material_model, 'routes': session.routes.to_dict(),
             'cells': {f'{r},{c}': s.name for (r, c), s in session.planner.cells.items()},
         }
         if truth is not None and (truth.start, truth.goal) != (session.planner.start, session.planner.goal):
@@ -163,7 +171,8 @@ class Recorder:
             ok, false_pass, false_block = verify_run(truth, session.planner.cells, session.car_trail, reached)
             ref = optimal_reference(truth, session.planner.times)
             result.update(correct=ok, false_pass=false_pass, false_block=false_block, board=truth.name,
-                          truth=truth.rows, optimal_path=ref.path, optimal_path_length=ref.length,
+                          truth=truth.rows, truth_materials=truth.materials,
+                          wrong_material=wrong_material(truth, session.planner.cells), optimal_path=ref.path, optimal_path_length=ref.length,
                           optimal_presses=ref.presses, optimal_time=round(ref.seconds, 2))
             if ok:   # 没有安全到达终点：没有成绩
                 result.update(score=time_score(session.seconds, ref.seconds),
@@ -177,7 +186,9 @@ class Recorder:
 
     def save_truth(self, truth):
         self.save('truth.json', {'run_id': self.run_id, 'board': truth.name, 'rows': truth.rows,
-                                 'start': truth.start, 'goal': truth.goal})
+                                 'materials': truth.materials, 'start': truth.start, 'goal': truth.goal})
+        if self.scene is not None:
+            self.save('scene.json', {'run_id': self.run_id, **self.scene.to_dict()})
 
     def close(self):
         """关闭全部文件。有一个没写进磁盘就抛出 OSError，其余的照样关闭。"""

@@ -2,7 +2,7 @@
 
 规则（方案第 2 节）：
   * 起点已知可通行，终点需要按压；只允许上下左右移动
-  * 未知格暂视为可通、确认软格排除，用 BFS 求“乐观最短长度”，收集每条最短路上的首个未知格
+  * 未知格暂视为可通、确认的软格和中等格排除，用 BFS 求“乐观最短长度”，收集每条最短路上的首个未知格
   * 先选“走到按压位置所需硬格步数”最少的候选，再按策略 A0 / A1 / A2 排序
   * 已确认硬格组成的最短路长度 == 乐观最短长度时，最短路得到验证
 
@@ -27,6 +27,10 @@ class Cell(Enum):
     HARD = 1
     SOFT = 2
     PENDING = 3  # 待确认
+    MEDIUM = 4   # 中等：有效的材料类别，和软一样不能通行；不是“不确定”
+
+
+BLOCKED = (Cell.SOFT, Cell.MEDIUM)     # 已确认不能通行
 
 
 class Action(Enum):
@@ -119,7 +123,7 @@ class Planner:
 
     # ---- 推荐 ----
     def _optimistic(self, cell):
-        return self.cells[cell] is not Cell.SOFT
+        return self.cells[cell] not in BLOCKED
 
     def _hard(self, cell):
         return self.cells[cell] is Cell.HARD

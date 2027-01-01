@@ -7,8 +7,9 @@ import math
 import numpy as np
 import pytest
 
-from tactile_explorer.calibration import compute_thresholds
+from tactile_explorer.calibration import Inseparable, compute_thresholds
 from tactile_explorer.geometry import BoardFrame, fit_rigid, matrix_to_quat, quat_to_matrix
+from helpers import true_k
 from tactile_explorer.maps import load_board, random_board, verify
 from tactile_explorer.offline_sim import DEFAULT_STIFFNESS, run_once
 from tactile_explorer.planner import Action, Cell, Planner
@@ -105,7 +106,8 @@ def test_press_soft_hard_uncertain():
     assert r.verdict is Cell.SOFT and r.stiffness == pytest.approx(0.4, rel=0.03)
     r = run_press(6.0, speed=5)
     assert r.verdict is Cell.HARD and r.stiffness == pytest.approx(6.0, rel=0.05)
-    assert run_press(1.7).verdict is Cell.UNKNOWN
+    assert run_press(1.7).verdict is Cell.MEDIUM
+    assert run_press(1.1).verdict is run_press(2.75).verdict is Cell.UNKNOWN      # 两段复测区
     r = run_press(60.0, speed=1)  # 极硬且加载够慢：采样点足够，显示“≥15”
     assert r.verdict is Cell.HARD and r.capped
     r = run_press(60.0, speed=5)  # 极硬但压得快：只有几个采样点，不给结论
@@ -147,7 +149,7 @@ def test_stream_source_still_works():
             break
         cell = s.target
         x, y = s.cell_center(cell)
-        for smp in press_stream(0.4 if board.is_soft(cell) else 8.0, x=x, y=y, t0=t, speed=10):
+        for smp in press_stream(true_k(board, cell), x=x, y=y, t0=t, speed=10):
             s.update(*smp)
             t = smp[0] + 0.005
     assert s.route and len(s.presses) == 10
@@ -183,13 +185,19 @@ def test_fit_rigid():
 
 
 def test_calibration_thresholds():
-    rows = [('hard', k) for k in (6, 8, 10)] + [('soft', k) for k in (0.3, 0.35, 0.4)] + [('soft_edge', 0.8)] * 3
-    lo, hi = compute_thresholds(rows)
-    assert 0.8 < lo < hi < 6
-    with pytest.raises(ValueError, match='重叠'):
-        compute_thresholds(rows + [('soft_edge', 7)])
-    with pytest.raises(ValueError, match='邻硬软 2/3'):        # 普通软再多，也不能顶替邻硬软
+    rows = [('hard', k) for k in (6, 8, 10)] + [('soft', k) for k in (0.3, 0.35, 0.4)] + [('medium', k) for k in (1.5, 1.8, 2)]
+    b = compute_thresholds(rows)
+    assert 0.4 < b['k_soft_max'] < b['k_medium_min'] < 1.5 and 2 < b['k_medium_max'] < b['k_hard_min'] < 6
+    PressParams(**b).validate()
+    # 分不开时不给阈值，给出重叠的两类、实测范围和建议，而且不建议加大力
+    for extra, pair in ((('medium', 7), '中、硬两类重叠'), (('soft', 1.6), '软、中两类重叠'), (('hard', 1.9), '中、硬两类重叠')):
+        with pytest.raises(Inseparable, match=pair) as e:
+            compute_thresholds([*rows, extra])
+        assert set(e.value.ranges) == {'hard', 'medium', 'soft'} and '不要为此加大按压力' in str(e.value)
+    with pytest.raises(ValueError, match='中 2/3'):            # 软格再多，也不能顶替中等
         compute_thresholds(rows[:-1] + [('soft', 0.4)] * 5)
+    with pytest.raises(Inseparable, match='中、硬'):           # 中等也超过可测上限：只有下限，分不开
+        compute_thresholds([r for r in rows if r[0] == 'soft'] + [('medium', 15.0)] * 3 + [('hard', 15.0)] * 3)
 
 
 def test_verify_detects_false_pass():

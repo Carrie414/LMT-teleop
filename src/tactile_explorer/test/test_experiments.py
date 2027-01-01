@@ -5,15 +5,15 @@ import os
 
 import pytest
 import yaml
-from helpers import FakePress, levels_for
+from helpers import UNSURE_K, FakePress, levels_for, true_k
 from test_runs import Game, edit_csv, edit_json, table
 
 from tactile_explorer import check_collect, experiment, mock_game
 from tactile_explorer.calibration import evaluate, fit_c0, read_labeled, release_problems, stiffness_rows
 from tactile_explorer.collect import NO_ROUTES, collect, make_plan, resume_plan
-from tactile_explorer.maps import load_board
+from tactile_explorer.maps import MATERIAL_LABEL, load_board
 from tactile_explorer.planner import Cell
-from tactile_explorer.press import AssistState, PressParams, PressResult, Quality, Stop, judge_levels
+from tactile_explorer.press import BOUNDS, AssistState, PressParams, PressResult, Quality, Stop, judge_levels
 from tactile_explorer.recorder import Recorder
 from tactile_explorer.session import PressRecord
 
@@ -52,7 +52,7 @@ class Operator:
             x, y = do.pop('at', None) or center(do.pop('cell', cell))
             at = min(4, max(0, int(2.5 - y / 40))), min(4, max(0, int(x / 40 + 2.5)))
             if 'stop' not in do:
-                do.setdefault('k', (0.4 if self.board.is_soft(at) else 8.0) * (1 + 0.002 * self.n))
+                do.setdefault('k', true_k(self.board, at) * (1 + 0.002 * self.n))
             yield from self.fake.press(x, y, **do)
 
 
@@ -88,7 +88,7 @@ def test_complete_batch_passes_the_audit(tmp_path, capsys):
     assert len(records) == 125 and all(s.done_in == folder.name for s in slots)
     code, text = audit(tmp_path, capsys)
     assert code == 0 and '共 125 个计划位，完成 125 个，按压 125 次' in text and text.count('5/5') == 25
-    assert all(r['label'] == ('soft' if load_board(2).is_soft((int(r['row']), int(r['col']))) else 'hard')
+    assert all(r['label'] == MATERIAL_LABEL[load_board(2).material((int(r['row']), int(r['col'])))]
                for r in table(folder, 'presses.csv'))
 
 
@@ -121,7 +121,7 @@ def test_nothing_but_a_real_measurement_fills_a_slot(tmp_path, capsys):
 
 def test_uncertain_readings_are_kept(tmp_path, capsys):
     """不确定也是测量结果：占用计划位，不能反复重按直到出现想要的结果。"""
-    folder, slots, records = run_collect(tmp_path, lambda n, c: {'k': 1.8} if n == 1 else None)
+    folder, slots, records = run_collect(tmp_path, lambda n, c: {'k': UNSURE_K} if n == 1 else None)
     assert records[0][1] == 'ok' and records[0][2].result.verdict is Cell.UNKNOWN and len(records) == 25
     assert audit(tmp_path, capsys)[0] == 0
 
@@ -268,8 +268,8 @@ def labeled(root, name, rows, params=PressParams(), backend='panda'):
 
 
 C0 = 0.05
-FIT = [('steel', 1e6)] * 3 + [('hard', k) for k in (7, 8, 9)] + [('soft', k) for k in (0.38, 0.4, 0.42)] + [
-    ('soft_edge', k) for k in (0.5, 0.55, 0.6)]
+FIT = [('steel', 1e6)] * 3 + [('hard', k) for k in (7, 8, 9)] + [('medium', k) for k in (1.6, 1.8, 2.0)] + [
+    ('soft', 0.38), ('soft_edge', 0.4), ('soft', 0.55)]      # soft_edge 是旧标签，按 soft 读入
 
 
 def rows_for(items, params=PressParams(c0=C0)):
@@ -286,16 +286,18 @@ def calibrated(tmp_path):
 
 def test_calibrate_recovers_c0_and_freezes_the_config(calibrated, tmp_path):
     path, params, out = calibrated
-    assert params.c0 == pytest.approx(C0, abs=1e-4) and 0.6 < params.k_soft_max < params.k_hard_min < 7
-    assert set(yaml.safe_load(out.read_text(encoding='utf-8'))) == {'k_soft_max', 'k_hard_min', 'c0'}
+    assert params.c0 == pytest.approx(C0, abs=1e-4) and 0.55 < params.k_soft_max < params.k_medium_min < 1.6
+    assert 2.0 < params.k_medium_max < params.k_hard_min < 7
+    assert set(yaml.safe_load(out.read_text(encoding='utf-8'))) == {*BOUNDS, 'c0'}
     presses = read_labeled(path)
     assert fit_c0(presses) == pytest.approx(C0, abs=1e-4)
     assert [k for _, k in stiffness_rows(presses, C0)] == pytest.approx([k for _, k in FIT[3:]], rel=1e-3)
     record = json.loads((tmp_path / 'press.calib.json').read_text(encoding='utf-8'))
-    assert record['releasable'] and len(record['presses']) == 12 and record['counts']['soft_edge'] == 3
+    assert record['releasable'] and len(record['presses']) == 12 and record['counts'] == {'steel': 3, 'hard': 3, 'medium': 3, 'soft': 3}
+    assert [p.edge for p in presses if p.label == 'soft'] == [False, True, False]      # 邻接信息还在
 
 
-BLIND = [('hard', 8), ('hard', 7.5), ('soft', 0.4), ('soft', 0.39), ('soft_edge', 0.55), ('soft_edge', 0.52)]
+BLIND = [('hard', 8), ('hard', 7.5), ('medium', 1.7), ('medium', 1.9), ('soft', 0.4), ('soft_edge', 0.52)]
 
 
 def test_independent_check_set_passes(calibrated, tmp_path, capsys):
@@ -338,10 +340,11 @@ def test_every_kind_of_failure_stays_in_the_denominator(tmp_path):
     assert slip.quality is Quality.INVALID and slip.stiffness is not None
     report, presses = report_for(tmp_path, rows)
     assert report.total == 6
-    assert report.matrix == {'hard': {'不确定': 1, '无效': 1, '软': 1}, 'soft': {'无效': 2}, 'soft_edge': {'硬': 1}}
-    assert [p.label for p in report.false_pass] == ['soft_edge'] and [p.label for p in report.false_block] == ['hard']
+    assert report.matrix == {'hard': {'不确定': 1, '无效': 1, '软': 1}, 'medium': {}, 'soft': {'无效': 2, '硬': 1}}
+    assert [(p.label, p.edge) for p in report.false_pass] == [('soft', True)] and [p.label for p in report.false_block] == ['hard']
+    assert report.recall('hard') == 0 and report.recall('medium') is None and report.balanced() is None
     text = ' '.join(release_problems(report, presses, PressParams(), None))
-    assert '软格误判为硬 1 次：停止整图' in text and '硬格误判为软 1 次' in text and '邻硬软判断正确 0 次' in text
+    assert '软格或中等格误判为硬 1 次：停止整图' in text and '硬格误判为不可通行 1 次' in text and '中判断正确 0 次' in text
 
 
 def test_replay_with_another_config_is_reported(tmp_path):
@@ -359,7 +362,7 @@ def test_old_method_records_cannot_be_replayed(tmp_path):
     assert any('不能重放' in v for v in release_problems(report, presses, PressParams(), None))
 
 
-@pytest.mark.parametrize('drop,word', [('steel', '钢块 2/3'), ('hard', '硬 2/3'), ('soft', '软 2/3'), ('soft_edge', '邻硬软 2/3')])
+@pytest.mark.parametrize('drop,word', [('steel', '钢块 2/3'), ('hard', '硬 2/3'), ('medium', '中 2/3'), ('soft', '软 2/3')])
 def test_too_few_presses_give_no_config(tmp_path, capsys, drop, word):
     i = [label for label, _ in FIT].index(drop)
     rows = rows_for(FIT[:i] + FIT[i + 1:]) + [(drop, judge_levels([(1, 0)], Stop.OPERATOR_LIFT, PressParams()))]   # 无效的不算数

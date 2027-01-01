@@ -1,6 +1,6 @@
 """最快路线推荐（方案 v6 第 5 页）。
 
-  1. 开局列出起点到终点所有不重复经过格子的路线；测到软格或待确认格，移除经过它的路线
+  1. 开局列出起点到终点所有不重复经过格子的路线；测到软格、中等格或待确认格，移除经过它的路线
   2. 每条路线按时间推演一遍，估算剩余用时（假设路线上的未知格都是硬格）：
      探头每次去按离它最近的未知格；小车同时从当前位置沿已确认的硬格前进，换路线时只退回到岔路口
   3. 首选用时最短的路线；并列时选所含格子在其他快路线中出现最多的一条，遇到软格更容易改道
@@ -13,11 +13,16 @@ from functools import lru_cache
 
 import numpy as np
 
-from .planner import Cell, DIRECTIONS, N, bfs, shortest_path
+from .planner import BLOCKED, Cell, DIRECTIONS, N, bfs, shortest_path
 
 NEAR_FASTEST = 2.0  # 秒；与最快路线相差不到这么多的路线都算“快路线”
 _ROWS, _COLS = np.divmod(np.arange(N * N), N)
+_BLOCKED = [c.value for c in BLOCKED]
 DISTANCE = np.hypot(_ROWS[:, None] - _ROWS, _COLS[:, None] - _COLS)   # 格心距离，单位：格
+
+
+def _blocked(state):
+    return np.isin(state, _BLOCKED)
 
 
 @dataclass(frozen=True)
@@ -49,7 +54,7 @@ class Option:
 class RouteStats:
     """候选路线数量，只显示和记录，不影响推荐。"""
     total: int                   # 起点到终点的全部路线
-    remaining: int               # 不经过软格的路线；未知格和待确认格仍算可能
+    remaining: int               # 不经过软格和中等格的路线；未知格和待确认格仍算可能
     active: int                  # 实际参与推荐的路线（按待确认格的规则再筛一遍）
     verified: int                # 全部格子都已确认为硬的路线
     newly_eliminated: int = 0    # 最近一次按压新排除的
@@ -156,10 +161,10 @@ class RoutePlanner:
         return ~self._member[:, blocked].any(1)
 
     def _active(self, state):
-        """参与推荐的路线：避开软格和待确认格；没有这样的路线时，还能补测的待确认格当作未知格。"""
-        alive = self._without((state == Cell.SOFT.value) | (state == Cell.PENDING.value))
+        """参与推荐的路线：避开软格、中等格和待确认格；没有这样的路线时，还能补测的待确认格当作未知格。"""
+        alive = self._without(_blocked(state) | (state == Cell.PENDING.value))
         if not alive.any():
-            blocked = state == Cell.SOFT.value
+            blocked = _blocked(state)
             blocked[[r * N + c for r, c in self.exhausted]] = True
             alive = self._without(blocked)
         return alive
@@ -171,7 +176,7 @@ class RoutePlanner:
         if key == self._stats_key:
             self._stats = replace(self._stats, newly_eliminated=0, restored=0)
             return self._stats
-        before, possible = self._possible, self._without(state == Cell.SOFT.value)
+        before, possible = self._possible, self._without(_blocked(state))
         if before is None:
             before = np.ones(len(possible), bool)
         self._stats_key, self._possible = key, possible

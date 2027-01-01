@@ -1,0 +1,13 @@
+{
+  "version": "legacy_v0",
+  "status": "旧版回归参考",
+  "note": "2027-01 之前的固定值：硬 8、软 0.4 N/mm。旧版没有中等材料，这里的 2.0 只为能运行三材料地图。",
+  "units": {"stiffness": "N/mm", "damping": "N*s/m", "depth_noise": "mm", "force_noise": "N"},
+  "distribution": "uniform",
+  "materials": {
+    "H": {"name": "硬", "stiffness": [8.0, 8.0], "damping": [20, 20]},
+    "M": {"name": "中", "stiffness": [2.0, 2.0], "damping": [20, 20]},
+    "S": {"name": "软", "stiffness": [0.4, 0.4], "damping": [20, 20]}
+  },
+  "noise": {"depth_std": 0.05, "force_std": 0.1, "bound_sigma": 3}
+}

@@ -1,4 +1,4 @@
-"""单次按压的软硬判断。
+"""单次按压的材料判断：硬、中、软。
 
 两种数据来源：
   * 逐级加力（推荐）：从端 press_assist.hpp 自动加力，每级给出平均力和深度，judge_levels() 算刚度并分类
@@ -6,7 +6,10 @@
     （press_source: stream，目前是 Gazebo 和真机配置），接入后删除
 
 逐级加力的刚度：相邻两级 k = ΔF / (Δx − c0·ΔF)，c0 是机械臂、探头和底座自身的柔度 (mm/N)，用厚钢块标定。
-  * 只有压到最后（最大深度或最大力）才判软，避免把盖在硬块上的海绵误判成软格
+  * 硬：连续两级都不低于硬下限，提前停止
+  * 中、软：必须正常压到最后（最大深度或最大力），而且每一段都不像别的类别，避免把盖在硬块上的海绵误判。
+    超时、失效、抬手都不能得出中或软；不为区分材料增加力或深度
+  * 三类之间有两个标定边界，各留一段复测区：软 ≤ k_soft_max < 复测 < k_medium_min ≤ 中 ≤ k_medium_max < 复测 < k_hard_min ≤ 硬
   * 深度几乎不变（误差在 depth_tol 以内）时不再相除，记为 k_max（界面显示“≥ 15”），仍判硬
   * 深度明显反向、扣除 c0 后明显为负、数据不是有效数字：测量无效，不判软硬，提示重按
 
@@ -20,6 +23,11 @@ from enum import Enum, IntEnum
 
 from .planner import Cell
 
+MATERIAL_MODEL, OLD_MODEL = 'three_class_v1', 'two_class_v1'
+
+
+BOUNDS = ('k_soft_max', 'k_medium_min', 'k_medium_max', 'k_hard_min')
+
 
 @dataclass
 class PressParams:
@@ -28,7 +36,9 @@ class PressParams:
     target_force: float = 5.0    # 目标力
     max_depth: float = 8.0       # 最大测量深度
     k_soft_max: float = 1.0      # 刚度 <= 它：软
-    k_hard_min: float = 3.0      # 刚度 >= 它：硬；两者之间不确定
+    k_medium_min: float = 1.2    # 中等的范围；两个都为 0 表示旧的软硬二分类，只用于重放旧记录
+    k_medium_max: float = 2.5
+    k_hard_min: float = 3.0      # 刚度 >= 它：硬；落在各类之间的空隙里：不确定
     min_depth_for_fit: float = 0.5   # 加载段深度变化小于它时不拟合（极硬，分辨率不够）
     min_samples: int = 10
     min_r2: float = 0.90
@@ -43,6 +53,8 @@ class PressParams:
             raise ValueError('需要 0 < release_force < contact_force < target_force')
         if not 0 < self.k_soft_max < self.k_hard_min:
             raise ValueError('需要 0 < k_soft_max < k_hard_min')
+        if not self.two_class and not self.k_soft_max < self.k_medium_min <= self.k_medium_max < self.k_hard_min:
+            raise ValueError('需要 k_soft_max < k_medium_min <= k_medium_max < k_hard_min')
         if self.c0 < 0 or self.k_max < self.k_hard_min:
             raise ValueError('需要 c0 >= 0，k_max >= k_hard_min')
         if self.depth_tol <= 0:
@@ -51,11 +63,22 @@ class PressParams:
             raise ValueError('max_depth 必须 > 0，min_samples 必须 >= 3')
         return self
 
+    @property
+    def two_class(self):
+        return self.k_medium_min == self.k_medium_max == 0
+
+    @property
+    def material_model(self):
+        return OLD_MODEL if self.two_class else MATERIAL_MODEL
+
     @classmethod
     def from_dict(cls, values):
         unknown = set(values) - set(cls.__dataclass_fields__)
         if unknown:
             raise ValueError(f'未知的按压参数：{sorted(unknown)}')
+        lost = [k for k in BOUNDS if k not in values]
+        if 0 < len(lost) < len(BOUNDS):     # 只写一部分会和另一部分默认值混用
+            raise ValueError(f'类别边界要四个一起写，缺少 {"、".join(lost)}（旧的二分类配置请重新标定）')
         return cls(**values).validate()
 
     def to_dict(self):
@@ -117,7 +140,7 @@ class Quality(Enum):
 
 @dataclass
 class PressResult:
-    verdict: Cell                 # HARD / SOFT / UNKNOWN（低质量或临界，需要复按）
+    verdict: Cell                 # HARD / MEDIUM / SOFT / UNKNOWN（低质量或临界，需要复按）
     reason: str
     stiffness: float = None       # 拟合刚度；不能可靠拟合时为 None，不填虚假数值
     effective_stiffness: float = None  # 加载终点的 力 / 深度，只用于分类
@@ -159,6 +182,24 @@ def classify(k, params):
         return Cell.HARD
     if k <= params.k_soft_max:
         return Cell.SOFT
+    if not params.two_class and params.k_medium_min <= k <= params.k_medium_max:
+        return Cell.MEDIUM
+    return Cell.UNKNOWN
+
+
+REASONS = {Cell.HARD: '硬', Cell.MEDIUM: '中', Cell.SOFT: '软', Cell.UNKNOWN: '临界：刚度在两类之间，或各级不一致'}
+
+
+def classify_steps(k, steps, params):
+    """正常压到最后的按压属于哪一类。k：最后两个保持级的刚度；steps：每一段的刚度。
+
+    每一段都要支持这个结论：后面变硬说明下面可能有硬块，前面变软说明表面盖着别的东西。
+    """
+    if max(steps) <= params.k_soft_max:
+        return Cell.SOFT
+    if len(steps) >= 2 and classify(k, params) is Cell.MEDIUM and all(
+            params.k_soft_max < v < params.k_hard_min for v in steps):
+        return Cell.MEDIUM
     return Cell.UNKNOWN
 
 
@@ -194,7 +235,7 @@ def segment(a, b, params):
 
 
 def judge_levels(levels, stop, params, end=(0.0, 0.0), peak=0.0, bounces=0, slip=0.0, duration=0.0):
-    """由逐级加力的数据判断软硬。levels：((力, 深度), ...)；end：停止时的 (力, 深度)。"""
+    """由逐级加力的数据判断材料类别。levels：((力, 深度), ...)；end：停止时的 (力, 深度)。"""
     levels, stop = tuple(levels), Stop(stop)
     base = dict(end_force=end[0], end_depth=end[1], peak_force=peak, slip=slip, duration=duration,
                 bounces=bounces, levels=levels, stop=stop)
@@ -227,14 +268,12 @@ def judge_levels(levels, stop, params, end=(0.0, 0.0), peak=0.0, bounces=0, slip
     else:
         # 数值取最后两个保持级。深度停止点是运动中读到的，力里混有阻尼，只用来判断、不用来给数值
         k, capped, total = segments[-1] if len(levels) < 2 else segment(levels[-2], levels[-1], params)
-        # 判软要求每一段都软：后面变硬说明下面可能有硬块
-        verdict = Cell.SOFT if max(s[0] for s in segments) <= params.k_soft_max else Cell.UNKNOWN
+        verdict = classify_steps(k, [s[0] for s in segments], params)
     base.update(stiffness=k, effective_stiffness=k, capped=capped, compliance=total)
     if slip > params.max_slip:
         return PressResult(Cell.UNKNOWN, '低质量：按压时横向滑动过大', quality=Quality.INVALID, mistake=True,
                                **base)
-    reason = {Cell.HARD: '硬', Cell.SOFT: '软', Cell.UNKNOWN: '临界：刚度在软硬之间'}[verdict]
-    return PressResult(verdict, reason, **base)
+    return PressResult(verdict, REASONS[verdict], **base)
 
 
 class AssistTracker:
@@ -426,7 +465,7 @@ class PressDetector:
                                    **{**base, 'stiffness': None, 'capped': False})
             return PressResult(Cell.HARD, '硬（压入很浅，按刚度下限判断）', **base)
         verdict = classify(k_fit if k_fit is not None else k_eff, p)
-        reason = {Cell.HARD: '硬', Cell.SOFT: '软', Cell.UNKNOWN: '临界：刚度在软硬之间'}[verdict]
+        reason = REASONS[verdict]
         if k_fit is None:
             reason += '（未拟合刚度，按终点力和深度分类）'
         return PressResult(verdict, reason, **base)

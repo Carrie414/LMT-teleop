@@ -15,12 +15,14 @@ from matplotlib.patches import Polygon, Rectangle
 
 from .view import ROUTE_STYLE
 
+TRUTH = {'H': '#b9dfc4', 'M': '#f7cf9a', 'S': '#e79a92', '0': '#b9dfc4', '1': '#e79a92'}
 REFRESH = 0.2            # 最多每秒刷新 5 次 (s)
 MARKERS, LINES = ('o', 's', '^'), ('-', '--', ':')
 CJK_FONTS = ('Noto Sans CJK SC', 'Noto Sans CJK JP', 'Microsoft YaHei', 'WenQuanYi Micro Hei', 'WenQuanYi Zen Hei',
              'Droid Sans Fallback', 'SimHei')
 INFO = (('remaining_routes', 'Remaining Routes', '剩余候选路线'), ('eliminated_routes', 'Eliminated Routes', '已排除路线'),
-        ('confirmed_hard', 'Confirmed Hard', '已确认硬格'), ('confirmed_soft', 'Confirmed Soft', '已确认软格'),
+        ('confirmed_hard', 'Confirmed Hard', '已确认硬格（可通行）'),
+        ('confirmed_medium', 'Confirmed Medium', '已确认中等格（不可通行）'), ('confirmed_soft', 'Confirmed Soft', '已确认软格（不可通行）'),
         ('unknown', 'Unknown', '未知格'), ('pending', 'Pending', '待确认格'),
         ('contact_force', 'Contact Force (N)', '接触力'), ('indentation', 'Indentation (mm)', '压入深度'),
         ('stiffness', 'Stiffness (N/mm)', '表观刚度'), ('press_count', 'Press Count', '按压次数'),
@@ -168,11 +170,12 @@ class Dashboard:
     def _draw_truth(self, v, f):
         ax = self.upper
         self._grid_axes(ax, v['n'])
-        ax.set_title('真实地图：绿 = 硬，红 = 软', fontsize=11, loc='left')
+        ax.set_title('真实地图：绿 = 硬（可通行），橙 = 中，红 = 软', fontsize=11, loc='left')
         for r, row in enumerate(f['truth']):
-            for k, soft in enumerate(row):
-                ax.add_patch(Rectangle((k - 0.47, r - 0.47), 0.94, 0.94, facecolor='#e79a92' if soft == '1' else '#b9dfc4',
-                                       edgecolor='white'))
+            for k, material in enumerate(row):
+                ax.add_patch(Rectangle((k - 0.47, r - 0.47), 0.94, 0.94, facecolor=TRUTH[material], edgecolor='white'))
+                ax.text(k + 0.40, r - 0.36, material if material in 'HMS' else '', fontsize=8, color='#17324d', ha='right',
+                        va='center')
         path = f['optimal_path']
         ax.plot([c[1] - 0.12 for c in path], [c[0] - 0.12 for c in path], '--', color='#17324d', lw=2.5, marker='.',
                 label='真实最短路线')
@@ -192,8 +195,8 @@ class Dashboard:
     def _draw_info(self, info):
         ax = self._panel()
         for n, (key, english, chinese) in enumerate(INFO):
-            col, row = divmod(n, 7)
-            x, y = col * 0.5, 0.05 + row * 0.128
+            col, row = divmod(n, 8)
+            x, y = col * 0.5, 0.04 + row * 0.114
             ax.text(x, y, f'{english}\n{chinese}', fontsize=8.5, color='#536577', va='center')
             value = info[key]
             if key == 'elapsed':

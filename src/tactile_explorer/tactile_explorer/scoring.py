@@ -36,8 +36,8 @@ def optimal_reference(board, times=Times()):
     if length < 0:
         raise ValueError(f'{board.name} 没有可走的路线')
     routes, member, _ = all_routes(board.start, board.goal)
-    soft = [r * N + c for r in range(N) for c in range(N) if board.is_soft((r, c))]
-    fits = (member.sum(1) == length + 1) & ~member[:, soft].any(1)
+    blocked = [r * N + c for r in range(N) for c in range(N) if board.is_blocked((r, c))]
+    fits = (member.sum(1) == length + 1) & ~member[:, blocked].any(1)
     seconds, path = min((simulate_route(routes[i], times), routes[i]) for i in fits.nonzero()[0])
     return Reference(path, length, length, seconds)
 

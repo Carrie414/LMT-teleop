@@ -5,6 +5,7 @@
 #include <thread>
 
 #include "teleop_common/board_sim.hpp"
+#include "teleop_common/bounded_noise.hpp"
 #include "teleop_common/config.hpp"
 #include "teleop_common/log_rows.hpp"
 #include "teleop_common/net_stats.hpp"
@@ -141,10 +142,47 @@ static void testBoard() {
   CHECK(b.force(Vec3(0.58, 0.04, 0.41), Vec3()).norm() == 0);   // 悬空
   CHECK(b.force(Vec3(0.70, 0.04, 0.30), Vec3()).norm() == 0);   // 板外
   CHECK(!BoardSim(Config()).enabled());
+  // 三种材料；离开时不产生吸力；快速抬起时阻尼也不会把力变成负的
+  Config m;
+  m.set("board_map", "HMSHH/HHHHH/HHHHH/HHHHH/HHHHH");
+  m.set("board_origin", "0.5 0 0.4");
+  const Vec3 medium(0.58, 0.04, 0.398), soft(0.58, 0.0, 0.398), hard(0.58, 0.08, 0.398);
+  BoardSim three(m);
+  CHECK(std::fabs(three.force(hard, Vec3()).z - 16) < 1e-9 && std::fabs(three.force(medium, Vec3()).z - 4) < 1e-9 &&
+        std::fabs(three.force(soft, Vec3()).z - 0.8) < 1e-9);
+  CHECK(three.force(soft, Vec3(0, 0, 1)).z == 0);
+  // 逐格数值（N/m、N·s/m）优先于材料默认值，行列与地图一致
+  std::string ks, ds;
+  for (int i = 0; i < 25; ++i) ks += std::to_string(1000 + i) + ",", ds += std::to_string(i) + ",";
+  m.set("board_k_cells", ks);
+  m.set("board_d_cells", ds);
+  BoardSim cells(m);
+  CHECK(std::fabs(cells.force(medium, Vec3()).z - 1001 * 0.002) < 1e-9);
+  CHECK(std::fabs(cells.force(soft, Vec3(0, 0, -0.01)).z - (1002 * 0.002 + 2 * 0.01)) < 1e-9);
+  CHECK(std::fabs(cells.force(Vec3(0.42, -0.08, 0.398), Vec3()).z - 1024 * 0.002) < 1e-9);
+  m.set("board_k_cells", "1,2,3");
+  bool short_list = false;
+  try { BoardSim bad(m); } catch (const std::exception&) { short_list = true; }
+  CHECK(short_list);
   c.set("board_map", "0100/00000/00000/00000/00001");
   bool thrown = false;
   try { BoardSim bad(c); } catch (const std::exception&) { thrown = true; }
   CHECK(thrown);
+}
+
+// 有界、可复现、均值约为 0，标准差为 0 时不改变读数
+static void testNoise() {
+  BoundedNoise a(7, 2.0), b(7, 2.0), c(8, 2.0);
+  double sum = 0, top = 0;
+  bool same = true, other = false;
+  for (int i = 0; i < 20000; ++i) {
+    const double v = a(0.1), w = b(0.1);
+    same = same && v == w;
+    other = other || v != c(0.1);
+    sum += v;
+    top = std::max(top, std::fabs(v));
+  }
+  CHECK(same && other && top <= 0.2 + 1e-12 && top > 0.19 && std::fabs(sum / 20000) < 0.005 && a(0.0) == 0);
 }
 
 static void testPlatform() {
@@ -190,6 +228,7 @@ int main() {
   testSinglePort();
   testPlatform();
   testBoard();
+  testNoise();
   testMat();
   testConfig();
   if (failures) {

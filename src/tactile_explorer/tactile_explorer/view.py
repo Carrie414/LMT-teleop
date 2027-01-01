@@ -9,21 +9,22 @@ from .press import AssistState, Phase, Quality
 from .session import Outcome, fmt
 
 GREY = (0.93, 0.93, 0.94)
-# 软 -> 硬：深红、橙、黄、浅绿、深绿。位置由标定阈值决定，中间按刚度的对数连续过渡
-RAMP = ((0.55, 0.05, 0.08), (0.95, 0.52, 0.15), (0.98, 0.88, 0.25), (0.55, 0.82, 0.42), (0.03, 0.40, 0.18))
+# 软红、中橙、硬绿：深红、红、橙、浅绿、深绿。位置由标定边界决定，中间按刚度的对数连续过渡
+RAMP = ((0.55, 0.05, 0.08), (0.90, 0.30, 0.25), (0.97, 0.62, 0.13), (0.55, 0.82, 0.42), (0.03, 0.40, 0.18))
+STATE_COLOR = {Cell.HARD: RAMP[3], Cell.MEDIUM: RAMP[2], Cell.SOFT: RAMP[1], Cell.PENDING: (0.98, 0.88, 0.45)}
 # 推荐路线：颜色、标记形状。01 蓝色圆点，02 紫色方块，03 橙色三角
 ROUTE_STYLE = ((0.05, 0.35, 0.90), (0.55, 0.25, 0.75), (0.85, 0.42, 0.05))
 QUALITY_TEXT = {Quality.OK: 'OK 有效', Quality.UNCERTAIN: 'UNCERTAIN 不确定', Quality.INVALID: 'INVALID 无效',
                 Quality.FAULT: 'FAULT 设备故障'}
-FAILURE = {Outcome.NO_PATH: '没有可走的路线', Outcome.STUCK: '陷车：小车开上了误判的软格',
-           Outcome.FALSE_PASS: '误通行：走过的格子复测后确认是软格', Outcome.CUT_OFF: '退路断开：走过的格子不能确认',
+FAILURE = {Outcome.NO_PATH: '没有可走的路线', Outcome.STUCK: '陷车：小车开上了误判的格子',
+           Outcome.FALSE_PASS: '误通行：走过的格子复测后确认不能通行', Outcome.CUT_OFF: '退路断开：走过的格子不能确认',
            Outcome.TIMEOUT: '超过时间上限', Outcome.FAULT: '机械臂碰撞保护或急停'}
 
 
 def heat_color(k, params):
-    """刚度 (N/mm) -> 颜色。软上限为橙色，硬下限为浅绿，两者的几何中点为黄色。"""
-    stops = (params.k_soft_max / 5, params.k_soft_max, math.sqrt(params.k_soft_max * params.k_hard_min),
-             params.k_hard_min, params.k_max)
+    """刚度 (N/mm) -> 颜色。软上限为红色，中等范围的几何中点为橙色，硬下限为浅绿。"""
+    lo, hi = (params.k_soft_max, params.k_hard_min) if params.two_class else (params.k_medium_min, params.k_medium_max)
+    stops = params.k_soft_max / 5, params.k_soft_max, math.sqrt(lo * hi), params.k_hard_min, params.k_max
     if k <= stops[0]:
         return RAMP[0]
     for lo, hi, a, b in zip(stops, stops[1:], RAMP, RAMP[1:]):
@@ -40,7 +41,7 @@ def cell_view(session, cell, readings):
         color = heat_color(reading.stiffness, session.detector.params)
         text = f'>={reading.stiffness:.0f}' if reading.capped else f'{reading.stiffness:.2f}'
     else:
-        color = {Cell.HARD: RAMP[3], Cell.SOFT: RAMP[1], Cell.PENDING: RAMP[2]}.get(state, GREY)
+        color = STATE_COLOR.get(state, GREY)
         text = '--'
     return dict(cell=cell, name=fmt(cell), state=state.name, color=color, text=text, count=session.attempts(cell),
                 pending=state is Cell.PENDING, recommended=cell == session.target)
@@ -112,7 +113,8 @@ def snapshot(session, now, press=None, force=None, depth=None, curve=None, silen
     loading = press is not None and press.state is AssistState.LOAD
     info = {
         **s.routes.to_dict(),
-        'confirmed_hard': states.count(Cell.HARD), 'confirmed_soft': states.count(Cell.SOFT),
+        'confirmed_hard': states.count(Cell.HARD), 'confirmed_medium': states.count(Cell.MEDIUM),
+        'confirmed_soft': states.count(Cell.SOFT),
         'unknown': states.count(Cell.UNKNOWN), 'pending': states.count(Cell.PENDING),
         'contact_force': _round(force), 'indentation': _round(depth),
         'stiffness': last.stiffness_text() if last and last.stiffness is not None else '--',
@@ -139,12 +141,12 @@ def final_view(session, r):
     elif not done:
         reason = FAILURE[session.outcome]
     elif 'correct' in r:
-        reason = '核验未通过：小车走过真实的软格'
+        reason = '核验未通过：小车走过实际不能通行的格子'
     else:
         reason = '没有对应的真值地图，只保存数据，不评分'
     keys = ('score', 'optimal_time', 'actual_time', 'extra_time', 'optimal_path_length', 'car_steps', 'optimal_presses',
             'actual_presses', 'invalid_presses', 'lost_presses', 'optimal_path', 'path')
-    return dict({k: r[k] for k in keys}, truth=r.get('truth'), reason=reason, reached=done)
+    return dict({k: r[k] for k in keys}, truth=r.get('truth_materials') or r.get('truth'), reason=reason, reached=done)
 
 
 def _round(v):
