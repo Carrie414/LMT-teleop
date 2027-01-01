@@ -12,8 +12,9 @@
 //
 // 独立保护层（不依赖逐级加力）：工作空间盒、目标限速、目标领先距离、force_stop、控制柜碰撞检测。
 //
-// 停止：急停按钮、Ctrl+C、外力超过 force_stop、libfranka 报错（包括碰撞保护）。停止后程序退出，不会自动恢复；
-//       退出前通知探索程序终止本局（robot_stop.hpp）。
+// 停止：急停按钮、Ctrl+C、外力超过 force_stop、外力或位置不是有效数字、libfranka 报错（包括碰撞保护）。
+//       停止后程序退出，不会自动恢复；退出前通知探索程序终止本局（robot_stop.hpp）。
+//       退出码：0 正常，2 参数无效，3 拒绝启动（位置或外力零偏），4 数据异常或 libfranka 报错，5 超力。
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -30,6 +31,8 @@
 #include <franka/robot.h>
 
 #include "press_config.hpp"
+#include "command.hpp"
+#include "force_guard.hpp"
 #include "safety.hpp"
 #include "teleop_common/async_logger.hpp"
 #include "teleop_common/config.hpp"
@@ -46,16 +49,6 @@ using Vector7d = Eigen::Matrix<double, 7, 1>;
 
 static std::atomic<bool> g_run{true};
 static void onSignal(int) { g_run = false; }
-
-struct Command {
-  std::mutex mtx;
-  bool have_target = false;
-  Eigen::Vector3d target = Eigen::Vector3d::Zero();
-  bool clutch = false, fault = false;  // 离合接合；主端因自身故障松开
-  uint32_t seq = 0;
-  uint64_t t_send_ns = 0, rx_mono_ns = 0;
-  SeqTracker tracker;
-};
 
 struct Snapshot {
   std::mutex mtx;
@@ -76,16 +69,9 @@ static Eigen::Vector3d vec3(const Config& c, const char* key, const Eigen::Vecto
 }
 
 // 环境作用在末端上的力（基座系）。现在来自关节力矩传感器加模型估算；以后换成外置力传感器时，
-// 只替换这个函数：返回基座系、已去零偏、方向为“环境作用在末端上”的力，以及这一周期的读数是否有效。
-struct ForceReading {
-  Eigen::Vector3d f;
-  bool valid;
-};
-
-static ForceReading readForce(const franka::RobotState& s, const Eigen::Vector3d& bias, double sign, bool sign_known) {
+static ForceSample readForce(const franka::RobotState& s, const Eigen::Vector3d& bias, double sign, double limit) {
   const Eigen::Vector3d raw(s.O_F_ext_hat_K[0], s.O_F_ext_hat_K[1], s.O_F_ext_hat_K[2]);
-  const Eigen::Vector3d f = sign * (raw - bias);
-  return {f, sign_known && f.allFinite()};
+  return checkForce(raw, bias, sign, limit);
 }
 
 int main(int argc, char** argv) {
@@ -120,6 +106,7 @@ int main(int argc, char** argv) {
   else if (!(Kr >= 0 && Kr <= 50 && Dr >= 0 && Dr <= 10 && Kn >= 0 && Kn <= 20)) err = "旋转 / 零空间增益超出范围";
   else if (!(limits.max_speed > 0 && limits.max_speed <= 0.3)) err = "max_speed 应在 (0, 0.3] m/s";
   else if (!(limits.max_lead > 0 && K * limits.max_lead <= 30)) err = "stiffness × max_lead 不能超过 30 N";
+  else if (!(std::isfinite(watchdog_s) && watchdog_s > 0)) err = "watchdog_ms 必须是有限正数";
   else if (!(force_stop > 0 && force_stop <= 60)) err = "force_stop 应在 (0, 60] N";
   else if (!(tau_col > 0 && tau_col <= 60 && f_col > 0 && f_col <= 60)) err = "碰撞阈值应在 (0, 60]";
   else if ((limits.box_min.array() >= limits.box_max.array()).any()) err = "工作空间盒无效";
@@ -150,10 +137,14 @@ int main(int argc, char** argv) {
                                       cfg.getString("assist_confirmed_by", "")).c_str()
                                    : "关闭（assist = false），只能普通遥操作");
 
-  Command cmd;
+  CommandState cmd;
+  std::mutex cmd_mutex;
   Snapshot snap;
   AsyncCsvLogger<WrenchLogRow> wrench_log;
   std::thread rx_thread, tx_thread;
+  StopLatch stop;              // 第一个停止原因；收尾时 libfranka 再抛异常也不会丢
+  double stop_force = 0;
+  bool control_started = false;
   int code = 0;
   try {
     franka::Robot robot(robot_ip);
@@ -168,16 +159,21 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
     std::cin.get();
     if (!g_run || !std::cin) return 0;
-    Eigen::Vector3d bias = Eigen::Vector3d::Zero();
-    int samples = 0;
+    constexpr int kBiasSamples = 500;
+    ForceBias bias_est(kBiasSamples);
     franka::RobotState init;
     robot.read([&](const franka::RobotState& s) {
-      bias += Eigen::Vector3d(s.O_F_ext_hat_K[0], s.O_F_ext_hat_K[1], s.O_F_ext_hat_K[2]);
       init = s;
-      return ++samples < 500 && g_run;
+      return bias_est.add({s.O_F_ext_hat_K[0], s.O_F_ext_hat_K[1], s.O_F_ext_hat_K[2]}) && g_run;
     });
     if (!g_run) return 0;
-    bias /= samples;
+    Eigen::Vector3d bias = Eigen::Vector3d::Zero();
+    const BiasError bias_error = bias_est.finish(bias);
+    if (bias_error != BiasError::None) {
+      std::fprintf(stderr, "[panda] 外力零偏无效：%s（有效样本 %d / %d），拒绝启动\n", biasErrorText(bias_error),
+                   bias_est.samples(), kBiasSamples);
+      return 3;
+    }
 
     const Eigen::Affine3d T0(Eigen::Matrix4d::Map(init.O_T_EE.data()));
     TargetFilter filter(limits, T0.translation());
@@ -216,20 +212,8 @@ int main(int argc, char** argv) {
         CommandPacket cp;
         if (n <= 0 || !parsePacket(buf, static_cast<size_t>(n), PacketType::Command, cp)) continue;
         if (link.lastSender() != leader_ip) continue;  // 只接受指定的 Leader
-        std::lock_guard<std::mutex> lk(cmd.mtx);
-        if (!cmd.tracker.accept(cp.h.seq, monoNs())) continue;
-        cmd.seq = cp.h.seq;
-        cmd.t_send_ns = cp.h.t_send_ns;
-        cmd.rx_mono_ns = monoNs();
-        cmd.clutch = cp.clutch != 0;
-        cmd.fault = (cp.flags & kCmdFlagFault) != 0;
-        if (!(cp.flags & kCmdFlagNoTarget)) {
-          const Eigen::Vector3d t(cp.p_target[0], cp.p_target[1], cp.p_target[2]);
-          if (t.allFinite()) {
-            cmd.target = t;
-            cmd.have_target = true;
-          }
-        }
+        std::lock_guard<std::mutex> lk(cmd_mutex);
+        cmd.receive(cp, monoNs());
       }
     });
 
@@ -243,13 +227,13 @@ int main(int argc, char** argv) {
         bool valid;
         {
           std::lock_guard<std::mutex> lk(snap.mtx);
-          // 控制回调停了就不再发状态：Leader 的看门狗会清零力
-          valid = snap.valid && ageSec(monoNs(), snap.t_mono_ns) < 0.02;
+          // 控制回调停了或已判定停止就不再发状态：Leader 的看门狗会清零力，监视端只等终止通知
+          valid = !stop.stopped() && snap.valid && ageSec(monoNs(), snap.t_mono_ns) < 0.02;
           std::copy(snap.p, snap.p + 3, sp.p_actual);
           std::copy(snap.q, snap.q + 4, sp.q_actual);
           std::copy(snap.v, snap.v + 3, sp.v_actual);
           std::copy(snap.f, snap.f + 3, sp.f_ext);
-          std::copy(snap.joints, snap.joints + 7, mp.joints);
+          fillMonitorJoints(mp, snap.joints, snap.valid);
           fillPress(mp, snap.press);
           sp.status = snap.status;
           row.t_mono_ns = snap.t_mono_ns;
@@ -258,8 +242,8 @@ int main(int argc, char** argv) {
         uint32_t eseq;
         uint64_t et, erx;
         {
-          std::lock_guard<std::mutex> lk(cmd.mtx);
-          eseq = cmd.seq;
+          std::lock_guard<std::mutex> lk(cmd_mutex);
+          eseq = cmd.tracker.latest();
           et = cmd.t_send_ns;
           erx = cmd.rx_mono_ns;
         }
@@ -286,7 +270,6 @@ int main(int argc, char** argv) {
             std::copy(sp.q_actual, sp.q_actual + 4, mp.q_actual);
             std::copy(sp.v_actual, sp.v_actual + 3, mp.v_actual);
             std::copy(sp.f_ext, sp.f_ext + 3, mp.f_ext);
-            mp.joints_valid = 1;
             mp.status = sp.status;
             monitor->send(&mp, sizeof(mp));
           }
@@ -299,27 +282,24 @@ int main(int argc, char** argv) {
     const Eigen::Quaterniond quat_d = Eigen::Quaterniond(T0.rotation()).normalized();  // 姿态保持启动时的值
     const Vector7d q_null = Vector7d::Map(init.q.data());
     Vector7d tau_prev = Vector7d::Map(init.tau_J_d.data());
-    Eigen::Vector3d goal = T0.translation();
-    bool have_goal = false, clutch = false, leader_fault = false;
     PressAssist assist(press_params, toVec3(T0.translation()));
-    uint64_t cmd_rx = 0;
-    double stop_force = 0;
-    bool bad_data = false;
+    CommandTarget goal;
+    goal.position = T0.translation();
+    // 第一个周期就停止时，终止通知也要有可用的位置（snap.valid 仍为 false，不会当成状态发出）
+    Eigen::Vector3d::Map(snap.p) = T0.translation();
+    if (quat_d.coeffs().allFinite()) Eigen::Vector4d::Map(snap.q) = quat_d.coeffs();
 
     robot.control([&](const franka::RobotState& s, franka::Duration period) -> franka::Torques {
+      control_started = true;
       const double dt = std::min(period.toSec() > 0 ? period.toSec() : 1e-3, 0.005);
       const uint64_t now = monoNs();
       {
-        std::unique_lock<std::mutex> lk(cmd.mtx, std::try_to_lock);
+        std::unique_lock<std::mutex> lk(cmd_mutex, std::try_to_lock);
         if (lk.owns_lock()) {
           goal = cmd.target;
-          have_goal = cmd.have_target;
-          cmd_rx = cmd.rx_mono_ns;
-          clutch = cmd.clutch;
-          leader_fault = cmd.fault;
         }
       }
-      const bool lost = !have_goal || ageSec(now, cmd_rx) > watchdog_s;
+      const bool lost = goal.lost(now, watchdog_s);
 
       const Eigen::Affine3d T(Eigen::Matrix4d::Map(s.O_T_EE.data()));
       const Eigen::Vector3d p = T.translation();
@@ -329,13 +309,15 @@ int main(int argc, char** argv) {
       const Eigen::Map<const Eigen::Matrix<double, 6, 7>> J(jac.data());
       const Vector7d dq = Vector7d::Map(s.dq.data()), q = Vector7d::Map(s.q.data());
       const Eigen::Matrix<double, 6, 1> xdot = J * dq;
-      const ForceReading force = readForce(s, bias, sign, sign_known);
-      const Eigen::Vector3d f = force.f;
-
-      // 逐级加力在本地完成：断联时它自己卸载、抬起，所以这时仍要跟随它的输出；关闭时断联就停在原地。
-      // 它的输出还要经过工作空间盒、限速和领先距离限制
-      const Vec3 want = assist.update(dt, toVec3(goal), clutch, !lost, force.valid, toVec3(p), f.z(), leader_fault);
-      const Eigen::Vector3d p_d = filter.step({want.x, want.y, want.z}, p, dt, !assist.enabled() && lost);
+      const ForceSample ext = readForce(s, bias, sign, force_stop);
+      const Eigen::Vector3d p_d = stepPandaTarget(assist, filter, stop, goal, lost, p, ext, sign_known, dt);
+      if (stop.stopped()) {
+        if (ext.reason == StopReason::Overload) stop_force = ext.norm;
+        // 沿用异常帧的科氏补偿和力矩变化率限制，跳过正常跟随与状态发布。
+        std::array<double, 7> last{};
+        Vector7d::Map(last.data()) = limitRate<7>(Vector7d::Map(cor.data()), tau_prev, 1.0);
+        return franka::MotionFinished(franka::Torques(last));
+      }
       Eigen::Matrix<double, 6, 1> wrench;
       wrench.head<3>() = K * (p_d - p) - D * xdot.head<3>();
       if (quat_d.coeffs().dot(quat.coeffs()) < 0) quat.coeffs() = -quat.coeffs();
@@ -347,24 +329,25 @@ int main(int argc, char** argv) {
       Vector7d tau = J.transpose() * wrench + null - J.transpose() * (Jt_pinv * null) +
                      Vector7d::Map(cor.data());
 
-      const bool bad = !tau.allFinite() || !p.allFinite();
-      const bool overload = f.norm() > force_stop;
-      if (bad) tau = Vector7d::Map(cor.data());
+      const bool bad = !tau.allFinite();
+      if (bad) {
+        stop.trip(StopReason::BadMotion);
+        tau = Vector7d::Map(cor.data());
+      }
       tau = limitRate<7>(tau, tau_prev, 1.0);  // 每周期最多变化 1 N·m
       tau_prev = tau;
 
-      {
+      if (!bad) {  // 异常数据不进快照，保留最后一次有效的值
         std::unique_lock<std::mutex> lk(snap.mtx, std::try_to_lock);
         if (lk.owns_lock()) {
           Eigen::Vector3d::Map(snap.p) = p;
           Eigen::Vector4d::Map(snap.q) = quat.coeffs();
           Eigen::Vector3d::Map(snap.v) = xdot.head<3>();
-          Eigen::Vector3d::Map(snap.f) = f;
+          Eigen::Vector3d::Map(snap.f) = ext.force;
           std::copy(s.q.begin(), s.q.end(), snap.joints);
           std::copy(s.O_F_ext_hat_K.begin(), s.O_F_ext_hat_K.end(), snap.raw);
           snap.press = assist.report();
-          snap.status = kStatusOk | (lost ? uint32_t(kStatusWatchdog) : 0u) | (filter.clipped() ? uint32_t(kStatusTargetClipped) : 0u) |
-                        (force.valid ? uint32_t(kStatusForceValid) : 0u);
+          snap.status = followerStatus(lost, filter.clipped(), sign_known, stop.reason());
           snap.t_mono_ns = now;
           snap.valid = true;
         }
@@ -372,20 +355,9 @@ int main(int argc, char** argv) {
       std::array<double, 7> out{};
       Vector7d::Map(out.data()) = tau;
       franka::Torques torques(out);
-      if (!g_run || overload || bad) {
-        if (overload) stop_force = f.norm();
-        bad_data = bad;
-        return franka::MotionFinished(torques);
-      }
+      if (!g_run || stop.stopped()) return franka::MotionFinished(torques);
       return torques;
     });
-    if (stop_force > 0) {
-      std::fprintf(stderr, "[panda] 外力 %.1f N 超过 force_stop，已停止\n", stop_force);
-      code = 5;
-    } else if (bad_data) {
-      std::fprintf(stderr, "[panda] 力矩或位置不是有效数字，已停止\n");
-      code = 4;
-    }
     std::printf("[panda] 控制结束\n");
   } catch (const franka::Exception& e) {
     std::fprintf(stderr, "[panda] libfranka 错误：%s\n[panda] 查明原因、在 Desk 里解除错误后再重新启动\n", e.what());
@@ -395,12 +367,20 @@ int main(int argc, char** argv) {
     code = 4;
   }
   wrench_log.close();
-  if (code != 0 && snap.valid) {  // 控制已经开始过才通知；此时收发线程都已结束
+  if (stop.stopped()) {
+    code = stopExitCode(stop.reason());
+    if (stop.reason() == StopReason::Overload)
+      std::fprintf(stderr, "[panda] 外力 %.1f N 超过 force_stop，已停止\n", stop_force);
+    else if (stop.reason() == StopReason::BadForce)
+      std::fprintf(stderr, "[panda] 外力数据不是有效数字（原始值、补偿后或模长），已停止\n");
+    else
+      std::fprintf(stderr, "[panda] 力矩或位置不是有效数字，已停止\n");
+  }
+  if (code != 0 && control_started) {  // 控制已经开始过才通知；此时收发线程都已结束
     MonitorPacket mp{};
     std::copy(snap.p, snap.p + 3, mp.p_actual);
     std::copy(snap.q, snap.q + 4, mp.q_actual);
-    std::copy(snap.joints, snap.joints + 7, mp.joints);
-    mp.joints_valid = 1;
+    fillMonitorJoints(mp, snap.joints, snap.valid);
     fillPress(mp, snap.press);
     try {
       sendRobotStop(monitor_ip, static_cast<uint16_t>(cfg.getInt("monitor_port", 50003)), mp);
