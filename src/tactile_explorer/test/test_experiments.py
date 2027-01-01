@@ -394,6 +394,25 @@ def test_labeled_table_must_be_complete(tmp_path):
         read_labeled(path)
 
 
+@pytest.mark.parametrize('name,row,column,value', [
+    ('presses.csv', 0, 'compliance', 'nan'), ('presses.csv', 0, 'compliance', 'inf'), ('presses.csv', 0, 'compliance', '0.9'),
+    ('presses.csv', 4, 'stiffness', 'nan'), ('presses.csv', 4, 'end_force', 'nan'), ('levels.csv', 0, 'force', 'nan'),
+    ('levels.csv', 9, 'depth', 'inf'), ('presses.csv', 2, 'stop', 'XX')])
+def test_bad_numbers_never_give_a_config(tmp_path, capsys, name, row, column, value):
+    """标定数据里的无效数字、与逐级数据对不上的柔度：指出是哪一行，不输出配置。"""
+    path, out = labeled(tmp_path, 'c', rows_for(FIT)), tmp_path / 'press.yaml'
+    edit_csv(path.parent, name, lambda r: r[row].update({column: value}))
+    assert experiment.main(['calibrate', str(path), '--out', str(out)]) == 1
+    assert '行' in capsys.readouterr().err and not out.exists()
+
+
+def test_an_invalid_press_may_contain_nan(tmp_path):
+    """因数据异常作废的按压，本来就可能带 nan：留在分母里，不报错。"""
+    bad = judge_levels([(1, 0)], Stop.BAD_DATA, PressParams(), (float('nan'), float('nan')))
+    report, _ = report_for(tmp_path, [('hard', bad), ('hard', result_for(8.0))])
+    assert report.matrix['hard'] == {'无效': 1, '硬': 1}
+
+
 # ================ E10 整局汇总 ================
 def wrong_board_game(root, name):
     """8 格都读成硬，其中 D1、E1 实际是软格：能到终点，但核验不通过。"""
@@ -461,8 +480,11 @@ def test_mixed_folder_is_counted_run_by_run(tmp_path, capsys):
 
 
 def test_scores_of_another_version_are_left_out(tmp_path, capsys):
-    g = good_game(tmp_path, 'P01')
-    edit_json(g.rec.dir, 'result.json', scoring_version='old')
+    g = good_game(tmp_path, 'P01')                     # 旧格式：没有 run.json，result.json 里也没有 run_id
+    (g.rec.dir / 'run.json').unlink()
+    old = json.loads((g.rec.dir / 'result.json').read_text(encoding='utf-8'))
+    del old['run_id']
+    (g.rec.dir / 'result.json').write_text(json.dumps({**old, 'scoring_version': 'old'}), encoding='utf-8')
     assert '得分 无；另有 1 局的计分版本不同，未计入' in summary(capsys, tmp_path)[1]
 
 
@@ -472,6 +494,44 @@ def test_copied_folder_is_counted_once(tmp_path, capsys):
     shutil.copytree(g.rec.dir, tmp_path / 'b' / g.rec.run_id)
     code, text = summary(capsys, tmp_path)
     assert code == 1 and '出现 2 次，只算第一份' in text and '全部 1 局' in text
+
+
+BAD_RUN = {
+    '用时为空': lambda d: edit_json(d, 'result.json', actual_time=None),
+    '用时是 nan': lambda d: edit_json(d, 'result.json', actual_time=float('nan')),
+    '用时是文字': lambda d: edit_json(d, 'result.json', actual_time='x'),
+    '按压数为空': lambda d: edit_json(d, 'result.json', actual_presses=None),
+    '得分是文字': lambda d: edit_json(d, 'result.json', score='x'),
+    '误通行是数字': lambda d: edit_json(d, 'result.json', false_pass=3),
+    '用时被改小': lambda d: edit_json(d, 'result.json', actual_time=1.0),
+    '结论与误通行矛盾': lambda d: edit_json(d, 'result.json', false_pass=[[0, 1]]),
+    'run.json 损坏': lambda d: (d / 'run.json').write_bytes(b'\xff'),
+    'run.json 丢失': lambda d: (d / 'run.json').unlink(),
+    '按压表损坏': lambda d: (d / 'presses.csv').write_bytes(b'\xff\x00'),
+}
+
+
+@pytest.mark.parametrize('what', BAD_RUN)
+def test_a_run_that_fails_the_audit_is_not_averaged(tmp_path, capsys, what):
+    """一局坏数据：不能让整批汇总崩溃，也不能进入平均；仍留在分母里。"""
+    good = good_game(tmp_path, 'P01')
+    bad = good_game(tmp_path, 'P02')
+    BAD_RUN[what](bad.rec.dir)
+    roster = tmp_path / 'roster.csv'
+    roster.write_text('run_id,kind\nP01,formal\nP02,formal\n', encoding='utf-8')
+    code, text = summary(capsys, tmp_path, '--roster', roster)
+    assert code == 1 and '核验成功 1/2' in text and '日志检查未通过 1/2' in text, text
+    assert f'平均 {good.result["actual_time"]:.1f}，' in text and '（n = 1）' in text and '平均 nan' not in text
+    assert any(line.startswith('✗') and bad.rec.run_id in line for line in text.splitlines())
+
+
+def test_old_format_with_bad_numbers_is_left_out(tmp_path, capsys):
+    folder = tmp_path / 'old'
+    folder.mkdir()
+    (folder / 'result.json').write_text('{"outcome": "done", "correct": true, "duration_s": NaN, "total_presses": 8}',
+                                        encoding='utf-8')
+    code, text = summary(capsys, tmp_path)
+    assert code == 1 and '日志检查未通过 1/1' in text and '用时 无' in text
 
 
 def test_csv_header_order_is_unchanged(tmp_path):

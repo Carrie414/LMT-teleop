@@ -118,7 +118,7 @@ class Run:
             return h.read()
 
     def _load(self):
-        missing = [f for f in self.FILES if not (self.dir / f).is_file()]
+        missing = [f for f in dict.fromkeys(self.FILES) if not (self.dir / f).is_file()]
         if missing:
             self.bad(f'缺少文件：{"、".join(missing)}')
             return False

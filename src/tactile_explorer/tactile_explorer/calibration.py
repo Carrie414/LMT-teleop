@@ -25,6 +25,7 @@ STEEL = 'steel'
 FIT_MIN = {'steel': 3, 'hard': 3, 'soft': 3, 'soft_edge': 3}
 CHECK_MIN = {'hard': 2, 'soft': 2, 'soft_edge': 2}
 MIN_COMPLIANCE = -PressParams.depth_tol / 2   # 末段力差约 2 N；比它更负就不是读数误差 (mm/N)
+COMPLIANCE_TOL = 1e-3   # 日志小数位数造成的差异上限 (mm/N)
 VERDICTS = ('硬', '软', '不确定', '无效')
 NAMES = {'steel': '钢块', 'hard': '硬', 'soft': '软', 'soft_edge': '邻硬软'}
 
@@ -50,6 +51,22 @@ class Press:
     def number(self, key):
         text = self.row.get(key)
         return float(text) if text else 0.0
+
+    def check_numbers(self):
+        """有效测量里不能有 nan / inf；记录的柔度要与逐级数据一致。作废的按压可以带无效数字。"""
+        if self.row['stop'] not in Stop.__members__:
+            raise ValueError(f'第 {self.line} 行：不认识的停止原因 {self.row["stop"]!r}')
+        if not self.usable:
+            return
+        for k in ('compliance', 'stiffness', 'effective_stiffness', 'end_force', 'end_depth', 'peak_force', 'slip', 'duration'):
+            if not math.isfinite(self.number(k)):
+                raise ValueError(f'第 {self.line} 行：{k} 不是有效数字（{self.row[k]}）')
+        if not all(math.isfinite(v) for point in self.levels for v in point):
+            raise ValueError(f'第 {self.line} 行：逐级数据里有无效数字')
+        if self.staged and self.row.get('compliance'):
+            again = self.replay(PressParams()).compliance
+            if again is not None and abs(again - self.number('compliance')) > COMPLIANCE_TOL:
+                raise ValueError(f'第 {self.line} 行：柔度记为 {self.number("compliance")}，按逐级数据应为 {again:.5f}')
 
     def replay(self, params):
         """用给定配置按在线规则重新判定。"""
@@ -97,6 +114,7 @@ def read_labeled(path, levels_path=None):
             press = Press(key, line, label, row, tuple((a, b) for _, a, b in points))
             if press.staged and press.usable and not press.levels:
                 raise ValueError(f'{path} 第 {line} 行：{levels_path} 里没有这次按压的逐级数据')
+            press.check_numbers()
             out.append(press)
     return out
 

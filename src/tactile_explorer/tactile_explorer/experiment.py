@@ -5,10 +5,11 @@
   python3 -m tactile_explorer.experiment summary logs/explore --roster 名单.csv
 
 calibrate 和 blind 的逐级数据默认取自 CSV 同目录的 levels.csv，也可以用 --levels 指定。
-blind 不满足放行条件、summary 的名单有缺失时，退出码为 1。
+blind 不满足放行条件、summary 的名单有缺失、有重复的局或日志检查未通过时，退出码为 1。
 """
 import argparse
 import json
+import math
 import statistics
 import sys
 from pathlib import Path
@@ -17,20 +18,23 @@ import yaml
 
 from .calibration import (LABELS, NAMES, STEEL, VERDICTS, calibration_record, compute_thresholds, evaluate, fit_c0, read_labeled,
                           release_problems, stiffness_rows)
-from .check_run import find_runs
+from .check_run import Run, find_runs
 from .press import PressParams
 from .roster import match, read_roster
 from .scoring import SCORING_VERSION
 
 
 # ---------------- 汇总 ----------------
-STATUS = {'verified': '核验成功', 'rejected': '核验失败', 'unverified': '无法核验', 'failed': '未到达', 'missing': '没有结果'}
+STATUS = {'verified': '核验成功', 'rejected': '核验失败', 'unverified': '无法核验', 'failed': '未到达', 'missing': '没有结果',
+          'damaged': '日志检查未通过'}
 
 
 def status_of(r):
     """到达终点不等于成功：还要用真实布局核验走过的每一格。"""
     if r is None:
         return 'missing'
+    if r.get('_errors'):
+        return 'damaged'
     if r.get('outcome') != 'done':
         return 'failed'
     if 'correct' not in r:
@@ -39,15 +43,28 @@ def status_of(r):
 
 
 def summary(root):
-    """[(目录名, result.json 的内容；缺失或损坏时为 None)]。"""
+    """[(目录名, result.json 的内容；缺失或损坏时为 None)]。
+
+    每一局先用 check_run 复算，查出的问题放进 '_errors'：这样的局不进入任何平均。
+    2026-12-31 之前的旧记录没有 run.json 和 run_id，无法复算，只检查数值是否有效。
+    """
     out = []
     for folder in find_runs(root):
         try:
             r = json.loads((folder / 'result.json').read_text(encoding='utf-8'))
         except (OSError, ValueError):
             r = None
+        if isinstance(r, dict):
+            old = 'run_id' not in r and not (folder / 'run.json').is_file()
+            r = {**r, '_errors': _bad_numbers(r) if old else Run(folder).errors}
         out.append((folder.name, r if isinstance(r, dict) else None))
     return out
+
+
+def _bad_numbers(r):
+    need = {'用时': seconds(r), '按压次数': presses_of(r)} if r.get('outcome') == 'done' else {}
+    return [f'{k}不是有效数字：{v!r}' for k, v in need.items()
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)]
 
 
 def seconds(r):
@@ -95,6 +112,10 @@ def print_summary(rows, roster=None):
         if r is None:
             print(n, kind, '没有 result.json 或内容损坏')
             continue
+        if r['_errors']:
+            print(n, kind, STATUS['damaged'])
+            problems.append(f"{n} 日志检查未通过（{len(r['_errors'])} 个问题，不计入平均）：{r['_errors'][0]}")
+            continue
         print(n, kind, r.get('board', '-'), r.get('outcome'), STATUS[status_of(r)], presses_of(r), r.get('invalid_presses', '-'),
               r.get('bounces', '-'), r.get('car_steps', r.get('moves', '-')), len(r.get('false_pass') or []),
               _text(seconds(r)), _text(score_of(r)))
@@ -111,7 +132,8 @@ def print_summary(rows, roster=None):
     reached = sum(counts.get(k, 0) for k in ('verified', 'rejected', 'unverified'))
     print(f'到达终点 {reached}/{total}：' + '，'.join(f'{STATUS[k]} {counts.get(k, 0)}/{total}'
                                                 for k in ('verified', 'rejected', 'unverified')))
-    print(f"未到达 {counts.get('failed', 0)}/{total}，没有结果 {counts.get('missing', 0)}/{total}")
+    print(f"未到达 {counts.get('failed', 0)}/{total}，没有结果 {counts.get('missing', 0)}/{total}，"
+          f"{STATUS['damaged']} {counts.get('damaged', 0)}/{total}")
     good = [r for r in chosen if status_of(r) == 'verified']
     scores = [score_of(r) for r in good if score_of(r) is not None]
     print('以下只统计核验成功的局：')
