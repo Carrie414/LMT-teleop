@@ -3,6 +3,7 @@
   python3 -m tactile_explorer.experiment calibrate calib.csv --out press.yaml
   python3 -m tactile_explorer.experiment blind blind.csv --params press.yaml
   python3 -m tactile_explorer.experiment summary logs/explore --roster 名单.csv
+  python3 -m tactile_explorer.experiment materials logs/collect/mock_follower     # 实验 A：三类识别，续采各段自动合并
 
 calibrate 和 blind 的逐级数据默认取自 CSV 同目录的 levels.csv，也可以用 --levels 指定。
 blind 不满足放行条件、summary 的名单有缺失、有重复的局或日志检查未通过时，退出码为 1。
@@ -18,7 +19,8 @@ import yaml
 
 from .calibration import (LABELS, NAMES, STEEL, VERDICTS, calibration_record, compute_thresholds, evaluate, fit_c0, read_labeled,
                           read_sources, release_problems, source_problems, stiffness_rows)
-from .check_run import Run, find_runs
+from .check_collect import Part, chains, is_collect
+from .check_run import Run, find_dirs, find_runs
 from .press import PressParams
 from .roster import match, read_roster
 from .scoring import SCORING_VERSION
@@ -147,6 +149,55 @@ def print_summary(rows, roster=None):
     return problems
 
 
+# ---------------- 实验 A：材料识别 ----------------
+MATERIALS = {'H': 'hard', 'M': 'medium', 'S': 'soft'}
+
+
+def materials(root):
+    """按批次统计三类识别。分母是计划位，没有完成的计划位也算在内；按压总数和可用刚度数另列。返回问题数。"""
+    parts = [Part(f) for f in find_dirs(root) if is_collect(f)]
+    bad = [p for p in parts if p.errors]
+    for p in bad:
+        print(f'✗ {p.dir.name} 检查未通过，不统计：{p.errors[0]}')
+    batches, problems = chains([p for p in parts if p.ok and not p.errors])
+    for batch in batches:
+        truth = next((p.truth['materials'] for p in batch if p.truth and 'materials' in p.truth), None)
+        if truth is None:
+            problems.append(f'{batch[0].dir.name} 没有三材料真值（旧记录），不统计')
+            continue
+        filled = {}
+        for p in batch:
+            filled.update(p.filled)
+        tries = [q for p in batch for q in p.presses]
+        print(f'\n批次 {" → ".join(p.dir.name for p in batch)}，来源 {batch[0].config["backend"]}')
+        print(f'计划位 {len(batch[0].plan)}，完成 {len(filled)}；按压 {len(tries)} 次，'
+              f'其中无效 {sum(q["quality"] in ("invalid", "fault") for q in tries)}')
+        print('真值   计划位  ' + '  '.join(f'{v:>4}' for v in (*VERDICTS[:4], '未完成')) + '   召回    可用刚度  范围 (N/mm)      同格标准差中位数')
+        recalls, wrong_pass = [], 0
+        for code, label in MATERIALS.items():
+            slots = {i: cell for i, _, cell in batch[0].plan if truth[cell[0]][cell[1]] == code}
+            got = {i: filled[i] for i in slots if i in filled}
+            said = [q['reason'] if q['reason'] in VERDICTS[:3] else '不确定' for q in got.values()]
+            row = [said.count(v) for v in VERDICTS[:4]] + [len(slots) - len(got)]
+            ks, cells = [], {}
+            for i, q in got.items():
+                if q['stiffness'] is not None and q['capped'] != '1':
+                    ks.append(q['stiffness'])
+                    cells.setdefault(slots[i], []).append(q['stiffness'])
+            sds = [statistics.stdev(v) for v in cells.values() if len(v) > 1]
+            right = said.count(NAMES[label])
+            recalls.append(right / len(slots) if slots else None)
+            wrong_pass += said.count('硬') if code != 'H' else 0
+            print(f'{NAMES[label]}     {len(slots):>5}  ' + '  '.join(f'{v:>5}' for v in row) + f'   {right}/{len(slots)}'
+                  f'   {len(ks):>4}      ' + (f'{min(ks):.2f}–{max(ks):.2f}' if ks else '—')
+                  + '        ' + (f'{statistics.median(sds):.3f}' if sds else '—'))
+        if None not in recalls:
+            print(f'三类等权平均召回 {sum(recalls) / 3:.1%}；误放行（中或软判成硬）{wrong_pass} 次')
+    for line in problems:
+        print(f'✗ {line}')
+    return len(bad) + len(problems) + (not batches)
+
+
 # ---------------- 标定与盲测 ----------------
 def _record_path(params):
     return Path(params).with_suffix('.calib.json')
@@ -187,7 +238,7 @@ def calibrate(a):
         print_report(check)
         raise ValueError('用新阈值按在线规则重放标定数据就有误判，不输出配置')
     sources = read_sources(presses, a.csv)
-    limits = (['标定时没有钢块数据，c0 按 0 处理'] if a.simulation else []) + source_problems(sources)
+    limits = ([] if steel else ['标定时没有钢块数据，c0 按 0 处理']) + (['用 --simulation 生成'] if a.simulation else []) + source_problems(sources)
     releasable = not limits
     head = '' if releasable else '# 仅供仿真：' + '；'.join(limits) + '。不能用于真机\n'
     # 只写标定得到的值，不覆盖接触阈值等其他参数
@@ -235,7 +286,11 @@ def main(argv=None):
     m = sub.add_parser('summary', help='汇总探索记录')
     m.add_argument('root')
     m.add_argument('--roster', help='实验名单 CSV（run_id,kind），格式见 roster.py')
+    t = sub.add_parser('materials', help='实验 A：统计批量采集的三类识别')
+    t.add_argument('root')
     a = ap.parse_args(argv)
+    if a.cmd == 'materials':
+        return 1 if materials(a.root) else 0
     if a.cmd == 'summary':
         rows = summary(a.root)
         if not rows:

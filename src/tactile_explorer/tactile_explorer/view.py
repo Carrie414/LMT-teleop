@@ -6,7 +6,7 @@ import math
 
 from .planner import Cell, N
 from .press import AssistState, Phase, Quality
-from .session import Outcome, fmt
+from .session import WORDS, Outcome, fmt
 
 GREY = (0.93, 0.93, 0.94)
 # 软红、中橙、硬绿：深红、红、橙、浅绿、深绿。位置由标定边界决定，中间按刚度的对数连续过渡
@@ -38,12 +38,14 @@ def cell_view(session, cell, readings):
     """一个格子怎么显示。readings = session.stiffness()。"""
     state, reading = session.planner.cells[cell], readings.get(cell)
     if reading is not None:
-        color = heat_color(reading.stiffness, session.detector.params)
+        # 待确认格不按读数上色：读数可能落在硬的一侧，看起来会像可以通行
+        color = STATE_COLOR[state] if state is Cell.PENDING else heat_color(reading.stiffness, session.detector.params)
         text = f'>={reading.stiffness:.0f}' if reading.capped else f'{reading.stiffness:.2f}'
     else:
         color = STATE_COLOR.get(state, GREY)
         text = '--'
-    return dict(cell=cell, name=fmt(cell), state=state.name, color=color, text=text, count=session.attempts(cell),
+    return dict(cell=cell, name=fmt(cell), state=state.name, word=WORDS.get(state, ''), color=color, text=text,
+                count=session.attempts(cell), history=session.history(cell),
                 pending=state is Cell.PENDING, recommended=cell == session.target)
 
 
@@ -100,12 +102,33 @@ class CurveBuffer:
                     levels=[(d, f) for f, d in self.levels])
 
 
+# 数据从哪里来，直接写在界面上
+SOURCES = {'mock_follower': '模拟板（仿真假设，不代表实物）', 'gazebo': 'Gazebo 仿真（仿真假设，不代表实物）',
+           'panda': 'Panda 实测按压；小车是电脑里的虚拟小车，它的时间是软件模型时间'}
+
+
+def source_text(backend):
+    return SOURCES.get(backend, f'来源未注明（{backend}）')
+
+
+def link_text(session):
+    """硬格连通和小车到达是两件事，分开显示。"""
+    t = session.link_times()
+    if t['first_linked'] is None:
+        return '尚未连通'
+    broken = sum(k == 'unlinked' for k, _ in t['changes'])
+    text = f"首次 {t['first_linked']:.1f} s" + (f'，断开 {broken} 次' if broken else '')
+    if t['final_linked'] is None:
+        return text + '，现在断开'
+    return text + (f"，最终 {t['final_linked']:.1f} s" if broken else '')
+
+
 def option_views(session):
     return [dict(rank=i + 1, name=fmt(o.cell), cell=o.cell, route=o.route, unknown=o.unknown, steps=o.steps,
                  seconds=round(o.seconds, 1)) for i, o in enumerate(session.options)]
 
 
-def snapshot(session, now, press=None, force=None, depth=None, curve=None, silent=False, result=None):
+def snapshot(session, now, press=None, force=None, depth=None, curve=None, silent=False, result=None, backend=None):
     """整局快照，可以直接转成 JSON。press：PressTelemetry；result：Recorder.finish() 的返回值，结束后才有。"""
     s, readings = session, session.stiffness()
     states = list(s.planner.cells.values())
@@ -121,13 +144,16 @@ def snapshot(session, now, press=None, force=None, depth=None, curve=None, silen
         'press_count': s.press_count, 'invalid_presses': s.invalid, 'elapsed': round(s.elapsed(now), 1),
         'time_limit': round(s.time_limit, 1),
         'loading_level': f'{len(press.levels) + 1}/5 -> {press.target:.0f} N' if loading else '--',
+        'linked': link_text(s),
         'quality': QUALITY_TEXT[last.quality] if last else '--', 'reason': last.reason if last else '',
     }
     view = dict(cells=[cell_view(s, c, readings) for c in s.planner.cells], options=option_views(s),
                 confirmed_route=s.route or [], start=s.planner.start, goal=s.planner.goal, car=s.car,
                 car_trail=s.car_trail, info=info, curve=curve.to_dict() if curve else CurveBuffer().to_dict(),
                 text=s.advice_text(), paused=bool(s.paused) or silent, finished=s.finished, outcome=s.outcome.value,
-                n=N, final=None)
+                n=N, final=None, source=source_text(backend), last=s.presses[-1].cell if s.presses else None,
+                bounds={k: getattr(s.detector.params, k) for k in ('k_soft_max', 'k_medium_min', 'k_medium_max',
+                                                                   'k_hard_min', 'c0')})
     if s.finished and result is not None:
         view['final'] = final_view(s, result)
     return view
@@ -146,7 +172,7 @@ def final_view(session, r):
         reason = '没有对应的真值地图，只保存数据，不评分'
     keys = ('score', 'optimal_time', 'actual_time', 'extra_time', 'optimal_path_length', 'car_steps', 'optimal_presses',
             'actual_presses', 'invalid_presses', 'lost_presses', 'optimal_path', 'path')
-    return dict({k: r[k] for k in keys}, truth=r.get('truth_materials') or r.get('truth'), reason=reason, reached=done)
+    return dict({k: r[k] for k in keys}, linked=r['link_times']['final_linked'], truth=r.get('truth_materials') or r.get('truth'), reason=reason, reached=done)
 
 
 def _round(v):

@@ -25,10 +25,12 @@ INFO = (('remaining_routes', 'Remaining Routes', '剩余候选路线'), ('elimin
         ('confirmed_medium', 'Confirmed Medium', '已确认中等格（不可通行）'), ('confirmed_soft', 'Confirmed Soft', '已确认软格（不可通行）'),
         ('unknown', 'Unknown', '未知格'), ('pending', 'Pending', '待确认格'),
         ('contact_force', 'Contact Force (N)', '接触力'), ('indentation', 'Indentation (mm)', '压入深度'),
-        ('stiffness', 'Stiffness (N/mm)', '表观刚度'), ('press_count', 'Press Count', '按压次数'),
+        ('stiffness', 'Stiffness (N/mm)', '本次实测刚度 k'), ('press_count', 'Press Count', '按压次数'),
         ('invalid_presses', 'Invalid Presses', '无效按压'), ('elapsed', 'Elapsed Time (s)', '已用时间'),
-        ('loading_level', 'Loading Level', '当前加载级别'), ('quality', 'Measurement Quality', '测量质量'))
-FINAL = (('optimal_time', '理想完成时间', ' s'), ('actual_time', '实际完成时间', ' s'), ('extra_time', '额外耗时', ' s'),
+        ('loading_level', 'Loading Level', '当前加载级别'), ('linked', 'Hard Cells Linked', '硬格连通时间'),
+        ('quality', 'Measurement Quality', '测量质量'))
+FINAL = (('optimal_time', '理想完成时间', ' s'), ('linked', '硬格最终连通', ' s'),
+         ('actual_time', '实际完成时间（小车到达）', ' s'), ('extra_time', '额外耗时', ' s'),
          ('optimal_path_length', '真实最短路径长度', ' 步'), ('car_steps', '小车实际移动', ' 步'),
          ('optimal_presses', '理想按压次数', ' 次'), ('actual_presses', '实际按压次数', ' 次'),
          ('invalid_presses', '无效按压次数', ' 次'))
@@ -45,12 +47,14 @@ class Dashboard:
 
     def __init__(self, fig):
         self.fig = fig
-        grid = fig.add_gridspec(2, 2, width_ratios=(1.12, 1), height_ratios=(1, 1.02), left=0.03, right=0.98, top=0.89,
-                                bottom=0.07, wspace=0.09, hspace=0.24)
+        grid = fig.add_gridspec(2, 2, width_ratios=(1.12, 1), height_ratios=(0.85, 1.15), left=0.03, right=0.98, top=0.89,
+                                bottom=0.06, wspace=0.09, hspace=0.24)
         self.board = fig.add_subplot(grid[:, 0])
         self.upper, self.lower = fig.add_subplot(grid[0, 1]), fig.add_subplot(grid[1, 1])
         self.title = fig.suptitle('', x=0.03, y=0.975, ha='left', fontsize=14, fontweight='bold')
-        self._drawn = {}
+        self._drawn, self._view, self.chosen = {}, None, None
+        self.note = fig.text(0.03, 0.012, '', fontsize=9, color='#536577', va='bottom')
+        fig.canvas.mpl_connect('button_press_event', self._click)
 
     def _changed(self, part, value):
         """内容没变就不重画。"""
@@ -61,7 +65,10 @@ class Dashboard:
         return True
 
     def render(self, v):
-        final = v['final']
+        final, b = v['final'], v['bounds']
+        self._view = v
+        self.note.set_text(f"数据来源：{v['source']}。　格内数字：本次实测等效刚度 k (N/mm)，已扣除 C0 = {b['c0']:g} mm/N；"
+                           f"软 ≤ {b['k_soft_max']:g}，中 {b['k_medium_min']:g}–{b['k_medium_max']:g}，硬 ≥ {b['k_hard_min']:g}")
         self.title.set_text(('[已暂停] ' if v['paused'] and not v['finished'] and '已暂停' not in v['text'] else '') + v['text'])
         self.title.set_color('#b3261e' if v['paused'] or (v['finished'] and v['outcome'] != 'done') else '#17324d')
         if self._changed('board', [v['cells'], v['options'], v['confirmed_route'], v['car_trail'], v['finished'],
@@ -72,8 +79,9 @@ class Dashboard:
                 self._draw_truth(v, final)
         elif self._changed('upper', v['curve']):
             self._draw_curve(v['curve'])
-        if self._changed('lower', final or v['info']):
-            self._draw_final(final) if final else self._draw_info(v['info'])
+        detail = self._detail(v)
+        if self._changed('lower', final or [v['info'], detail]):
+            self._draw_final(final) if final else self._draw_info(v['info'], detail)
 
     # ---------------- 左：地图 ----------------
     @staticmethod
@@ -99,7 +107,9 @@ class Dashboard:
             ends = {tuple(v['start']): ' 起', tuple(v['goal']): ' 终'}
             ax.text(k - 0.43, r - 0.33, c['name'] + ends.get((r, k), ''), color=ink, fontsize=9, zorder=6, va='center')
             ax.text(k + 0.43, r + 0.36, f"×{c['count']}", color=ink, fontsize=9, zorder=6, ha='right', va='center')
-            ax.text(k - 0.43, r + 0.36, c['text'], color=ink, fontsize=10.5, fontweight='bold', zorder=6, va='center')
+            ax.text(k - 0.43, r + 0.36, c['text'].replace('>=', '≥'), color=ink, fontsize=10.5, fontweight='bold', zorder=6,
+                    va='center')
+            ax.text(k + 0.43, r - 0.33, c['word'], color=ink, fontsize=10, zorder=6, ha='right', va='center')
             if c['recommended'] and not v['finished']:
                 ax.add_patch(Rectangle((k - 0.45, r - 0.45), 0.9, 0.9, fill=False, edgecolor=ROUTE_STYLE[0], lw=3.5,
                                        zorder=5))
@@ -126,7 +136,7 @@ class Dashboard:
                 i = o['rank'] - 1
                 ax.plot([-0.4], [y], MARKERS[i], color=ROUTE_STYLE[i], ms=9, clip_on=False)
                 ax.text(-0.22, y, f"{o['rank']:02d} {'首选' if i == 0 else '备选'}　下一格 {o['name']}　待测 {o['unknown']} 格"
-                                  f"　{o['steps']} 步　若不再遇到软格约 {o['seconds']:.0f} s", color=ROUTE_STYLE[i],
+                                  f"　{o['steps']} 步　若不再遇到不可通行格约 {o['seconds']:.0f} s", color=ROUTE_STYLE[i],
                         fontsize=10, va='center')
                 y += 0.27
         i = v['info']
@@ -192,18 +202,44 @@ class Dashboard:
         ax.set_ylim(1, 0)
         return ax
 
-    def _draw_info(self, info):
+    def select(self, cell):
+        """点选一格，信息栏最后一行显示它的历史；None = 跟随最近一次按压。"""
+        self.chosen = cell
+        if self._view and not self._view['final']:
+            self._drawn.pop('lower', None)
+            self.render(self._view)
+
+    def _click(self, event):
+        if event.inaxes is self.board and event.xdata is not None:
+            cell = round(event.ydata), round(event.xdata)
+            self.select(cell if all(0 <= v < 5 for v in cell) else None)
+
+    def _detail(self, v):
+        """一格的本次读数和历史。下限读数不进入中位数，只列次数。"""
+        cell = self.chosen or v['last']
+        if cell is None:
+            return '点一个格子可以查看它的历史读数'
+        c = next(c for c in v['cells'] if tuple(c['cell']) == tuple(cell))
+        h = c['history']
+        text = f"{c['name']} {c['word'] or '未确认'}：本次 {c['text'].replace('>=', '≥')} N/mm，有效 {h['valid']} 次 / 按过 {c['count']} 次"
+        if h['median'] is not None:
+            text += f"，中位 {h['median']:.2f}（{h['low']:.2f}–{h['high']:.2f}）"
+        return text + (f"，只有下限 {h['capped']} 次" if h['capped'] else '')
+
+    def _draw_info(self, info, detail=''):
         ax = self._panel()
         for n, (key, english, chinese) in enumerate(INFO):
             col, row = divmod(n, 8)
-            x, y = col * 0.5, 0.04 + row * 0.114
+            x, y = col * 0.5, 0.03 + row * 0.108
             ax.text(x, y, f'{english}\n{chinese}', fontsize=8.5, color='#536577', va='center')
             value = info[key]
             if key == 'elapsed':
                 value = f"{value:.1f} / {info['time_limit']:.0f}"
-            ax.text(x + 0.45, y, '--' if value is None else str(value), fontsize=11, fontweight='bold', color='#17324d',
+            text = '--' if value is None else str(value)
+            ax.text(x + 0.45, y, text, fontsize=11 if len(text) < 14 else 8, fontweight='bold', color='#17324d',
                     va='center', ha='right')
-        ax.text(0, 0.97, f"最近一次按压：{info['reason']}" if info['reason'] else '', fontsize=10, color='#536577', va='center')
+        ax.text(0, 0.905, f"最近一次按压：{info['reason']}" if info['reason'] else '', fontsize=10, color='#536577', va='center')
+        ax.text(0, 0.965, detail, fontsize=10, color='#17324d', va='center')
 
     def _draw_final(self, f):
         ax = self._panel()
@@ -220,7 +256,7 @@ class Dashboard:
                     ha='center', va='center')
             ax.text(0.18, 0.84, '不计成绩', fontsize=12, color='white', ha='center', va='center')
         for n, (key, name, unit) in enumerate(FINAL):
-            y = 0.05 + n * 0.123
+            y = 0.05 + n * 0.112
             value = f[key]
             text = '--' if value is None else f'{value:.1f}{unit}' if isinstance(value, float) else f'{value}{unit}'
             if key == 'actual_time' and not f['reached']:
@@ -229,15 +265,15 @@ class Dashboard:
             ax.text(0.98, y, text, fontsize=12, fontweight='bold', color='#17324d', va='center', ha='right')
 
 
-def show(latest, stopped):
+def show(latest, stopped, title='LMT 触觉探索', page=Dashboard):
     """打开窗口，直到用户关闭或 stopped()。latest()：返回最新快照，没有新的返回 None。必须在主线程运行。"""
     import matplotlib.pyplot as plt
     use_chinese_font()
     if plt.get_backend().lower() == 'agg':       # matplotlib 找不到图形界面时会悄悄退到这里
         print('打不开游戏窗口：没有图形界面，或没有安装 python3-tk（sudo apt install python3-tk）', flush=True)
         return
-    fig = plt.figure('LMT 触觉探索', figsize=(14.5, 8.2))
-    board = Dashboard(fig)
+    fig = plt.figure(title, figsize=(14.5, 8.2))
+    board = page(fig)
     plt.show(block=False)
     while plt.fignum_exists(fig.number) and not stopped():
         view = latest()
@@ -284,14 +320,19 @@ def _window(inbox):
 
 
 def main():
+    run_window('/explore/state', 'LMT 触觉探索', Dashboard)
+
+
+def run_window(topic, title, page):
+    """订阅一个 JSON 快照话题并显示，直到关闭窗口。"""
     import rclpy
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile
     from std_msgs.msg import String
 
     rclpy.init()
-    node, box = Node('dashboard'), {}
-    node.create_subscription(String, '/explore/state', lambda m: box.update(view=m.data),
+    node, box = Node('dashboard' if page is Dashboard else 'calibration_page'), {}
+    node.create_subscription(String, topic, lambda m: box.update(view=m.data),
                              QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
     def spin():
@@ -306,7 +347,7 @@ def main():
         data = box.pop('view', None)
         return json.loads(data) if data else None
     try:
-        show(latest, lambda: not rclpy.ok())
+        show(latest, lambda: not rclpy.ok(), title, page)
     except KeyboardInterrupt:
         pass
     rclpy.try_shutdown()

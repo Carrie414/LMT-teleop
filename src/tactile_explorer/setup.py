@@ -25,6 +25,9 @@ setup(
     entry_points={'console_scripts': [
         'explorer = tactile_explorer.explorer_node:main',
         'board_vision = tactile_explorer.vision_node:main',
+        'calibration = tactile_explorer.calibration_node:main',
+        'calibration_page = tactile_explorer.calib_page:main',
+        'board_record = tactile_explorer.board_record:main',
         'dashboard = tactile_explorer.dashboard:main',
         'auto_operator = tactile_explorer.auto_operator:main',
         'offline_sim = tactile_explorer.offline_sim:main',

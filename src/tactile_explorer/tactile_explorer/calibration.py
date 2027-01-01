@@ -24,6 +24,7 @@ from .press import PressParams, Quality, Stop, judge_levels
 from .provenance import code_sha256
 
 LABELS = ('hard', 'medium', 'soft')
+SKIP = 'skip'              # 不用于标定：按在板外，或断线没看到位置
 OLD_EDGE = 'soft_edge'     # 旧标签：软格，紧邻硬块
 STEEL = 'steel'
 FIT_MIN = {'steel': 3, 'hard': 3, 'medium': 3, 'soft': 3}
@@ -43,6 +44,8 @@ class Press:
     row: dict
     levels: tuple       # ((力, 深度), ...)；旧方法（stream）没有
     edge: bool = False  # 紧邻硬块（旧标签 soft_edge，或 near_hard 列为 1）
+
+    k_max = PressParams.k_max
 
     @property
     def usable(self):
@@ -120,6 +123,8 @@ def read_labeled(path, levels_path=None):
             label, key = row['label'], (row['run_id'], row['index'])
             edge = label == OLD_EDGE or row.get('near_hard') == '1'
             label = 'soft' if label == OLD_EDGE else label
+            if label == SKIP:
+                continue
             if label not in (*LABELS, STEEL):
                 raise ValueError(f'{path} 第 {line} 行：label 必须是 {(*LABELS, STEEL)}，现在是 {label!r}')
             if key in keys:
@@ -168,6 +173,9 @@ def stiffness_rows(presses, c0, k_max=PressParams.k_max):
     return out
 
 
+MIN_RATIO = 1.2      # 相邻两类至少要差这么多倍；更近时重复测量的波动就足以认错
+
+
 class Inseparable(ValueError):
     """材料的实测响应分不开。ranges：{标签: (最小, 最大)}，作为证据一起给出。"""
 
@@ -199,8 +207,8 @@ def compute_thresholds(rows, band=0.3, k_max=PressParams.k_max):
     for low, high, names in (('soft', 'medium', ('k_soft_max', 'k_medium_min')),
                              ('medium', 'hard', ('k_medium_max', 'k_hard_min'))):
         lo, hi = ranges[low][1], ranges[high][0]
-        if lo >= hi or lo >= k_max:
-            raise Inseparable(f'{NAMES[low]}、{NAMES[high]}两类重叠，分不开：{NAMES[low]}最大 {lo:.3f} N/mm，{NAMES[high]}最小 '
+        if lo * MIN_RATIO > hi or lo >= k_max:
+            raise Inseparable(f'{NAMES[low]}、{NAMES[high]}两类重叠或相差不到 {MIN_RATIO - 1:.0%}，分不开：{NAMES[low]}最大 {lo:.3f} N/mm，{NAMES[high]}最小 '
                               f'{hi:.3f} N/mm。实测范围 (N/mm)：{text}。建议：{ADVICE[low, high]}；不要为此加大按压力', ranges)
         mid, half = (math.log(lo) + math.log(hi)) / 2, (math.log(hi) - math.log(lo)) * band / 2
         found[names[0]], found[names[1]] = math.exp(mid - half), math.exp(mid + half)

@@ -3,6 +3,7 @@
 输入：探头在板坐标系的位置、法向力，以及从端逐级加力的实时状态（逐帧）。
 输出：提示文字，以及 options（建议按的格子）、car（小车位置）、outcome（结局）。
 """
+import statistics
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -109,11 +110,18 @@ class Session:
         """{格子: 最近一次有刚度数值的 PressResult}，显示用。已判软硬的格子取与结论一致的读数。"""
         found = {}
         for p in self.presses:
-            if p.cell and p.result.stiffness is not None:
+            if p.cell and _reliable(p.result):      # 无效的读数不覆盖上一次可靠的数值
                 state, old = self.planner.cells[p.cell], found.get(p.cell)
                 if old is None or p.result.verdict is state or old.verdict is not state:
                     found[p.cell] = p.result
         return found
+
+    def history(self, cell):
+        """这个格子全部有效读数的统计。超过可测上限的只知道下限，不进入中位数和范围，单独计数。"""
+        mine = [p.result for p in self.presses if p.cell == cell and _reliable(p.result)]
+        exact = [r.stiffness for r in mine if not r.capped]
+        return dict(valid=len(mine), capped=len(mine) - len(exact), median=statistics.median(exact) if exact else None,
+                    low=min(exact, default=None), high=max(exact, default=None))
 
     def attempts(self, cell):
         """这个格子按过几次（含无效的）。"""
@@ -437,6 +445,10 @@ def _common(readings):
     """不能通行的读数里最多的一类；并列取最近一次。"""
     blocked = [v for v in readings if v in BLOCKED]
     return max(reversed(blocked), key=blocked.count)
+
+
+def _reliable(result):
+    return result.stiffness is not None and result.quality in (Quality.OK, Quality.UNCERTAIN)
 
 
 def cell_at(x, y, size):

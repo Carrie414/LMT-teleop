@@ -546,3 +546,15 @@ def test_csv_header_order_is_unchanged(tmp_path):
     with open(g.rec.dir / 'presses.csv', encoding='utf-8', newline='') as f:
         head = next(csv.reader(f))
     assert head[:3] == ['index', 't', 'row'] and head[-3:] == ['label', 't_start', 'run_id']
+
+
+# ================ 实验 A：三类识别的汇总 ================
+def test_materials_report_keeps_every_slot_in_the_denominator(tmp_path, capsys):
+    """中等格一次读成硬、一个计划位没完成：都留在分母里，误放行单独列出。"""
+    wrong, never = (1, 1), (0, 4)
+    run_collect(tmp_path, lambda n, c: {'k': 8.0} if c == wrong else {'stop': Stop.BAD_DATA} if c == never else None)
+    assert experiment.main(['materials', str(tmp_path)]) == 0
+    text = capsys.readouterr().out
+    assert '计划位 25，完成 24；按压 27 次，其中无效 3' in text
+    assert '18/18' in text and '2/3' in text and '3/4' in text and '误放行（中或软判成硬）1 次' in text
+    assert '三类等权平均召回 80.6%' in text

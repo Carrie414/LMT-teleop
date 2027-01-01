@@ -24,6 +24,7 @@ from std_msgs.msg import ColorRGBA, Float64MultiArray, Int32MultiArray, String
 from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker, MarkerArray
 
+from .board_record import load as load_record, press_params
 from .geometry import BoardFrame
 from .maps import HARD, MEDIUM, MEDIUM_SHARE, make_board
 from .planner import N
@@ -83,6 +84,12 @@ class ExplorerNode(Node):
         defaults = PressParams().to_dict()
         self.press_params = PressParams.from_dict(
             {k: type(v)(p(f'press.{k}', v).value) for k, v in defaults.items()})
+        record = p('board_record', '').value      # 实体板的标定档案：换用它的 C0 和类别边界，不读逐格参考值
+        if record:
+            data = load_record(record)
+            self.press_params = press_params(data, self.press_params)
+            self.meta.update(board_id=data['board_id'], params_version=data['params_version'])
+            self.config.update({f'press.{k}': v for k, v in self.press_params.to_dict().items()})
         if self.cell <= 0:
             raise ValueError('cell_size 必须 > 0')
         if self.truth and not self.use_vision and (self.truth.start, self.truth.goal) != (self.start, self.goal):
@@ -406,7 +413,8 @@ class ExplorerNode(Node):
         self.markers.publish(arr)
         force = p.force if p else self.frame.normal_force(self.force) if self.force is not None else None
         self.state_pub.publish(String(data=json.dumps(
-            snapshot(s, now, p, force, depth, self.curve, self.silent, self.result), ensure_ascii=False)))
+            snapshot(s, now, p, force, depth, self.curve, self.silent, self.result, self.config['backend']),
+            ensure_ascii=False)))
 
     @staticmethod
     def keep(arr, m, visible):

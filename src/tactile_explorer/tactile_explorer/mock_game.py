@@ -1,9 +1,11 @@
-"""不需要 ROS、Gazebo 和机械臂：启动 mock_follower，在终端里玩一局或批量采集按压数据。
+"""不需要 ROS、Gazebo 和机械臂：启动 mock_follower，在终端里玩一局、批量采集，或演练一次标定。
 
   python3 -m tactile_explorer.mock_game play --auto                      # 自动操作者玩地图 2
   python3 -m tactile_explorer.mock_game play --map random --seed 7 --n_blocked 8   # 用 Falcon 玩，另开终端运行 leader_falcon
   python3 -m tactile_explorer.mock_game collect --reps 5                 # 5 轮，每轮 25 格各一次，共 125 个计划位
   python3 -m tactile_explorer.mock_game collect --reps 5 --resume <上一批的目录>   # 接着采没完成的计划位，写进新目录
+
+  python3 -m tactile_explorer.mock_game calibrate --board_id SIM-B01      # 先按钢块，再按三种材料；--purpose check 采核对集
 
   --follower 指定 mock_follower 的路径（默认依次找 build/leader/teleop_common 和 PATH）
   --realistic 使用真机的从端增益，并加入读数噪声（幅值见材料配置）、零偏和系统变形；不加时没有噪声
@@ -17,12 +19,13 @@ import statistics
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from .autopilot import Autopilot
 from .collect import collect, make_plan, part_of, resume_plan
 from .geometry import BoardFrame
-from .maps import MATERIAL_CELL, MATERIAL_WORD, MEDIUM_SHARE, make_board
+from .maps import MATERIAL_CELL, MATERIAL_WORD, MEDIUM_SHARE, Board, make_board
 from .press import DATA_GAP, AssistState, PressDetector, PressParams
 from .provenance import file_sha256
 from .protocol import pack_command, parse_monitor, parse_state
@@ -34,6 +37,7 @@ from .view import CurveBuffer, snapshot
 
 ORIGIN, YAW, CELL = (0.5, 0.0, 0.40), -90.0, 0.04   # 与 mock_follower 的 board_* 默认值一致
 SIM_C0 = 0.05
+STEEL_K = 200.0        # 演练标定时的厚钢块 (N/mm)。模拟器把末端当成刚性质点，更硬时碰撞峰值会超过保护力
 BACKEND = 'mock_follower'   # 这个程序只会启动模拟板；写进每份记录，不能改成别的
 REALISTIC = ['--stiffness=200', '--damping=30', '--max_target_speed=0.1',
              '--sim_bias_n=0.3', f'--sim_c0={SIM_C0}', f'--assist_c0={SIM_C0}']
@@ -173,7 +177,7 @@ def play(board, params, link, recorder, times=Times(), say=print, choose=None, w
             curve.feed_assist(press, height, _name(session, x, y))
             if window and t - shown >= 0.1:
                 shown = t
-                window.send(snapshot(session, t, press, press.force, press.depth, curve))
+                window.send(snapshot(session, t, press, press.force, press.depth, curve, backend=BACKEND))
             for m in messages:
                 say(m)
             if len(session.presses) > count and not session.finished:
@@ -187,13 +191,51 @@ def play(board, params, link, recorder, times=Times(), say=print, choose=None, w
         raise
     result = recorder.finish(session, truth=board)
     if window:
-        window.send(snapshot(session, time.monotonic(), curve=curve, result=result))
+        window.send(snapshot(session, time.monotonic(), curve=curve, result=result, backend=BACKEND))
     if session.finished:
         say(session.advice_text())
     if result['score'] is not None:
         say(f"得分 {result['score']:.1f}：用时 {result['actual_time']:.1f} s，理想用时 {result['optimal_time']:.1f} s，"
             f"多用 {result['extra_time']:.1f} s")
     return session, result
+
+
+def calibrate(board_id, board, scene, follower, port, options, recorder, params, purpose='fit', reps=3, window=None, say=print):
+    """自动操作者演练标定流程：厚钢块 reps 次，然后每种材料各按 reps 次（换不同的格子）。返回 CalibrationSession。"""
+    from .calib_session import CalibrationSession
+    session = CalibrationSession(board, params, recorder, CELL * 1e3, board_id, purpose, BACKEND)
+    steel = replace(scene, board=Board(['HHHHH'] * 5), stiffness=(STEEL_K,) * 25, damping=(20.0,) * 25)
+    cells = [(r, c) for r in range(5) for c in range(5)]
+    plan = [] if purpose == 'check' else [(True, steel, [(2, 2)] * reps)]
+    offset = 0 if purpose == 'fit' else 3        # 核对集尽量换别的格子
+    chosen = [c for m in MATERIAL_CELL for c in _spread([c for c in cells if board.material(c) == m], reps, offset)]
+    for on_steel, what, todo in [*plan, (False, scene, chosen)]:
+        session.steel = on_steel
+        session.reconnect()
+        start, left, tries = session.count, list(todo), 0
+        with Link(what, follower, True, port, options) as link:
+            for frame in link.frames(lambda: left[0] if left else None):
+                if frame is None:
+                    session.gap()
+                    continue
+                for m in session.update(*frame):
+                    say(m)
+                if session.count > start:
+                    start = session.count
+                    tries += 1
+                    if session.last_ok or tries >= 3:      # 无效的照样留在记录里，原地重按
+                        left.pop(0)
+                        tries = 0
+                    if window:
+                        window.send(session.view())
+                if not left:
+                    break
+    recorder.close()
+    return session
+
+
+def _spread(cells, n, offset):
+    return [cells[(offset + i) % len(cells)] for i in range(n)]
 
 
 def _name(session, x, y):
@@ -222,7 +264,7 @@ def main(argv=None):
     extra = argv[argv.index('--') + 1:] if '--' in argv else []
     argv = argv[:argv.index('--')] if '--' in argv else argv
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('command', choices=['play', 'collect'])
+    ap.add_argument('command', choices=['play', 'collect', 'calibrate'])
     ap.add_argument('--map', default='2', help='1、2 或 random')
     ap.add_argument('--seed', type=int, default=0, help='随机地图编号；collect 时也决定按压顺序')
     ap.add_argument('--n_blocked', type=int, help='随机地图里不可通行的格数，6、8 或 10；默认 8')
@@ -239,6 +281,9 @@ def main(argv=None):
     ap.add_argument('--resume', help='只用于 collect：接着采这个目录里没有完成的计划位，其他参数必须与上一批相同')
     ap.add_argument('--max_attempts', type=int, default=3, help='只用于 collect：每个计划位最多按几次')
     ap.add_argument('--log_dir', help='默认 play 用 logs/explore，collect 用 logs/collect；collect 会再按从端类型分目录')
+    ap.add_argument('--board_id', help='只用于 calibrate：板号')
+    ap.add_argument('--purpose', default='fit', choices=['fit', 'check'], help='只用于 calibrate：标定拟合或独立核对')
+    ap.add_argument('--params', help='experiment calibrate 写出的参数，代替默认边界和 C0')
     ap.add_argument('--name', help='记录目录的前缀，例如 SIM_P01_S06_R01；后面自动加时间，不会重名')
     a = ap.parse_args(argv)
     try:
@@ -246,8 +291,13 @@ def main(argv=None):
     except ValueError as e:
         ap.error(str(e))
     property_seed = a.seed if a.property_seed is None else a.property_seed
+    a.realistic = a.realistic or a.command == 'calibrate'
     params = PressParams(c0=SIM_C0 if a.realistic else 0.0)
-    options = (REALISTIC if a.realistic else []) + extra
+    if a.params:
+        import yaml
+        params = PressParams.from_dict(yaml.safe_load(Path(a.params).read_text(encoding='utf-8')))
+    # 标定时从端先不扣 C0（还不知道）；之后从端用的边界和 C0 必须与探索程序相同
+    options = (REALISTIC if a.realistic else []) + [f'--assist_k_hard={params.k_hard_min}', f'--assist_c0={params.c0}'] + extra
     auto = a.auto or a.command == 'collect'
     if a.command == 'collect' and (a.reps < 1 or a.max_attempts < 1):
         ap.error('--reps 和 --max_attempts 必须 >= 1')
@@ -259,6 +309,14 @@ def main(argv=None):
               'swap': False, 'realistic': a.realistic, 'follower_args': options, 'follower_sha256': file_sha256(follower)}
     scene = make_scene(board, a.materials, a.seed, property_seed, a.seed + 1, noise=a.realistic)
     config['physics_sha'] = scene.physics_sha()
+    if a.command == 'calibrate':
+        if not a.board_id:
+            ap.error('calibrate 需要 --board_id')
+        recorder = Recorder(a.log_dir or 'logs/calib', a.name or f'{a.board_id}_{a.purpose}')
+        session = calibrate(a.board_id, board, replace(scene, seeds={**scene.seeds, 'noise': a.seed + (1 if a.purpose == 'fit' else 501)}),
+                            follower, a.port, options, recorder, params, a.purpose, 3 if a.purpose == 'fit' else 2)
+        print(f'记录目录：{session.recorder.dir}')
+        return
     slots = None
     if a.command == 'collect':
         config['reps'] = a.reps
