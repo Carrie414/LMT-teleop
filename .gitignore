@@ -7,3 +7,7 @@ __pycache__/
 
 .pytest_cache/
 *.egg-info/
+
+/AGENTS.md
+/doc/PROJECT_OVERVIEW.local.md
+/doc/PROJECT_OVERVIEW.local.pdf
