@@ -1,6 +1,5 @@
-Panels:
-  - Class: rviz_common/Displays
-    Name: Displays
+# 不带左侧设置栏，画面更大；需要时从菜单 Panels > Add New Panel > Displays 打开
+Panels: []
 Visualization Manager:
   Class: ""
   Displays:
@@ -12,6 +11,7 @@ Visualization Manager:
       Color: 200; 200; 200
     - Class: rviz_default_plugins/RobotModel
       Name: RobotModel
+      Alpha: 0.12
       Enabled: true
       Description Topic:
         Value: /robot_description
@@ -22,12 +22,37 @@ Visualization Manager:
     - Class: rviz_default_plugins/MarkerArray
       Name: Explore
       Enabled: true
+      # 下面这些由 Board 画得更清楚；这里只留探头、接触力和探头轨迹。要看旧样式时勾上即可
+      Namespaces:
+        car: false
+        car_trail: false
+        cells: false
+        count: false
+        labels: false
+        name: false
+        next: false
+        optimal: false
+        path: false
+        pending: false
+        route: false
+        route_mark: false
+        status: false
+        truth: false
       Topic:
         Value: /explore/markers
         Durability Policy: Transient Local
         Reliability Policy: Reliable
         History Policy: Keep Last
         Depth: 1
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Board
+      Enabled: true
+      Topic:
+        Value: /explore/board
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+        Depth: 10
   Global Options:
     Background Color: 245; 246; 248
     Fixed Frame: base
@@ -37,11 +62,11 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 0.6
-      Focal Point: {X: 0.5, Y: 0, Z: 0.4}
-      Pitch: 0.9
+      Distance: 0.4
+      Focal Point: {X: 0.49, Y: -0.095, Z: 0.3}
+      Pitch: 1.15
       Yaw: 3.14159
       Target Frame: <Fixed Frame>
 Window Geometry:
-  Width: 1200
-  Height: 800
+  Width: 1280
+  Height: 760

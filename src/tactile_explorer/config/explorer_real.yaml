@@ -1,23 +1,30 @@
-# 真机参数。标 <<< 的必须实测后填写；press 部分用 experiment calibrate 的输出替换。
+# 真机参数。标 <<< 的必须实测后填写；press 部分的 k_soft_max、k_hard_min、c0 用 experiment calibrate 的输出替换。
 explorer:
   ros__parameters:
+    backend: panda                 # 数据来源，写进记录；不是 panda 的数据不能用于真机标定放行
     cell_size: 0.04                  # <<< 实体板格宽
     board_origin: [0.5, 0.0, 0.10]   # <<< use_vision 为 false 时必须实测；为 true 时由视觉给出
     board_yaw_deg: -90.0             # <<< 同上
     probe_offset: 0.0                # <<< 末端坐标原点到探头尖端的距离 (m)
+    press_source: assist             # follower_panda 的逐级加力（panda.conf 里 assist = true）；启动时核对两边参数
     press:
       contact_force: 1.0
       release_force: 0.5
       target_force: 5.0
       max_depth: 8.0
       k_soft_max: 1.0                # <<< 标定结果
+      k_medium_min: 1.2              # <<< 标定结果
+      k_medium_max: 2.5              # <<< 标定结果
       k_hard_min: 3.0                # <<< 标定结果
+      c0: 0.0                        # <<< 标定结果：系统自身柔度 (mm/N)
 board_vision:
   ros__parameters:
     cell_size: 0.04                  # <<< 与上面一致
-    marker_size: 0.03                # <<< 标记黑框边长
+    probe_offset: 0.0                # <<< 与上面一致
+    probe_radius: 0.005              # <<< 球头半径
+    marker_size: 0.03                # <<< 标记黑框边长，打印后实测
     marker_span: [0.26, 0.26]        # <<< 左右、上下标记中心距离
-    surface_offset: 0.0              # <<< 板面比标记平面高多少
+    surface_offset: 0.0              # <<< 板面比标记平面高多少，实测（标记贴在底板上时约等于模块厚度）
     extrinsics_file: camera_to_base.yaml
     image_topic: /image_raw
     camera_info_topic: /camera_info

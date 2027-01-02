@@ -1,0 +1,13 @@
+{
+  "version": "sim_v1",
+  "status": "仿真假设，待实测替换",
+  "note": "取值只为让三类在 1–5 N、8 mm 以内能分开，用来测试软件。没有由商品名称、密度或压缩硬度换算。实测标定后新建一份配置，不修改这一份。",
+  "units": {"stiffness": "N/mm", "damping": "N*s/m", "depth_noise": "mm", "force_noise": "N"},
+  "distribution": "uniform",
+  "materials": {
+    "H": {"name": "实心松木/云杉", "stiffness": [6.5, 9.5], "damping": [20, 30]},
+    "M": {"name": "EVA 跪垫", "stiffness": [1.5, 2.1], "damping": [15, 25]},
+    "S": {"name": "PU 海绵", "stiffness": [0.35, 0.5], "damping": [10, 20]}
+  },
+  "noise": {"depth_std": 0.05, "force_std": 0.1, "bound_sigma": 3}
+}

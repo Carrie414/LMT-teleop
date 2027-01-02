@@ -74,4 +74,35 @@ struct FollowerLogRow {
   }
 };
 
+// 真机外力记录：原始估计值、零偏、符号、法向投影和按压状态，用来事后核对坐标、符号和零点。
+// 来源是 Panda 关节力矩传感器加模型估算的外力（O_F_ext_hat_K），不是末端压力阵列
+struct WrenchLogRow {
+  uint64_t t_mono_ns;
+  double raw[6];     // O_F_ext_hat_K，基座系 (N, N·m)
+  double bias[3];    // 启动时静止取的零偏 (N)
+  double f[3];       // sign × (raw − bias)
+  double f_normal;   // 沿板面法向（基座 z）的分量
+  double p[3], q[4]; // 末端位姿，四元数为 (x, y, z, w)
+  uint8_t force_valid;
+  uint32_t press_id;
+  uint8_t press_state, press_stop;
+  double press_target, press_force, press_depth;  // N, N, mm
+
+  static const char* header() {
+    return "t_mono_ns,raw_fx,raw_fy,raw_fz,raw_tx,raw_ty,raw_tz,bias_x,bias_y,bias_z,f_x,f_y,f_z,f_normal,"
+           "p_x,p_y,p_z,q_x,q_y,q_z,q_w,force_valid,press_id,press_state,press_stop,press_target,press_force,press_depth";
+  }
+  void write(std::ostream& os) const {
+    os << t_mono_ns;
+    for (double d : raw) os << ',' << d;
+    for (double d : bias) os << ',' << d;
+    for (double d : f) os << ',' << d;
+    os << ',' << f_normal;
+    for (double d : p) os << ',' << d;
+    for (double d : q) os << ',' << d;
+    os << ',' << int(force_valid) << ',' << press_id << ',' << int(press_state) << ',' << int(press_stop) << ','
+       << press_target << ',' << press_force << ',' << press_depth;
+  }
+};
+
 }  // namespace teleop

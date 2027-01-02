@@ -18,17 +18,21 @@ import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
-                            RegisterEventHandler, TimerAction)
+                            RegisterEventHandler, SetEnvironmentVariable, TimerAction)
 from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.substitutions import EnvironmentVariable, LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 TELEOP_CONTROLLER = 'teleop_cartesian_impedance_controller'
 STATE_BROADCASTER = 'franka_robot_state_broadcaster'
 WRENCH_TOPIC = f'/{STATE_BROADCASTER}/external_wrench_in_base_frame'
+
+
+def start_gazebo_text(start_gazebo):
+    return PythonExpression(["'", start_gazebo, "'.lower() in ('true', '1')"])
 
 
 def generate_launch_description():
@@ -66,7 +70,20 @@ def generate_launch_description():
                               description='树莓派 IP；设置后由本机先连树莓派，WSL / 虚拟机也能用'),
         DeclareLaunchArgument('tag', default_value='', description='日志子目录名（和 Leader 的 tag 对应）'),
         DeclareLaunchArgument('log_dir', default_value='logs'),
+        DeclareLaunchArgument('probe_length', default_value='0',
+                              description='> 0：使用带球形探头的 fr3 模型，值为法兰面到尖端的距离 (m)；0 = 原来的法兰末端'),
+        DeclareLaunchArgument('simulated', default_value='true', description='本文件只用于 Gazebo，状态包标明是仿真'),
+        DeclareLaunchArgument('headless', default_value='false', description='带探头时：只运行物理，不开 Gazebo 窗口'),
     ]
+    probe_length = LaunchConfiguration('probe_length')
+    with_probe = PythonExpression([start_gazebo_text(start_gazebo), ' and float(', probe_length, ') > 0'])
+    flange_only = PythonExpression([start_gazebo_text(start_gazebo), ' and not float(', probe_length, ') > 0'])
+    gazebo_probe = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(os.path.join(get_package_share_directory('teleop_bringup'), 'launch',
+                                                   'gazebo_fr3_probe.launch.py')),
+        launch_arguments={'probe_length': probe_length, 'initial_controller': initial_controller,
+                          'headless': LaunchConfiguration('headless')}.items(),
+        condition=IfCondition(with_probe))
 
     franka_gazebo = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(
@@ -76,7 +93,7 @@ def generate_launch_description():
             'controller': initial_controller,
             'load_gripper': load_gripper,
         }.items(),
-        condition=IfCondition(start_gazebo),
+        condition=IfCondition(flange_only),
     )
 
     spawn_teleop = ExecuteProcess(
@@ -128,12 +145,21 @@ def generate_launch_description():
         output='screen',
         parameters=[bridge_yaml, {'tag': ParameterValue(tag, value_type=str), 'log_dir': log_dir,
                                    'leader_ip': ParameterValue(leader_ip, value_type=str),
+                                   'simulated': ParameterValue(LaunchConfiguration('simulated'), value_type=bool),
                                    'ee_wrench_topic': ParameterValue(wrench_topic, value_type=str)}],
         condition=IfCondition(start_bridge),
     )
 
+    # Fast DDS 2.14 的共享内存传输在新节点加入时，可能让正在发布的线程 sleep 333 ms（SharedMemTransport::find_port），
+    # 外力、位姿或命令随之中断，超过 50 / 100 ms 的时限就会停车或作废。只用 UDP 就没有这条路径；已设置该变量时以用户的为准。
+    # ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST 时 rmw 会强制加回共享内存，这里的设置无效，跑 Gazebo 时不要用它。
+    udp_only = SetEnvironmentVariable('FASTDDS_BUILTIN_TRANSPORTS',
+                                      EnvironmentVariable('FASTDDS_BUILTIN_TRANSPORTS', default_value='UDPv4'))
+
     return LaunchDescription(args + [
+        udp_only,                # 必须在所有进程之前
         franka_gazebo,
+        gazebo_probe,
         TimerAction(period=switch_delay, actions=[spawn_teleop]),
         after_spawn(),
         # 错开 5 s，避免和阻抗控制器的加载 / 切换同时进行

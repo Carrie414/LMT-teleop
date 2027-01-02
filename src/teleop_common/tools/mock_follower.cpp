@@ -6,8 +6,16 @@
 //
 // 模型：末端是一个质量 m 的点，受笛卡尔阻抗 K(p_t - p) - D·v 驱动（和真控制器同一形式），
 //       可选一面虚拟墙（z < wall_z 时产生向上的接触力），用来体验 P-P 的“摸到东西”。
-//       或 --board_map=…：5×5 软硬实验板（见 board_sim.hpp），配合 tactile_explorer 跑完整探索流程。
+//       或 --board_map=…：5×5 三材料实验板（见 board_sim.hpp），配合 tactile_explorer 跑完整探索流程。
 //       目标处理与真控制器一致：工作空间盒裁剪 + 限速；看门狗超时保持最后目标。
+//       有实验板时默认启用逐级加力（press_assist.hpp）；--assist=false 恢复为手直接控制下压。
+//
+// --sim_noise_mm / --sim_noise_n / --sim_bias_n / --sim_c0：给位姿和外力读数加噪声、零偏和系统变形 (mm/N)，
+//       噪声截到 ±--sim_noise_bound 倍标准差（默认 3）。用来检查刚度测量在接近真机的读数下是否仍然可靠。默认全为 0，只留极小的抖动（真实读数不会一位不变）。
+//
+// --sim_fault=force_spike|force_lost|force_frozen|pose_frozen|pose_jump|comm_lost|monitor_lost|robot_stop：第 --sim_fault_press 次按压加载时注入一次故障，
+//       持续 --sim_fault_s 秒（robot_stop 模拟碰撞保护或急停：发出通知后退出）。用来测试中止和恢复。
+//       --sim_fault_air=true：改为在这次按压之前、探头悬空移动时注入。
 //
 // --emu_delay_ms=D：在 mock_follower 内部模拟单向 D ms 的网络延迟（两个方向各 D ms）。
 //       只用于单机预演和测试工具链；阶段 2 的正式数据要用 tc netem 在真实网络上做。
@@ -28,15 +36,20 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "teleop_common/async_logger.hpp"
 #include "teleop_common/board_sim.hpp"
+#include "teleop_common/bounded_noise.hpp"
 #include "teleop_common/config.hpp"
 #include "teleop_common/log_rows.hpp"
 #include "teleop_common/net_stats.hpp"
 #include "teleop_common/platform.hpp"
+#include "teleop_common/press_assist.hpp"
 #include "teleop_common/protocol.hpp"
+#include "teleop_common/robot_stop.hpp"
 #include "teleop_common/session_logs.hpp"
 #include "teleop_common/time_utils.hpp"
 #include "teleop_common/udp.hpp"
@@ -96,10 +109,13 @@ int main(int argc, char** argv) {
   Vec3 raw_target = p;  // 收到的目标
 
   std::unique_ptr<BoardSim> board;
+  std::unique_ptr<PressAssist> assist;
   std::unique_ptr<UdpEndpoint> monitor;
   const std::string monitor_ip = cfg.getString("monitor_ip", "");
   try {
     board = std::make_unique<BoardSim>(cfg);
+    assist = std::make_unique<PressAssist>(
+        PressAssistParams::fromConfig(cfg, board->surfaceZ(), board->enabled(), vmax), p);
     if (!monitor_ip.empty())
       monitor = std::make_unique<UdpEndpoint>("0.0.0.0", 0, monitor_ip,
                                               static_cast<uint16_t>(cfg.getInt("monitor_port", 50003)));
@@ -107,6 +123,22 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[mock_follower] %s\n", e.what());
     return 2;
   }
+  const double noise_z = cfg.getDouble("sim_noise_mm", 0.0) * 1e-3, noise_f = cfg.getDouble("sim_noise_n", 0.0);
+  const double bias_f = cfg.getDouble("sim_bias_n", 0.0), sim_c0 = cfg.getDouble("sim_c0", 0.0) * 1e-3;
+  BoundedNoise noise(static_cast<unsigned>(cfg.getInt("sim_seed", 1)), cfg.getDouble("sim_noise_bound", 3.0));
+  Vec3 f_meas, p_meas = p;  // 上一周期的读数，和真机一样有一个周期的滞后
+  const std::string fault = cfg.getString("sim_fault", "");
+  const std::vector<std::string> kinds{"", "force_spike", "force_lost", "force_frozen", "pose_frozen", "pose_jump",
+                                       "comm_lost", "monitor_lost", "robot_stop"};
+  if (std::find(kinds.begin(), kinds.end(), fault) == kinds.end()) {
+    std::fprintf(stderr, "[mock_follower] sim_fault 不能是 %s，可选项见文件开头\n", fault.c_str());
+    return 2;
+  }
+  const uint32_t fault_press = static_cast<uint32_t>(cfg.getInt("sim_fault_press", 2));
+  const bool fault_air = cfg.getBool("sim_fault_air", false);
+  const double fault_s = cfg.getDouble("sim_fault_s", 2.0);
+  double fault_t = -1;  // < 0：还没有触发
+  int exit_code = 0;
   uint32_t monitor_seq = 0;
   uint64_t last_monitor = 0;
 
@@ -181,8 +213,28 @@ int main(int argc, char** argv) {
   while (g_run) {
     const uint64_t now = monoNs();
     if (duration_s > 0 && (now - t0) * 1e-9 >= duration_s) break;
+    if (fault_t >= 0) fault_t += dt;
+    else if (!fault.empty() &&
+             (fault_air ? assist->report().done_id + 1 == fault_press && assist->report().state == PressState::Free
+                        : assist->report().press_id == fault_press && assist->report().state == PressState::Load &&
+                              assist->report().n_levels > 0)) {
+      fault_t = 0;
+      if (fault == "robot_stop") {
+        MonitorPacket mp{};
+        p_meas.to(mp.p_actual);
+        std::copy(q_actual, q_actual + 4, mp.q_actual);
+        mp.status = kStatusSimulated;
+        fillPress(mp, assist->report());
+        sendRobotStop(monitor_ip, static_cast<uint16_t>(cfg.getInt("monitor_port", 50003)), mp);
+        std::printf("[mock_follower] 模拟碰撞保护 / 急停，退出\n");
+        exit_code = 4;
+        break;
+      }
+    }
+    const bool faulty = fault_t >= 0 && fault_t < fault_s;
+    const bool force_ok = force_valid && !(faulty && fault == "force_lost");
     uint32_t status = kStatusOk | kStatusSimulated;
-    if (force_valid) status |= kStatusForceValid;
+    if (force_ok) status |= kStatusForceValid;
     CommandPacket cp{};
     bool have;
     uint64_t rx_mono;
@@ -198,7 +250,7 @@ int main(int argc, char** argv) {
       cp = latest.cp;
       rx_mono = latest.rx_mono_ns;
     }
-    const bool fresh = have && ageSec(now, rx_mono) <= watchdog_s;
+    const bool fresh = have && ageSec(now, rx_mono) <= watchdog_s && !(faulty && fault == "comm_lost");
     if (have && !fresh) status |= kStatusWatchdog;
     if (fresh && !(cp.flags & kCmdFlagNoTarget)) raw_target = Vec3::from(cp.p_target);
 
@@ -206,6 +258,8 @@ int main(int argc, char** argv) {
     Vec3 clipped(clampd(raw_target.x, lo[0], hi[0]), clampd(raw_target.y, lo[1], hi[1]),
                  clampd(raw_target.z, lo[2], hi[2]));
     if ((clipped - raw_target).norm() > 1e-9) status |= kStatusTargetClipped;
+    clipped = assist->update(dt, clipped, cp.clutch != 0, fresh, force_ok, p_meas, f_meas.z,
+                             (cp.flags & kCmdFlagFault) != 0);
     // 限速
     Vec3 step = clipped - target;
     double maxstep = vmax * dt;
@@ -222,16 +276,26 @@ int main(int argc, char** argv) {
     Vec3 acc = ((target - p) * K - v * D + f_contact) / mass;
     v += acc * dt;
     p += v * dt;
+    const Vec3 f_before = f_meas, p_before = p_meas;
+    f_meas = f_contact;
+    f_meas.z += noise(1e-6);
+    if (board->enabled()) f_meas.z += bias_f + noise(noise_f);
+    if (faulty && fault == "force_spike") f_meas.z += 12.0;
+    p_meas = p;
+    p_meas.z += -f_contact.z * sim_c0 + noise(noise_z + 1e-9);
+    if (faulty && fault == "force_frozen") f_meas = f_before;
+    if (faulty && fault == "pose_frozen") p_meas = p_before;
+    if (faulty && fault == "pose_jump" && fault_t < 0.01) p_meas.z -= 0.02;
 
     StatePacket sp{};
     uint32_t echo_delay_us = have ? static_cast<uint32_t>(ageSec(monoNs(), rx_mono) * 1e6) : 0;
     fillHeader(sp.h, PacketType::State, ++seq, wallNs(), have ? cp.h.seq : 0,
                have ? cp.h.t_send_ns : 0, echo_delay_us);
-    p.to(sp.p_actual);
+    p_meas.to(sp.p_actual);
     std::copy(q_actual, q_actual + 4, sp.q_actual);
     v.to(sp.v_actual);
     // 外力估计的符号约定与 Franka 一致：表示环境作用在末端上的力
-    f_contact.to(sp.f_ext);
+    f_meas.to(sp.f_ext);
     sp.status = status;
     out_queue.push_back({now + emu_delay_ns, sp});
     while (!out_queue.empty() && out_queue.front().first <= monoNs()) {
@@ -239,15 +303,16 @@ int main(int argc, char** argv) {
       out_queue.pop_front();
     }
 
-    if (monitor && now - last_monitor >= 5'000'000ULL) {
+    if (monitor && !(faulty && fault == "monitor_lost") && now - last_monitor >= 5'000'000ULL) {
       last_monitor = now;
       MonitorPacket mp{};
       fillHeader(mp.h, PacketType::Monitor, ++monitor_seq, wallNs(), 0, 0, 0);
-      p.to(mp.p_actual);
+      p_meas.to(mp.p_actual);
       std::copy(q_actual, q_actual + 4, mp.q_actual);
       v.to(mp.v_actual);
-      f_contact.to(mp.f_ext);
+      f_meas.to(mp.f_ext);
       mp.status = status;
+      fillPress(mp, assist->report());
       monitor->send(&mp, sizeof(mp));
     }
 
@@ -257,9 +322,9 @@ int main(int argc, char** argv) {
       r.cmd_seq = cp.h.seq;
       r.clutch = cp.clutch;
       raw_target.to(r.p_target);
-      p.to(r.p_actual);
+      p_meas.to(r.p_actual);
       v.to(r.v_actual);
-      f_contact.to(r.f_ext);
+      f_meas.to(r.f_ext);
       r.status = status;
       trk_log.push(r);
     }
@@ -282,5 +347,5 @@ int main(int argc, char** argv) {
   net_log.close();
   trk_log.close();
   std::printf("[mock_follower] 已退出。\n");
-  return 0;
+  return exit_code;
 }

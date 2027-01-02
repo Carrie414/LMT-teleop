@@ -1,6 +1,7 @@
 // bridge_node.cpp —— UDP <-> ROS 2 桥接节点（只做翻译，不做控制计算）
 //
 //   UDP 命令包 (:50001)  ──>  /teleop/target_pose  (geometry_msgs/PoseStamped)  ──> 阻抗控制器
+//                        ──>  /teleop/operator     (Float64MultiArray：序号、离合、主端故障) ──> 控制器的逐级加力
 //   /teleop/ee_pose + /teleop/ee_twist (+ 可选 /teleop/ee_wrench)  ──>  1 kHz 状态包 ──> Leader:50002
 //
 // 看门狗：超过 watchdog_ms 收不到命令包，就不再发布目标（控制器保持最后目标，机械臂停在原地），
@@ -21,6 +22,7 @@
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 
 #include "teleop_common/async_logger.hpp"
 #include "teleop_common/log_rows.hpp"
@@ -45,6 +47,7 @@ class BridgeNode : public rclcpp::Node {
     watchdog_s_ = declare_parameter<double>("watchdog_ms", 100.0) / 1e3;
     // 发送循环每周期最后 spin_us 微秒忙等。忙等持续占用一个核约 10%，虚拟机里会和 Gazebo 抢 CPU，默认关闭
     spin_us_ = resolveSpinUs(static_cast<int>(declare_parameter<int>("spin_us", -1)));  // -1 = 按运行环境自动选
+    simulated_ = declare_parameter<bool>("simulated", false);  // 仿真：状态包带上“模拟从端”标志，自动操作者才肯工作
     frame_id_ = declare_parameter<std::string>("base_frame", "base");
     const auto target_topic = declare_parameter<std::string>("target_topic", "/teleop/target_pose");
     const auto pose_topic = declare_parameter<std::string>("ee_pose_topic", "/teleop/ee_pose");
@@ -60,6 +63,9 @@ class BridgeNode : public rclcpp::Node {
 
     // 目标位姿：可靠传输、只保留最新
     target_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(target_topic, rclcpp::QoS(1).reliable());
+
+    operator_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>(
+        declare_parameter<std::string>("operator_topic", "/teleop/operator"), rclcpp::QoS(1).reliable());
 
     auto qos = rclcpp::SensorDataQoS().keep_last(1);
     pose_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
@@ -176,7 +182,13 @@ class BridgeNode : public rclcpp::Node {
         RCLCPP_INFO(get_logger(), "已识别 Leader：%s", rx_->lastSender().c_str());
       }
       if (net_log_) net_log_->push(NetLogRow::make(t_rx, cp.h, acc, static_cast<size_t>(n)));
-      if (acc && !(cp.flags & kCmdFlagNoTarget)) publishTarget(cp);
+      if (!acc) continue;
+      if (!(cp.flags & kCmdFlagNoTarget)) publishTarget(cp);
+      // 在目标之后发：控制器看到“离合接合”时，目标已经是同一包里的
+      std_msgs::msg::Float64MultiArray op;
+      op.data = {double(cp.h.seq), cp.clutch && !(cp.flags & kCmdFlagNoTarget) ? 1.0 : 0.0,
+                 cp.flags & kCmdFlagFault ? 1.0 : 0.0};
+      operator_pub_->publish(op);
     }
   }
 
@@ -209,7 +221,7 @@ class BridgeNode : public rclcpp::Node {
         cp = cmd_;
         cmd_rx = cmd_rx_mono_;
       }
-      uint32_t status = kStatusOk;
+      uint32_t status = kStatusOk | (simulated_ ? uint32_t(kStatusSimulated) : 0u);
       const uint64_t now_mono = monoNs();
       if (have_cmd && ageSec(now_mono, cmd_rx) > watchdog_s_) status |= kStatusWatchdog;
       bool have_pose;
@@ -268,9 +280,11 @@ class BridgeNode : public rclcpp::Node {
   double send_rate_hz_, watchdog_s_;
   double wrench_timeout_s_ = 0.05, wrench_sign_ = -1.0;
   int spin_us_ = 0;
+  bool simulated_ = false;
 
   // ROS
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr operator_pub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_;
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr twist_sub_;
   rclcpp::Subscription<geometry_msgs::msg::WrenchStamped>::SharedPtr wrench_sub_;

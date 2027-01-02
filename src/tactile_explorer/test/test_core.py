@@ -1,17 +1,20 @@
-"""不依赖 ROS 的单元测试：cd src/tactile_explorer && python3 -m pytest test"""
-import json
+"""不依赖 ROS 的单元测试：cd src/tactile_explorer && python3 -m pytest test
+
+这里是几何、标定、旧规则（A0–A2 对照）和旧按压方法；新规则见 test_rules.py。
+"""
 import math
 
 import numpy as np
 import pytest
 
-from tactile_explorer.calibration import compute_thresholds, evaluate
+from tactile_explorer.calibration import Inseparable, compute_thresholds
 from tactile_explorer.geometry import BoardFrame, fit_rigid, matrix_to_quat, quat_to_matrix
+from helpers import true_k
 from tactile_explorer.maps import load_board, random_board, verify
 from tactile_explorer.offline_sim import DEFAULT_STIFFNESS, run_once
 from tactile_explorer.planner import Action, Cell, Planner
 from tactile_explorer.press import Phase, PressDetector, PressParams
-from tactile_explorer.recorder import Recorder
+from tactile_explorer.route_planner import RoutePlanner
 from tactile_explorer.session import Session
 
 
@@ -103,9 +106,12 @@ def test_press_soft_hard_uncertain():
     assert r.verdict is Cell.SOFT and r.stiffness == pytest.approx(0.4, rel=0.03)
     r = run_press(6.0, speed=5)
     assert r.verdict is Cell.HARD and r.stiffness == pytest.approx(6.0, rel=0.05)
-    assert run_press(1.7).verdict is Cell.UNKNOWN
-    r = run_press(60.0, speed=5)  # 极硬：分辨率不够，不给刚度数值
-    assert r.verdict is Cell.HARD and r.stiffness is None
+    assert run_press(1.7).verdict is Cell.MEDIUM
+    assert run_press(1.1).verdict is run_press(2.75).verdict is Cell.UNKNOWN      # 两段复测区
+    r = run_press(60.0, speed=1)  # 极硬且加载够慢：采样点足够，显示“≥15”
+    assert r.verdict is Cell.HARD and r.capped
+    r = run_press(60.0, speed=5)  # 极硬但压得快：只有几个采样点，不给结论
+    assert r.verdict is Cell.UNKNOWN and '采样点' in r.reason
 
 
 def test_press_noise():
@@ -130,64 +136,23 @@ def test_params_validation():
         PressParams.from_dict({'typo': 1})
 
 
-# ---------------- 完整探索 ----------------
-def make_session(board, policy='A0'):
-    return Session(Planner(board.start, board.goal, policy), PressDetector(PressParams()), 40.0)
+# ---------------- 旧按压方法接新规则（Gazebo 和真机接入逐级加力之前） ----------------
+def make_session(board):
+    return Session(RoutePlanner(board.start, board.goal), PressDetector(PressParams()), 40.0)
 
 
-def drive(session, board, k_of, limit=80):
-    """自动操作者：严格按建议移动和按压。"""
-    t = 0.0
-    for _ in range(limit):
-        if session.finished:
-            return
-        x, y = session.cell_center(session.advice.cell)
-        if session.advice.action is Action.MOVE:
-            for _ in range(100):
-                session.update(t, x, y, 20.0, 0.0)
-                t += 0.005
-        else:
-            for s in press_stream(k_of(session.advice.cell), x=x, y=y, t0=t, speed=10):
-                session.update(*s)
-                t = s[0] + 0.005
-    raise AssertionError('没有在限定步数内结束')
-
-
-@pytest.mark.parametrize('policy,presses', [('A0', 15), ('A1', 11), ('A2', 15)])
-def test_full_session(tmp_path, policy, presses):
-    board = load_board(2, 2, True)
-    s = make_session(board, policy)
-    drive(s, board, lambda c: 0.4 if board.is_soft(c) else 8.0)
-    assert s.advice.action is Action.DONE and len(s.presses) == presses
-    rec = Recorder(tmp_path, 'x')
-    for p in s.presses:
-        rec.press(p)
-    result = rec.finish(s, {'note': '中文'}, board)
-    assert result['correct'] and result['false_pass'] == [] and result['off_advice_presses'] == 0
-    assert json.loads((rec.dir / 'result.json').read_text(encoding='utf-8'))['total_presses'] == presses
-
-
-def test_repress_then_pending():
+def test_stream_source_still_works():
     board = load_board(2)
-    s = make_session(board)
-    first = s.advice.cell
-    x, y = s.cell_center(first)
-    for smp in press_stream(1.7, x=x, y=y):
-        s.update(*smp)
-    assert s.advice.cell == first and '复按' in s.advice_text()
-    for smp in press_stream(1.7, x=x, y=y, t0=5):
-        s.update(*smp)
-    assert s.planner.cells[first] is Cell.PENDING and len(s.presses) == 2 and s.advice.cell != first
-
-
-def test_off_advice_press_is_recorded():
-    board = load_board(2)
-    s = make_session(board)
-    x, y = s.cell_center((4, 4))
-    for smp in press_stream(8.0, x=x, y=y, speed=5):
-        s.update(*smp)
-    assert not s.presses[0].followed and s.planner.position == (0, 0)
-    assert s.planner.cells[(4, 4)] is Cell.HARD
+    s, t = make_session(board), 0.0
+    for _ in range(30):
+        if not s.target:
+            break
+        cell = s.target
+        x, y = s.cell_center(cell)
+        for smp in press_stream(true_k(board, cell), x=x, y=y, t0=t, speed=10):
+            s.update(*smp)
+            t = smp[0] + 0.005
+    assert s.route and len(s.presses) == 10
 
 
 def test_cell_mapping():
@@ -219,15 +184,20 @@ def test_fit_rigid():
         fit_rigid([[0, 0, 0], [1, 0, 0], [2, 0, 0]], [[0, 0, 0], [1, 0, 0], [2, 0, 0]])
 
 
-def test_calibration():
-    rows = [('hard', k) for k in (6, 8, 10)] + [('soft', k) for k in (0.3, 0.4)] + [('soft_edge', 0.8)]
-    lo, hi = compute_thresholds(rows)
-    assert 0.8 < lo < hi < 6
-    p = PressParams(k_soft_max=lo, k_hard_min=hi)
-    assert evaluate(rows, p) == {'correct': 6, 'wrong': 0, 'uncertain': 0}
-    assert evaluate([('hard', 0.3), ('soft', math.sqrt(lo * hi))], p) == {'correct': 0, 'wrong': 1, 'uncertain': 1}
-    with pytest.raises(ValueError, match='重叠'):
-        compute_thresholds(rows + [('soft_edge', 7)])
+def test_calibration_thresholds():
+    rows = [('hard', k) for k in (6, 8, 10)] + [('soft', k) for k in (0.3, 0.35, 0.4)] + [('medium', k) for k in (1.5, 1.8, 2)]
+    b = compute_thresholds(rows)
+    assert 0.4 < b['k_soft_max'] < b['k_medium_min'] < 1.5 and 2 < b['k_medium_max'] < b['k_hard_min'] < 6
+    PressParams(**b).validate()
+    # 分不开时不给阈值，给出重叠的两类、实测范围和建议，而且不建议加大力
+    for extra, pair in ((('medium', 7), '中、硬两类重叠'), (('soft', 1.6), '软、中两类重叠'), (('hard', 1.9), '中、硬两类重叠')):
+        with pytest.raises(Inseparable, match=pair) as e:
+            compute_thresholds([*rows, extra])
+        assert set(e.value.ranges) == {'hard', 'medium', 'soft'} and '不要为此加大按压力' in str(e.value)
+    with pytest.raises(ValueError, match='中 2/3'):            # 软格再多，也不能顶替中等
+        compute_thresholds(rows[:-1] + [('soft', 0.4)] * 5)
+    with pytest.raises(Inseparable, match='中、硬'):           # 中等也超过可测上限：只有下限，分不开
+        compute_thresholds([r for r in rows if r[0] == 'soft'] + [('medium', 15.0)] * 3 + [('hard', 15.0)] * 3)
 
 
 def test_verify_detects_false_pass():

@@ -1,0 +1,26 @@
+@page { size: A4; margin: 0 }
+* { box-sizing: border-box }
+body { margin: 0; font-family: "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei", sans-serif; color: #17324d; font-size: 10.5pt; line-height: 1.62 }
+.page { position: relative; width: 210mm; height: 297mm; padding: 11.5mm 14.5mm 0; overflow: hidden; break-after: page; border-top: 2mm solid #057d6c }
+.top, .foot { display: flex; justify-content: space-between; font-size: 8pt; color: #536577 }
+.top b { color: #057d6c; letter-spacing: .3px }
+.foot { position: absolute; left: 14.5mm; right: 14.5mm; bottom: 7mm; border-top: 1px solid #c5d3d8; padding-top: 2.5mm; font-size: 7.5pt }
+.foot b { color: #057d6c }
+h1 { font-size: 19pt; line-height: 1.3; margin: 3.5mm 0 .5mm }
+.lead { color: #536577; font-size: 9.5pt; margin: 0 0 3mm }
+h2 { font-size: 12.5pt; margin: 3.6mm 0 1.4mm; line-height: 1.4 }
+h2 i { font-style: normal; color: #057d6c; margin-right: 3.5mm }
+p { margin: 1.2mm 0 }
+table { width: 100%; border-collapse: collapse; font-size: 10pt; line-height: 1.5 }
+td, th { padding: 1.15mm 2.6mm; text-align: left; vertical-align: top; background: #eff3f6; border-bottom: 1px solid #fff }
+th { background: #dcefe9; color: #057d6c; font-weight: 700 }
+table.key td:first-child { background: #dcefe9; color: #057d6c; font-weight: 700; white-space: nowrap; width: 1% }
+table.blank td { height: 6.6mm }
+td.H, td.M, td.S { white-space: nowrap }
+.H { background: #b9dfc4 !important } .M { background: #f7cf9a !important } .S { background: #e79a92 !important }
+.row { display: flex; gap: 6mm; align-items: flex-start }
+.row > * { flex: 1 } .row > .fix { flex: none }
+figure { margin: 1.5mm 0 } figure img { width: 100%; border: 1px solid #c5d3d8; display: block }
+figcaption, .note { color: #536577; font-size: 8.8pt; line-height: 1.5 }
+code { font-family: "DejaVu Sans Mono", monospace; font-size: 8.4pt; background: #eff3f6; padding: 0 1mm }
+a { color: #0b57d0; text-decoration: none }

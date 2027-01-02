@@ -35,6 +35,7 @@ add_library(teleop_common STATIC ${UDP_SRC})
 target_include_directories(teleop_common PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
+set_target_properties(teleop_common PROPERTIES POSITION_INDEPENDENT_CODE ON)   # 要链接进 ros2_control 插件（动态库）
 target_link_libraries(teleop_common PUBLIC Threads::Threads)
 # GCC 8（较旧的树莓派系统）的 std::filesystem 在单独的库里
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
@@ -53,6 +54,11 @@ if(TELEOP_COMMON_BUILD_TESTS)
   target_link_libraries(test_teleop_common teleop_common)
   enable_testing()
   add_test(NAME test_teleop_common COMMAND test_teleop_common)
+  add_executable(test_press_assist test/test_press_assist.cpp)
+  target_link_libraries(test_press_assist teleop_common)
+  target_compile_options(test_press_assist PRIVATE -Wall -Wextra)
+  target_compile_definitions(test_press_assist PRIVATE PRESS_CASES="${CMAKE_CURRENT_SOURCE_DIR}/test/press_cases.csv")
+  add_test(NAME test_press_assist COMMAND test_press_assist)
 endif()
 
 # ---------------- 工具（纯 C++，两端都能用） ----------------

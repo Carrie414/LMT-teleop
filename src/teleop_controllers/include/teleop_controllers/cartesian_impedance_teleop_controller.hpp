@@ -6,6 +6,9 @@
 //
 // 目标来自 /teleop/target_pose（RealtimeBuffer 传入控制循环），处理顺序：
 //   工作空间盒裁剪 -> 每周期变化量限速（位置 + 姿态 slerp）-> 阻抗控制
+// 设置了 assist_config 时，目标在裁剪之后先经过逐级加力（press_assist.hpp，与真机、模拟板同一份代码）：
+//   需要桥接节点的 /teleop/operator（离合和主端状态）和 /teleop/ee_wrench（环境作用在末端上的力），
+//   并发布 /teleop/press。两者中断时在本地停止加载并卸载。没有设置时行为不变。
 // 力矩输出再做每周期变化率限制（同官方示例）。
 // 发布 /teleop/ee_pose、/teleop/ee_twist 给桥接节点打包回传。
 #pragma once
@@ -20,9 +23,14 @@
 #include <franka_semantic_components/franka_robot_model.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
+#include <geometry_msgs/msg/wrench_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <realtime_tools/realtime_buffer.hpp>
 #include <realtime_tools/realtime_publisher.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
+
+#include "teleop_common/bounded_noise.hpp"
+#include "teleop_common/press_assist.hpp"
 
 namespace teleop_controllers {
 
@@ -40,11 +48,14 @@ class CartesianImpedanceTeleopController : public controller_interface::Controll
 
  private:
   static constexpr int kNumJoints = 7;
+  static constexpr int kMaxWriteFailures = 10;  // 力矩连续写入失败的周期上限（1 kHz 下 10 ms），只用于仿真
   using Vector7d = Eigen::Matrix<double, 7, 1>;
 
   bool readJointState(Vector7d& q, Vector7d& dq) const;
   void processNewTarget(const geometry_msgs::msg::PoseStamped& msg);
+  Eigen::Vector3d assistTarget(const Eigen::Vector3d& position, double dt);
   Vector7d saturateTorqueRate(const Vector7d& tau_d, const Vector7d& tau_prev) const;
+  bool writeTorques(const Vector7d& tau_d);
 
   // 参数
   std::string arm_id_;
@@ -75,7 +86,26 @@ class CartesianImpedanceTeleopController : public controller_interface::Controll
   Eigen::Quaterniond orientation_d_;
   Eigen::Quaterniond initial_orientation_;
   Vector7d q_d_nullspace_;
-  Vector7d tau_prev_;
+  Vector7d tau_prev_;                      // 每个关节实际写入的上一个力矩
+  int write_fail_streak_ = 0;              // 连续有关节写入失败的周期数
+
+  // 逐级加力（assist_config 为空时不启用）
+  std::string assist_config_;
+  teleop::PressAssistParams assist_params_;
+  std::unique_ptr<teleop::PressAssist> assist_;
+  std::unique_ptr<teleop::BoundedNoise> noise_;   // 仿真用的测量噪声，只加在逐级加力读到的力和高度上
+  double noise_n_ = 0.0, noise_m_ = 0.0;
+  using OperatorMsg = std_msgs::msg::Float64MultiArray;
+  using WrenchMsg = geometry_msgs::msg::WrenchStamped;
+  realtime_tools::RealtimeBuffer<std::shared_ptr<OperatorMsg>> operator_buffer_;
+  realtime_tools::RealtimeBuffer<std::shared_ptr<WrenchMsg>> wrench_buffer_;
+  std::shared_ptr<OperatorMsg> last_operator_;
+  std::shared_ptr<WrenchMsg> last_wrench_;
+  double operator_age_ = 1e9, wrench_age_ = 1e9;   // 距离最近一条消息的时间 (s)，按控制周期累加
+  rclcpp::Subscription<OperatorMsg>::SharedPtr operator_sub_;
+  rclcpp::Subscription<WrenchMsg>::SharedPtr wrench_sub_;
+  rclcpp::Publisher<OperatorMsg>::SharedPtr press_pub_raw_;
+  std::unique_ptr<realtime_tools::RealtimePublisher<OperatorMsg>> press_pub_;
 
   // 发布
   std::unique_ptr<realtime_tools::RealtimePublisher<geometry_msgs::msg::PoseStamped>> pose_pub_;
@@ -83,7 +113,7 @@ class CartesianImpedanceTeleopController : public controller_interface::Controll
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_pub_raw_;
   rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr twist_pub_raw_;
   uint64_t cycle_ = 0;
-  uint64_t clip_count_ = 0, nan_count_ = 0;
+  uint64_t clip_count_ = 0, nan_count_ = 0, write_fail_count_ = 0;
 };
 
 }  // namespace teleop_controllers

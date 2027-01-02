@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Gazebo 里的 fr3 + 约 10 mm 球形刚性探头（法兰直径约 63 mm，直接用法兰按不了 40 mm 的格子）。
+
+  探头固定在 fr3_link8（法兰面，z 轴朝外），尖端 = 法兰面沿 z 方向 probe_length。控制器和 O_T_EE 仍以法兰为末端，
+  所以板面对应的末端高度 = 板面高度 + probe_length，探索节点的 probe_offset 也等于它。
+  franka_gazebo_hardware 的重力补偿不认识探头：质量取 20 g，约 0.2 N 的恒定偏差由逐级加力在悬空时去零。
+-->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="fr3">
+  <xacro:arg name="probe_length" default="0.08"/>
+  <xacro:arg name="probe_radius" default="0.005"/>
+  <xacro:include filename="$(find franka_gazebo_bringup)/urdf/franka_arm.gazebo.xacro"/>
+
+  <xacro:property name="length" value="$(arg probe_length)"/>
+  <xacro:property name="radius" value="$(arg probe_radius)"/>
+
+  <link name="fr3_probe">
+    <inertial>
+      <origin xyz="0 0 ${length / 2}"/>
+      <mass value="0.02"/>
+      <inertia ixx="2e-5" iyy="2e-5" izz="1e-6" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual name="stem">
+      <origin xyz="0 0 ${(length - radius) / 2}"/>
+      <geometry><cylinder radius="0.004" length="${length - radius}"/></geometry>
+    </visual>
+    <collision name="stem">
+      <origin xyz="0 0 ${(length - 2 * radius) / 2}"/>
+      <geometry><cylinder radius="0.004" length="${length - 2 * radius}"/></geometry>
+    </collision>
+    <visual name="tip">
+      <origin xyz="0 0 ${length - radius}"/>
+      <geometry><sphere radius="${radius}"/></geometry>
+    </visual>
+    <collision name="tip">
+      <origin xyz="0 0 ${length - radius}"/>
+      <geometry><sphere radius="${radius}"/></geometry>
+    </collision>
+  </link>
+  <joint name="fr3_probe_joint" type="fixed">
+    <parent link="fr3_link8"/>
+    <child link="fr3_probe"/>
+  </joint>
+  <gazebo reference="fr3_probe">
+    <mu1>0.2</mu1>
+    <mu2>0.2</mu2>
+  </gazebo>
+</robot>
