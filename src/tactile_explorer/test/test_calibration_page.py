@@ -62,14 +62,62 @@ def test_page_draws_while_collecting_and_when_inseparable(tmp_path):
         return ' '.join(t.get_text() for a in (page.board, page.curve, page.table) for t in a.texts)
     s, press, _ = calibrate(tmp_path, cells=[], steel=0)
     page.render(json.loads(json.dumps(s.view())))       # 还没有任何数据
+    assert '还没有数据' in text() and '板档案只存' not in text()
     assert 'C0 未得到' in text() and '类别边界未给出' in text()
     s, press, _ = calibrate(tmp_path)
     page.render(s.view())
-    assert '软 ≤' in text() and '厚钢块有效 3/3' in text()
+    assert '软 Soft ≤' in text() and '厚钢块有效 3/3' in text()
     press((1, 1), 7.9, c0=0.05)                         # 中等格读得和木块一样硬
     page.render(s.view())
     assert '类别边界未给出' in text() and '重叠' in text()
+    assert 'Medium and Hard overlap' in text()
     s.recorder.close()
+
+
+def test_window_process_keeps_the_last_calibration_view():
+    import queue
+
+    from tactile_explorer.dashboard import WindowProcess
+    w, got = WindowProcess.__new__(WindowProcess), []
+
+    class Full:
+        def put_nowait(self, view):
+            raise queue.Full
+
+        def put(self, view, timeout):
+            got.append(view)
+    w._queue, w._process = Full(), Msg(is_alive=lambda: True)
+    w.send({'n': 5})                                    # 标定页面的快照没有 final
+    w.send({'n': 5}, last=True)
+    w.send({'final': {'score': 1}})
+    assert got == [{'n': 5}, {'final': {'score': 1}}]
+
+
+def test_every_hint_on_the_page_has_english():
+    import re
+
+    from tactile_explorer import calib_session, calibration
+    from tactile_explorer.english import calib_en
+
+    def message(make):
+        with pytest.raises(ValueError) as e:
+            make()
+        return str(e.value)
+    good = {'hard': 8.0, 'medium': 1.8, 'soft': 0.4}
+
+    def rows(**change):
+        return [(k, v) for k, v in {**good, **change}.items() for _ in range(3)]
+    texts = [*calib_session.PURPOSES.values(), '已冻结的板档案', '采集中，尚未冻结', '来源不明', 'B01_fit_1 第 3 次，钢块', 'B01_fit_1 第 3 次，中',
+             message(lambda: calibration.fit_c0([])), message(lambda: calibration.compute_thresholds([('hard', 8.0)])),
+             message(lambda: calibration.compute_thresholds(rows(soft=-1.0))),
+             message(lambda: calibration.compute_thresholds(rows(medium=7.9))),
+             message(lambda: calibration.compute_thresholds(rows(soft=1.7))),
+             '厚钢块的柔度为 -0.200 mm/N，明显为负：请检查位移测量和坐标方向',
+             '第 3 行：扣除 c0 后柔度为 -0.200 mm/N，明显为负：请检查 c0 和坐标方向',
+             '标定时没有钢块数据，c0 按 0 处理', '用 --simulation 生成',
+             *calibration.source_problems({'a': None, 'b': {'backend': 'mock_follower'}})]
+    for text in texts:
+        assert calib_en(text) and not re.search('[\u3000-\u9fff\uff00-\uffef]', calib_en(text)), (text, calib_en(text))
 
 
 @pytest.fixture
@@ -90,6 +138,10 @@ def test_calibrate_then_check_then_archive(archive, tmp_path, capsys):
     assert experiment.main(['blind', str(check.recorder.dir / 'presses.csv'), '--params', str(out)]) == 0
     assert '三类等权平均 100%' in capsys.readouterr().out
     data = board_record.load(path)
+    from tactile_explorer.calib_page import CalibrationPage
+    page = CalibrationPage(pytest.importorskip('matplotlib.figure').Figure())
+    page.render(board_record.to_view(data))
+    assert any('板档案只存统计值' in t.get_text() for t in page.curve.texts)
     assert board_record.press_params(data) == params and data['releasable'] and len(data['cells']) == 9
     board_record.main(['list', str(path.parent)])
     assert 'B01' in capsys.readouterr().out

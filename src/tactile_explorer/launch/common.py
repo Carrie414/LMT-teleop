@@ -3,7 +3,7 @@ import os
 import tempfile
 
 from ament_index_python.packages import get_package_share_directory
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, GroupAction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -86,6 +86,8 @@ def dashboard():
 
 
 def rviz(frame):
-    return Node(package='rviz2', executable='rviz2', output='log',
-                arguments=['-d', os.path.join(SHARE, 'rviz', 'explore.rviz'), '-f', frame],
-                condition=IfCondition(LaunchConfiguration('rviz')))
+    return GroupAction([
+        Node(package='rviz2', executable='rviz2', output='log',
+             arguments=['-d', os.path.join(SHARE, 'rviz', 'explore.rviz'), '-f', frame]),
+        Node(package='tactile_explorer', executable='rviz_board', output='screen'),     # 棋盘、小车和信息栏
+    ], condition=IfCondition(LaunchConfiguration('rviz')))

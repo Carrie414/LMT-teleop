@@ -208,6 +208,8 @@ def calibrate(board_id, board, scene, follower, port, options, recorder, params,
     steel = replace(scene, board=Board(['HHHHH'] * 5), stiffness=(STEEL_K,) * 25, damping=(20.0,) * 25)
     cells = [(r, c) for r in range(5) for c in range(5)]
     plan = [] if purpose == 'check' else [(True, steel, [(2, 2)] * reps)]
+    if window:
+        window.send(session.view())
     offset = 0 if purpose == 'fit' else 3        # 核对集尽量换别的格子
     chosen = [c for m in MATERIAL_CELL for c in _spread([c for c in cells if board.material(c) == m], reps, offset)]
     for on_steel, what, todo in [*plan, (False, scene, chosen)]:
@@ -231,6 +233,8 @@ def calibrate(board_id, board, scene, follower, port, options, recorder, params,
                         window.send(session.view())
                 if not left:
                     break
+    if window:
+        window.send(session.view(), last=True)
     recorder.close()
     return session
 
@@ -275,7 +279,7 @@ def main(argv=None):
     ap.add_argument('--property_seed', type=int, help='每格物性的种子，默认与 --seed 相同')
     ap.add_argument('--auto', action='store_true', help='自动操作者（collect 总是自动）')
     ap.add_argument('--time_limit', type=float, default=0.0, help='play 整局限时（秒），默认 0 关闭')
-    ap.add_argument('--window', action='store_true', help='打开游戏窗口（需要 python3-matplotlib 和 python3-tk）')
+    ap.add_argument('--window', action='store_true', help='play 打开游戏窗口，calibrate 打开标定页面（需要 python3-matplotlib 和 python3-tk）')
     ap.add_argument('--reps', type=int, default=5)
     ap.add_argument('--realistic', action='store_true')
     ap.add_argument('--follower')
@@ -288,12 +292,12 @@ def main(argv=None):
     ap.add_argument('--params', help='experiment calibrate 写出的参数，代替默认边界和 C0')
     ap.add_argument('--name', help='记录目录的前缀，例如 SIM_P01_S06_R01；后面自动加时间，不会重名')
     a = ap.parse_args(argv)
+    if not 0 <= a.time_limit < float('inf') or (a.time_limit and a.command != 'play'):
+        ap.error('--time_limit 只适用于 play，必须为非负有限秒数')
     try:
         board = make_board(a.map, a.seed, a.n_blocked, medium_share=a.medium_share, n_soft=a.n_soft)
     except ValueError as e:
         ap.error(str(e))
-    if not 0 <= a.time_limit < float('inf') or (a.time_limit and a.command != 'play'):
-        ap.error('--time_limit 只适用于 play，必须为非负有限秒数')
     property_seed = a.seed if a.property_seed is None else a.property_seed
     a.realistic = a.realistic or a.command == 'calibrate'
     params = PressParams(c0=SIM_C0 if a.realistic else 0.0)
@@ -316,10 +320,18 @@ def main(argv=None):
     if a.command == 'calibrate':
         if not a.board_id:
             ap.error('calibrate 需要 --board_id')
+        window = None
+        if a.window:
+            from .calib_page import TITLE, CalibrationPage
+            from .dashboard import WindowProcess
+            window = WindowProcess(CalibrationPage, TITLE)
         recorder = Recorder(a.log_dir or 'logs/calib', a.name or f'{a.board_id}_{a.purpose}')
         session = calibrate(a.board_id, board, replace(scene, seeds={**scene.seeds, 'noise': a.seed + (1 if a.purpose == 'fit' else 501)}),
-                            follower, a.port, options, recorder, params, a.purpose, 3 if a.purpose == 'fit' else 2)
+                            follower, a.port, options, recorder, params, a.purpose, 3 if a.purpose == 'fit' else 2, window)
         print(f'记录目录：{session.recorder.dir}')
+        if window:
+            print('关闭窗口后退出')
+            window.wait()
         return
     slots = None
     if a.command == 'collect':
