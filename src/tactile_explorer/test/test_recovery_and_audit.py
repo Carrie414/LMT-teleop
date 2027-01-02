@@ -284,7 +284,7 @@ def test_legitimate_gaps_are_not_errors(tmp_path):
 
 @pytest.mark.parametrize('offset,outcome', [(-0.005, 'done'), (0.0, 'timeout'), (0.005, 'timeout')])
 def test_arrival_around_the_deadline(tmp_path, offset, outcome):
-    g = Game(tmp_path, load_board(2))
+    g = Game(tmp_path, load_board(2), time_limit=145.0)
     s = g.s
     for cell in (B1, C1, (1, 2), (1, 3), (1, 4), (2, 4), (3, 4)):
         g.press(cell)

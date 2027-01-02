@@ -204,7 +204,7 @@ def test_link_times_are_separate_from_arrival(tmp_path):
 
 
 def test_no_link_when_the_route_was_never_complete(tmp_path):
-    g = Game(tmp_path, load_board(2))
+    g = Game(tmp_path, load_board(2), time_limit=145.0)
     g.press(B1)
     g.idle(g.s.time_limit)
     assert g.finish().errors == [] and g.result['link_times'] == dict(first_linked=None, changes=[], final_linked=None,

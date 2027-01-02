@@ -144,13 +144,14 @@ class Link:
         self.close()
 
 
-def play(board, params, link, recorder, times=Times(), say=print, choose=None, window=None, config=None, scene=None):
+def play(board, params, link, recorder, times=Times(), say=print, choose=None, window=None, config=None, scene=None,
+         time_limit=None):
     """玩一局，返回 (Session, 结果字典)。choose(session) 可以代替首选格，模拟玩家自己选格。window：WindowProcess。
 
     config：写进 run.json 的设置。从端程序中途退出时也先保存记录（结局 aborted），再抛出异常。
     """
     session = Session(RoutePlanner(board.start, board.goal, times), PressDetector(params), CELL * 1e3,
-                      hazard=board.is_blocked)
+                      hazard=board.is_blocked, time_limit=time_limit)
     recorder.begin(config or {}, board, session=session, scene=scene)
     choose = choose or (lambda s: s.target)
     say(f'>>> {session.advice_text()}')
@@ -195,8 +196,8 @@ def play(board, params, link, recorder, times=Times(), say=print, choose=None, w
     if session.finished:
         say(session.advice_text())
     if result['score'] is not None:
-        say(f"得分 {result['score']:.1f}：用时 {result['actual_time']:.1f} s，理想用时 {result['optimal_time']:.1f} s，"
-            f"多用 {result['extra_time']:.1f} s")
+        say(f"探索得分 {result['score']:.1f}：有效探测 {result['effective_probes']} 次，"
+            f"移动 {result['probe_moves']} 格，用时 {result['actual_time']:.1f} s")
     return session, result
 
 
@@ -273,6 +274,7 @@ def main(argv=None):
     ap.add_argument('--materials', default=DEFAULT_MATERIALS, help='材料配置：sim_v1、legacy_v0 或 JSON 文件')
     ap.add_argument('--property_seed', type=int, help='每格物性的种子，默认与 --seed 相同')
     ap.add_argument('--auto', action='store_true', help='自动操作者（collect 总是自动）')
+    ap.add_argument('--time_limit', type=float, default=0.0, help='play 整局限时（秒），默认 0 关闭')
     ap.add_argument('--window', action='store_true', help='打开游戏窗口（需要 python3-matplotlib 和 python3-tk）')
     ap.add_argument('--reps', type=int, default=5)
     ap.add_argument('--realistic', action='store_true')
@@ -290,6 +292,8 @@ def main(argv=None):
         board = make_board(a.map, a.seed, a.n_blocked, medium_share=a.medium_share, n_soft=a.n_soft)
     except ValueError as e:
         ap.error(str(e))
+    if not 0 <= a.time_limit < float('inf') or (a.time_limit and a.command != 'play'):
+        ap.error('--time_limit 只适用于 play，必须为非负有限秒数')
     property_seed = a.seed if a.property_seed is None else a.property_seed
     a.realistic = a.realistic or a.command == 'calibrate'
     params = PressParams(c0=SIM_C0 if a.realistic else 0.0)
@@ -342,7 +346,8 @@ def main(argv=None):
             if a.window:
                 from .dashboard import WindowProcess   # 只有要窗口时才需要 matplotlib
                 window = WindowProcess()
-            play(board, params, link, recorder, window=window, config=config, scene=scene)
+            play(board, params, link, recorder, window=window, config=config, scene=scene,
+                 time_limit=a.time_limit or None)
         else:
             recorder.begin({**config, 'max_attempts': a.max_attempts, 'cell_size': CELL * 1e3}, board, params, scene=scene)
             try:

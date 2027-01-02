@@ -128,4 +128,48 @@ def test_window_draws_every_stage(tmp_path):
         s.update(*frame)
     window.render(snapshot(s, fake.t, curve=curve, result=Recorder(tmp_path).finish(s, truth=b)))
     fig.canvas.draw()
-    assert any('最终得分' in t.get_text() for t in window.lower.texts) and '真实地图' in window.upper.get_title('left')
+    assert any('探索分' in t.get_text() for t in window.lower.texts) and any('旧版时间分' in t.get_text() for t in window.lower.texts) and '真实地图' in window.upper.get_title('left')
+
+
+def test_every_hint_in_the_window_has_english(tmp_path):
+    """会变的中文提示都要有英文；英文里不能混进中文。"""
+    import re
+    from itertools import chain
+    from types import SimpleNamespace
+
+    from tactile_explorer import press, view
+    from tactile_explorer.english import WORDS as SHORT
+    from tactile_explorer.english import en
+    from tactile_explorer.session import WORDS, Outcome
+
+    source = ''.join(open(m.__file__, encoding='utf-8').read() for m in (press,))
+    literals = re.findall(r"PressResult\(Cell\.\w+, '([^']+)'", source)               # 直接写在代码里的原因
+    assert len(literals) >= 7
+    texts = [*literals, *press.REASONS.values(), *view.FAILURE.values(), *view.SOURCES.values(), view.source_text('x'),
+             *(f'不确定：{w}' for w in ('接触一直不稳定', '加载超时', '没有停止原因')), '测量无效：只有 3 个采样点，请放慢再按',
+             '硬（未拟合刚度，按终点力和深度分类）', *re.findall(r"reason = '([^']+)'", open(view.__file__, encoding='utf-8').read())]
+    faults = [f'设备故障：{w}' for w in chain(press.FAULT_STOPS.values(), press.HOLD_REASONS.values())]
+    texts += faults + [f'测量无效：{w}' for w in press.MEASURE_STOPS.values()] + [f'无效：{w}' for w in press.INVALID_STOPS.values()]
+    aborts = [f'本次无效：{w}' for w in press.ABORT_STOPS.values()]
+    texts += aborts
+    _, s, _ = new_game()
+    texts.append(s.advice_text())
+    for why in faults + aborts:
+        s.paused = why
+        assert en(why) in en(s.advice_text())
+        texts.append(s.advice_text())
+    s.paused, s.passed_blocked = None, [(0, 1), (1, 1)]
+    s.route = [(0, 0)]
+    texts.append(s.advice_text())
+    for outcome in Outcome:
+        s.outcome = outcome
+        if s.finished:
+            texts.append(s.advice_text())
+    for changes, last in (([], None), ([('unlinked', 1)], 9.0), ([('unlinked', 1)], None), ([], 2.0)):
+        for first in (None, 2.0):
+            times = dict(first_linked=first, final_linked=last, changes=changes)
+            texts.append(view.link_text(SimpleNamespace(link_times=lambda t=times: t)))
+    for text in texts:
+        assert en(text) and not re.search('[\u3000-\u9fff\uff00-\uffef]', en(text)), text
+    assert set(WORDS.values()) <= set(SHORT)
+    assert en('没有登记的提示') == ''

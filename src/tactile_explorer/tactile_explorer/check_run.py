@@ -34,7 +34,8 @@ FRAME = 0.02        # 只为兼容 2027-01-01 之前的日志：那时恢复后�
 READINGS = {'硬': 'HARD', '中': 'MEDIUM', '软': 'SOFT'}
 BLOCKED = ('MEDIUM', 'SOFT')     # 不能通行
 MATERIALS = {'H': 'HARD', 'M': 'MEDIUM', 'S': 'SOFT'}
-SCORING = 'time_efficiency_v1'   # 这里复算的是这一版评分规则
+LEGACY = 'time_efficiency_v1'
+SCORING = 'exploration_v2'
 MIN_FORCE_STEP = 0.3   # 力差小于它时刚度没有意义 (N)
 ROUND = 1e-4           # 日志里的力和深度保留 4 位小数
 
@@ -464,7 +465,11 @@ class Run:
     def _ending(self):
         r, kinds = self.result, [e[1] for e in self.events]
         limit = self.run['time_limit']
-        if not near(r['time_limit'], limit, 0.0051):     # 旧记录的 result.json 只保留 2 位小数
+        if limit is not None and (not finite(limit) or limit <= 0):
+            self.bad('run.json 的 time_limit 应为正数或 null')
+            return
+        # 旧记录的 result.json 只保留 2 位小数
+        if limit != r['time_limit'] and not near(r['time_limit'], limit, 0.0051):
             self.bad(f"result.json 的 time_limit = {r['time_limit']}，run.json 是 {limit}")
         if r['outcome'] == 'aborted':
             if 'finish' in kinds or r['actual_time'] is not None or r['t_end'] is not None:
@@ -495,9 +500,9 @@ class Run:
             self.bad('结局之后还有按压记录')
         if self.track and self.track[-1][0] > t1 + SLACK:
             self.bad('结局之后还有轨迹记录')
-        over = self.seconds >= limit - 1e-6
+        over = limit is not None and self.seconds >= limit - 1e-6
         if (r['outcome'] == 'timeout') != over and r['outcome'] != 'fault':
-            self.bad(f'用时 {self.seconds:.4f} s、上限 {limit:.4f} s，与结局 {r["outcome"]} 矛盾')
+            self.bad(f'用时 {self.seconds:.4f} s、上限 {limit} s，与结局 {r["outcome"]} 矛盾')
         blocked = {tuple(map(int, k.split(','))) for k, s in r['cells'].items() if s in BLOCKED}
         passed = r['passed_blocked'] if 'passed_blocked' in r else r['passed_soft']      # 旧记录用后一个名字
         if {tuple(c) for c in passed} != blocked & set(self.trail) or (r['outcome'] == 'false_pass') != bool(passed):
@@ -534,12 +539,53 @@ class Run:
             self.bad('开局前终止的局不应有按压或小车移动')
         self.notes.append('开局前就保护停止：没有开始计时')
 
+    def _exploration(self, audit=True):
+        """从原始按压表复算，不使用游戏进程的计数和路线推荐。"""
+        unresolved = set()
+        path = [self.start]
+        retests = 0
+        for p in self.presses:
+            cell = p['cell']
+            if audit and p['quality'] not in ('ok', 'uncertain', 'invalid', 'fault'):
+                self.bad(f"未知测量质量 {p['quality']}")
+            if audit and cell is not None and p['counted'] != '1':
+                self.bad(f"第 {p['index']} 次按压有格子却标为漏记")
+            if cell is None or p['counted'] != '1' or p['quality'] not in ('ok', 'uncertain'):
+                continue
+            if cell in unresolved:
+                retests += 1
+            else:
+                path.append(cell)
+            if p['decision'] in ('UNKNOWN', 'PENDING'):
+                unresolved.add(cell)
+            else:
+                unresolved.discard(cell)
+        self.probes = len(path) - 1
+        self.moves = sum(abs(a[0] - b[0]) + abs(a[1] - b[1]) for a, b in zip(path, path[1:]))
+        if not audit:
+            return
+        for field, value in [('effective_probes', self.probes), ('system_retests', retests), ('probe_moves', self.moves)]:
+            if type(self.result.get(field)) is not int or self.result[field] != value:
+                self.bad(f'{field} 应为 {value}，与按压表不一致')
+
     def _score(self):
         r = self.result
-        if r['scoring_version'] != SCORING:
-            self.bad(f"计分版本 {r['scoring_version']!r} 不是 {SCORING}，不能用这里的公式复算")
+        version = r['scoring_version']
+        if version not in (SCORING, LEGACY):
+            self.bad(f"计分版本 {version!r} 未知，无法复算")
+        if self.run.get('scoring_version', LEGACY) != version:
+            self.bad('计分版本与 run.json 不一致')
+        if version == SCORING:
+            self._exploration()
+        else:
+            if self.run['time_limit'] is None:
+                self.bad('旧版日志缺少时限')
+            new = [k for k in ('legacy_time_score', 'effective_probes', 'system_retests', 'probe_moves') if k in r]
+            if new:
+                self.bad(f"计分版本是旧版，却有新版才写的字段 {'、'.join(new)}")
+            self._exploration(audit=False)
         if self.truth is None:
-            if r['score'] is not None or 'correct' in r:
+            if r['score'] is not None or r.get('legacy_time_score') is not None or 'correct' in r:
                 self.bad('没有真实布局却给了分数或核验结论')
             return
         rows = self.truth['rows']
@@ -570,7 +616,18 @@ class Run:
         safe = r['outcome'] == 'done' and not driven
         if r['correct'] is not safe:
             self.bad(f'核验结论 correct 应为 {safe}，记录为 {r["correct"]}')
-        self.score = round(100 * min(1.0, self.ideal / self.seconds), 1) if safe and self.seconds else None
+        legacy = round(100 * min(1.0, self.ideal / self.seconds), 1) if safe and self.seconds else None
+        if version == SCORING:
+            if 'legacy_time_score' not in r or r['legacy_time_score'] != legacy:
+                self.bad(f'旧版对照分应为 {legacy}')
+            if safe and self.probes < steps:
+                self.bad('安全到达时有效探测次数少于最短路线步数')
+            self.score = round(100 * min(1.0, steps / self.probes), 1) if safe and self.probes else None
+        else:
+            self.score = legacy
+            if safe and self.probes:
+                preview = round(100 * min(1.0, steps / self.probes), 1)
+                self.notes.append(f'旧局试算探索分 {preview}，计分探测 {self.probes} 次，移动 {self.moves} 格，保留原分')
         if r['score'] != self.score:
             self.bad(f'分数应为 {self.score}，记录为 {r["score"]}')
         extra = None if self.score is None else max(0.0, self.seconds - self.ideal)
@@ -617,8 +674,13 @@ class Run:
             t = self.run['times']
             out.append(f"- 理想用时：最短 {r['optimal_path_length']} 步，每步移动 {t['travel']} s + 按压 {t['press']} s，"
                        f"小车每步 {t['car']} s → {self.ideal:.2f} s")
-            out.append(f'- 分数：round(100 × min(1, {self.ideal:.2f} / {self.seconds:.2f}), 1) = **{self.score}**'
-                       if self.score is not None else '- 分数：无（没有安全到达终点）')
+            if self.score is None:
+                out.append('- 分数：无（未通过核验或缺少计分探测）')
+            elif r['scoring_version'] == SCORING:
+                out.append(f"- 探索分：最短 {r['optimal_presses']} 格 / 有效探测 {self.probes} 次 × 100 = "
+                           f"**{self.score}**，移动 {self.moves} 格，旧版时间分 {r['legacy_time_score']}")
+            else:
+                out.append(f'- 时间分：round(100 × min(1, {self.ideal:.2f} / {self.seconds:.2f}), 1) = **{self.score}**')
         return '\n'.join(out)
 
 

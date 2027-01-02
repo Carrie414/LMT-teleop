@@ -30,6 +30,7 @@ def common_arguments(truth_map):
         DeclareLaunchArgument('swap', default_value='false', description='是否交换起终点'),
         DeclareLaunchArgument('rviz', default_value='true'),
         DeclareLaunchArgument('dashboard', default_value='true', description='游戏窗口：热力图、曲线、信息栏、结束画面'),
+        DeclareLaunchArgument('time_limit', default_value='0.0', description='整局实验限时（秒），0 为不限时'),
         DeclareLaunchArgument('log_dir', default_value='logs/explore'),
         DeclareLaunchArgument('trial_name', default_value=''),
     ]
@@ -68,7 +69,7 @@ def scene(context):
 def explorer(context, config, **extra):
     board = layout(context)
     params = {
-        'log_dir': get(context, 'log_dir'),
+        'log_dir': get(context, 'log_dir'), 'time_limit': float(get(context, 'time_limit')),
         'trial_name': get(context, 'trial_name'), 'truth_map': ParameterValue(get(context, 'map'), value_type=str),
         'map_seed': int(get(context, 'seed')), 'n_soft': int(get(context, 'n_soft')),
         'n_blocked': int(get(context, 'n_blocked')), 'medium_share': float(get(context, 'medium_share')),

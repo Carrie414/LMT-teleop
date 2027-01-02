@@ -66,7 +66,8 @@ def test_game_continues_after_recovery(tmp_path, fault, word):
     assert result['outcome'] == 'done' and result['correct'] and result['actual_presses'] == 11
     if fault != 'pose_jump':                                    # 突跳只有一瞬间
         assert session.presses[2].t - session.presses[1].t > 2.0    # 故障期间没有新的按压
-    assert result['score'] == time_score(session.seconds, 38.9) < 85 and session.paused is None
+    assert result['legacy_time_score'] == time_score(session.seconds, 38.9) < 85 and session.paused is None
+    assert result['score'] == 80.0
 
 
 @pytest.mark.parametrize('fault,word', [('comm_lost', '通信中断'), ('force_frozen', '数据失效'), ('pose_frozen', '数据失效')])

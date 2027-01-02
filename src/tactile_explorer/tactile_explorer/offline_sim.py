@@ -23,7 +23,7 @@ from .maps import MAPS, MATERIAL_CELL, MATERIAL_LABEL, load_board, medium_count,
 from .planner import Action, Cell, FINISHED, POLICIES, Planner
 from .press import PressParams, classify
 from .route_planner import CarSim, RoutePlanner, Times
-from .scoring import optimal_reference, time_score
+from .scoring import SCORING_VERSION, exploration_score
 
 RULES = POLICIES + ('FAST',)
 
@@ -70,6 +70,7 @@ def run_fast(board, seed, model, params):
 
 def _run_fast(board, read, times):
     planner, probe, presses, travel, clock = RoutePlanner(board.start, board.goal, times), board.start, 0, 0.0, 0.0
+    probes = moves = 0
     car = CarSim(planner)
     while True:
         path = planner.hard_path()
@@ -79,8 +80,11 @@ def _run_fast(board, read, times):
         cell = options[0].cell
         distance = math.dist(cell, probe)
         travel += distance
-        probe = cell
         again = planner.cells[cell] is Cell.PENDING
+        if not again:
+            probes += 1
+            moves += abs(cell[0] - probe[0]) + abs(cell[1] - probe[1])
+        probe = cell
         verdict, n = read(cell)
         presses += n
         spent = distance * times.travel + n * times.press
@@ -92,10 +96,11 @@ def _run_fast(board, read, times):
     _, false_pass, false_block = verify(board, planner.cells, ())
     correct = bool(path) and not any(board.is_blocked(c) for c in path)
     seconds = clock + car.finish() if path else clock
-    score = time_score(seconds, optimal_reference(board, times).seconds) if correct else ''
+    score = exploration_score(probes, board.shortest_length()) if correct else ''
     return dict(board=board.name, policy='FAST', seed='', outcome='done' if path else 'no_path', correct=int(correct),
                 false_pass=len(false_pass), false_block=len(false_block), presses=presses, moves=round(travel, 2),
-                backtracks=0, seconds=seconds, score=score), path
+                backtracks=0, seconds=seconds, effective_probes=probes, probe_moves=moves,
+                scoring_version=SCORING_VERSION, score=score), path
 
 
 def run_once(board, policy, seed, model, params):
@@ -104,6 +109,9 @@ def run_once(board, policy, seed, model, params):
         return run_fast(board, seed, model, params)
     planner = Planner(board.start, board.goal, policy)
     presses = moves = backtracks = 0
+    probe = board.start
+    cells = set()
+    distance = 0
     backtracking = False
     while True:
         advice = planner.advise()
@@ -116,6 +124,10 @@ def run_once(board, policy, seed, model, params):
             backtracking = True
             continue
         backtracking = False
+        if advice.cell not in cells:
+            cells.add(advice.cell)
+            distance += abs(probe[0] - advice.cell[0]) + abs(probe[1] - advice.cell[1])
+            probe = advice.cell
         verdict, n = read_cell(board, advice.cell, seed, model, params)
         presses += n
         if verdict is Cell.HARD:
@@ -124,7 +136,9 @@ def run_once(board, policy, seed, model, params):
     ok, false_pass, false_block = verify(board, planner.cells, advice.path)
     return dict(board=board.name, policy=policy, seed='' if seed is None else seed,
                 outcome=advice.action.value, correct=int(ok), false_pass=len(false_pass),
-                false_block=len(false_block), presses=presses, moves=moves, backtracks=backtracks, seconds='', score='')
+                false_block=len(false_block), presses=presses, moves=moves, backtracks=backtracks, seconds='',
+                effective_probes=len(cells), probe_moves=distance, scoring_version=SCORING_VERSION,
+                score=exploration_score(len(cells), board.shortest_length()) if ok and cells else '')
 
 
 def summarize(rows):
@@ -135,10 +149,14 @@ def summarize(rows):
         mine = [r for r in rows if r['policy'] == policy]
         if not mine:
             continue
+        verified = [r for r in mine if r['score'] != '']
         diff = [r['presses'] - base[(r['board'], r['seed'])] for r in mine]
         out.append(dict(policy=policy, runs=len(mine), correct=sum(r['correct'] for r in mine),
                         false_pass=sum(r['false_pass'] > 0 for r in mine),
                         unverified=sum(r['outcome'] == 'unverified' for r in mine),
+                        mean_probes=statistics.mean(r['effective_probes'] for r in verified) if verified else None,
+                        mean_probe_moves=statistics.mean(r['probe_moves'] for r in verified) if verified else None,
+                        mean_score=statistics.mean(r['score'] for r in verified) if verified else None,
                         mean_presses=statistics.mean(r['presses'] for r in mine),
                         mean_moves=statistics.mean(r['moves'] for r in mine),
                         mean_diff=statistics.mean(diff), fewer=sum(d < 0 for d in diff),
@@ -148,14 +166,16 @@ def summarize(rows):
 
 def print_summary(title, rows):
     print(f'\n== {title} ==')
-    print('策略  次数  正确  有误通行  未验证  平均按压  平均移动  比A0  (少/平/多)')
+    print('策略  次数  正确  有误通行  未验证  平均按压  平均移动  比A0  (少/平/多)  成功局探测/移动格数/探索分')
     for s in summarize(rows):
+        detail = '无' if s['mean_score'] is None else (
+            f"{s['mean_probes']:.2f} / {s['mean_probe_moves']:.2f} / {s['mean_score']:.1f}")
         print(f"{s['policy']:<4} {s['runs']:>5} {s['correct']:>5} {s['false_pass']:>8} {s['unverified']:>7} "
               f"{s['mean_presses']:>9.2f} {s['mean_moves']:>9.2f} {s['mean_diff']:>+6.2f}  "
-              f"({s['fewer']}/{s['equal']}/{s['more']})")
-    scores = [r['score'] for r in rows if r['score'] != '']
+              f"({s['fewer']}/{s['equal']}/{s['more']})  {detail}")
+    scores = [r['score'] for r in rows if r['policy'] == 'FAST' and r['score'] != '']
     if scores:
-        print(f'FAST 一直照推荐走的得分：平均 {statistics.mean(scores):.1f}，最低 {min(scores):.1f}，最高 {max(scores):.1f}')
+        print(f'FAST 一直照推荐走的探索分：平均 {statistics.mean(scores):.1f}，最低 {min(scores):.1f}，最高 {max(scores):.1f}')
 
 
 def model_from_calibration(path):

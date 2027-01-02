@@ -77,8 +77,8 @@ def test_fixed_trajectory_from_the_logs(tmp_path):
     assert g.run.trail == [(0, 0), (0, 1), (0, 2), (1, 2), (1, 3), (1, 4), (2, 4), (3, 4), (4, 4)]
 
 
-def test_eighty_seconds_scores_48_6(tmp_path):
-    """理想 38.9 s、实际 80 s：两边各算一遍，都是 48.6。"""
+def test_eighty_seconds_scores_full_exploration_points(tmp_path):
+    """最短路线按 8 次，80 秒也能满分。"""
     g = Game(tmp_path, load_board(2))
     g.idle(0.1)
     for cell in ((0, 1), (0, 2), (1, 2), (1, 3), (1, 4), (2, 4), (3, 4)):
@@ -89,8 +89,98 @@ def test_eighty_seconds_scores_48_6(tmp_path):
     g.idle(1)
     run = g.finish()
     assert run.errors == [] and run.ideal == pytest.approx(38.9) and run.seconds == pytest.approx(80, abs=0.6)
-    assert run.score == g.result['score'] == round(3890 / run.seconds, 1)
+    assert run.score == g.result['score'] == 100
+    assert g.result['legacy_time_score'] == round(3890 / run.seconds, 1)
     assert round(100 * run.ideal / 80, 1) == 48.6
+
+
+def test_legacy_replay_keeps_time_score(tmp_path):
+    g = Game(tmp_path, load_board(2), time_limit=145.0)
+    g.play()
+    assert g.finish().errors == []
+    meta = g.rec.dir / 'run.json'
+    old = json.loads(meta.read_text(encoding='utf-8'))
+    del old['scoring_version']
+    meta.write_text(json.dumps(old), encoding='utf-8')
+    edit_json(g.rec.dir, 'result.json', scoring_version='time_efficiency_v1', score=g.result['legacy_time_score'])
+    assert any('新版才写的字段' in e for e in check_run.Run(g.rec.dir).errors)      # 两个文件一起降级也能查出
+    path = g.rec.dir / 'result.json'
+    r = json.loads(path.read_text(encoding='utf-8'))
+    for k in ('legacy_time_score', 'effective_probes', 'system_retests', 'probe_moves'):
+        del r[k]
+    path.write_text(json.dumps(r), encoding='utf-8')
+    run = check_run.Run(g.rec.dir)
+    assert run.errors == [] and run.score == g.result['legacy_time_score']
+    assert any('试算探索分 80.0' in line for line in run.notes)
+
+
+def test_decisions_ignore_speed_but_include_optional_repeat(tmp_path):
+    for delay in (0, 155):
+        g = Game(tmp_path, load_board(2))
+        g.press((0, 1), stop=Stop.OPERATOR_LIFT)
+        g.idle(delay)
+        g.press((0, 1))
+        g.press((0, 1))
+        g.play()
+        assert g.finish().errors == []
+        assert g.result['effective_probes'] == 11
+        assert g.result['probe_moves'] == 12   # 包含 B2 到 C2 等格间转移，原地复测为 0
+        assert g.result['score'] == 72.7
+        assert g.result['operator_mistakes'] == 1
+
+
+def test_system_retest_is_merged_even_after_switching_cells(tmp_path):
+    g = Game(tmp_path, load_board(2))
+    g.press((0, 1), 1.1)
+    g.press((1, 1))
+    g.press((0, 1))
+    g.play()
+    assert g.finish().errors == []
+    assert g.result['system_retests'] == 1
+    assert g.result['effective_probes'] == g.result['actual_presses'] - 1
+    edit_json(g.rec.dir, 'result.json', probe_moves=999)
+    assert any('probe_moves' in e for e in check_run.Run(g.rec.dir).errors)
+
+
+# (动作, 计分探测, 系统复测, 移动格数)；U 是读不出明确结论的刚度
+U, HARD_K, SOFT_K = 1.1, 8.0, 0.4
+COUNTING = {
+    '换格后再回来复测': ([((0, 1), U), ((1, 1), None), ((0, 1), None)], 2, 1, 2),
+    '复测被提前抬手打断': ([((0, 1), U), ((0, 1), Stop.OPERATOR_LIFT), ((0, 1), None)], 1, 1, 1),
+    '复测遇到设备故障': ([((0, 1), U), ((0, 1), Stop.FORCE_INVALID), ((0, 1), None)], 1, 1, 1),
+    '连续不确定': ([((0, 1), U), ((0, 1), U), ((0, 1), U), ((0, 1), None)], 1, 3, 1),
+    '冲突解除后主动再测': ([((0, 1), HARD_K), ((0, 1), SOFT_K), ((0, 1), HARD_K), ((0, 1), HARD_K)], 3, 1, 1),
+    '已有结论后读数不确定': ([((0, 1), HARD_K), ((0, 1), U), ((0, 1), HARD_K)], 3, 0, 1),
+    '无效后重试': ([((0, 1), Stop.LOST_CONTACT), ((1, 1), Stop.FORCE_ABORT), ((0, 1), None)], 1, 0, 1),
+    '板外': ([((0, 6), HARD_K), ((0, 1), None)], 1, 0, 1),
+    '起点再测': ([((0, 0), HARD_K), ((0, 1), None)], 2, 0, 1),
+}
+
+
+@pytest.mark.parametrize('case', COUNTING)
+def test_counting_rules(tmp_path, case):
+    """计数以界面、结果文件和从按压表的复算三处一致为准。"""
+    actions, *want = COUNTING[case]
+    g = Game(tmp_path, load_board(2))
+    for cell, what in actions:
+        g.press(cell, **({'stop': what} if isinstance(what, Stop) else {'k': what}))
+    run = g.finish()
+    assert run.errors == [] and g.result['score'] is None            # 没有到达，不给分
+    assert [g.result[k] for k in ('effective_probes', 'system_retests', 'probe_moves')] == want
+    assert g.result['actual_presses'] == len(actions)
+
+
+def test_ties_are_ranked_together(tmp_path, capsys):
+    from tactile_explorer import experiment
+    for name, extra in (('a', ()), ('b', ()), ('c', ((4, 4),))):
+        g = Game(tmp_path, load_board(2), name)
+        for cell in extra:
+            g.press(cell)
+        g.play()
+        assert g.finish().errors == []
+    experiment.print_summary(experiment.summary(tmp_path))
+    line = next(v for v in capsys.readouterr().out.splitlines() if '再相同并列' in v)
+    assert line.count('第 1 名（并列）') == 2 and '第 3 名 c_' in line
 
 
 def failing_games(root):
@@ -273,6 +363,9 @@ BROKEN = {
                 '是 UNKNOWN'),
     '终局丢失': (lambda d: edit_csv(d, 'events.csv', lambda r: r[:-1]), '一个 finish'),
     '用时': (lambda d: edit_json(d, 'result.json', actual_time=20.0), '用时应为'),
+    '复测次数': (lambda d: edit_json(d, 'result.json', system_retests=2), 'system_retests'),
+    '计分次数': (lambda d: edit_json(d, 'result.json', effective_probes=8), 'effective_probes'),
+    '版本降级': (lambda d: edit_json(d, 'result.json', scoring_version='time_efficiency_v1'), '计分版本'),
     '分数': (lambda d: edit_json(d, 'result.json', score=99.9), '分数应为'),
     '失败填 0': (lambda d: (edit_json(d, 'result.json', outcome='timeout', score=0)), '分数应为 None'),
     '缺文件': (lambda d: (d / 'levels.csv').rename(d / 'levels.bak'), '缺少文件'),
@@ -358,7 +451,7 @@ def test_terminal_game_times_out_during_an_outage(tmp_path, monkeypatch):
             clock[0] += 0.5
             yield None
     session, result = mock_game.play(load_board(2), PressParams(), FakeLink(items()), Recorder(tmp_path),
-                                     say=lambda *_: None)
+                                     say=lambda *_: None, time_limit=5.0)
     assert result['outcome'] == 'timeout' and result['actual_time'] == pytest.approx(session.time_limit, abs=0.5)
 
 

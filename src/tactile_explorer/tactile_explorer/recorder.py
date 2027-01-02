@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .maps import HARD, MEDIUM, SOFT, verify_run, wrong_material
 from .provenance import program_info
-from .scoring import SCORING_VERSION, optimal_reference, time_score
+from .scoring import SCORING_VERSION, exploration_score, optimal_reference, time_score
 from .session import Outcome
 
 PRESS_COLUMNS = ['index', 't', 'row', 'col', 'recommended_row', 'recommended_col', 'followed', 'attempt',
@@ -73,7 +73,8 @@ class Recorder:
 
         scene：仿真场景，只写版本、种子和指纹；各格数值留到结束时写进 scene.json。"""
         self.scene = scene
-        info = {'run_id': self.run_id, 'units': {'t': 's', 'length': 'mm', 'force': 'N', 'stiffness': 'N/mm'},
+        info = {'run_id': self.run_id, 'scoring_version': SCORING_VERSION,
+                'units': {'t': 's', 'length': 'mm', 'force': 'N', 'stiffness': 'N/mm'},
                 'clock': {'monotonic': time.monotonic(), 'wall': time.strftime('%Y-%m-%dT%H:%M:%S%z')},
                 'program': program_info(), 'config': config}
         if board is not None:
@@ -152,7 +153,8 @@ class Recorder:
             **(meta or {}), 'run_id': self.run_id, 't_start': session.t_start, 't_end': session.t_end,
             'start': session.planner.start, 'goal': session.planner.goal,
             'outcome': session.outcome.value if session.finished else 'aborted',
-            'scoring_version': SCORING_VERSION, 'score': None,
+            'scoring_version': SCORING_VERSION, 'score': None, 'legacy_time_score': None,
+            **session.exploration_stats(),
             'optimal_path': None, 'optimal_path_length': None, 'optimal_presses': None, 'optimal_time': None,
             'actual_time': session.seconds, 'extra_time': None, 'time_limit': session.time_limit,
             'actual_presses': session.press_count, 'invalid_presses': session.invalid,
@@ -175,7 +177,9 @@ class Recorder:
                           wrong_material=wrong_material(truth, session.planner.cells), optimal_path=ref.path, optimal_path_length=ref.length,
                           optimal_presses=ref.presses, optimal_time=round(ref.seconds, 2))
             if ok:   # 没有安全到达终点：没有成绩
-                result.update(score=time_score(session.seconds, ref.seconds),
+                probes = result['effective_probes']
+                result.update(score=exploration_score(probes, ref.presses) if probes else None,
+                              legacy_time_score=time_score(session.seconds, ref.seconds),
                               extra_time=round(max(0.0, session.seconds - ref.seconds), 2))
         if truth is not None:
             self.save_truth(truth)

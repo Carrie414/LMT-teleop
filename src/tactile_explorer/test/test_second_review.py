@@ -230,7 +230,7 @@ def test_missing_formal_result(tmp_path, capsys, bad):
 
 
 def test_a_lost_game_is_not_a_broken_log(tmp_path, capsys):
-    g = Game(tmp_path, load_board(2), 'P01')
+    g = Game(tmp_path, load_board(2), 'P01', time_limit=145.0)
     g.press((0, 1), k=8)
     g.idle(g.s.time_limit)
     g.finish()

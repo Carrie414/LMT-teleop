@@ -78,7 +78,7 @@ class ExplorerNode(Node):
         self.press_source = p('press_source', 'assist').value
         if self.press_source not in ('assist', 'stream'):
             raise ValueError('press_source 只能是 assist（从端逐级加力）或 stream（旧方法）')
-        self.time_limit = float(p('time_limit', 0.0).value) or None   # 0 = 按最慢路线自动计算
+        self.time_limit = float(p('time_limit', 0.0).value) or None   # 0 = 无整局限时
         self.times = Times(*(float(p(f'times.{k}', getattr(Times, k)).value) for k in ('press', 'car', 'travel')))
         self.meta = {'layout': {'quarter_turns': turns, 'swap': swap}, 'press_source': self.press_source}
         defaults = PressParams().to_dict()
@@ -197,7 +197,7 @@ class ExplorerNode(Node):
         elif 'correct' in r:
             line += f"，核验{'通过' if r['correct'] else '未通过'}，误通行 {len(r['false_pass'])} 格"
             line += '，本轮无成绩' if r['score'] is None else (
-                f"，得分 {r['score']:.1f}（用时 {r['actual_time']:.1f} s，理想 {r['optimal_time']:.1f} s）")
+                f"，探索得分 {r['score']:.1f}（有效探测 {r['effective_probes']} 次，移动 {r['probe_moves']} 格）")
         if not self.context.ok():  # Ctrl+C 之后 ROS 已关闭，只能直接打印
             print(f'[explorer] {line}', flush=True)
             return True
@@ -431,7 +431,7 @@ class ExplorerNode(Node):
                 f'PRESS>{fmt(s.target)}' if s.target else 'DRIVE')
         depth = p.depth if p else s.detector.depth
         lines = [hint, f'routes={s.routes.remaining}/{s.routes.total}', f'presses={s.press_count}', f'car={fmt(s.car)}',
-                 f'time={s.elapsed(now):.0f}/{s.time_limit:.0f}s', f'depth={depth:.1f}mm']
+                 (f'time={s.elapsed(now):.0f}/{s.time_limit:.0f}s' if s.time_limit else f'time={s.elapsed(now):.0f}s'), f'depth={depth:.1f}mm']
         if s.finished and self.result:
             lines[1:] = ['score=--' if self.result['score'] is None else f"score={self.result['score']:.1f}", *lines[1:]]
         if p and p.state is AssistState.LOAD:

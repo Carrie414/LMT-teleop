@@ -79,7 +79,7 @@ def presses_of(r):
 
 def score_of(r):
     """只汇总当前评分规则的分数；旧记录的分数含义不同，不混在一起。"""
-    return r['score'] if r.get('scoring_version') == SCORING_VERSION else None
+    return r['score'] if r.get('scoring_version') == SCORING_VERSION and 'run_id' in r else None
 
 
 def _text(v):
@@ -108,7 +108,7 @@ def print_summary(rows, roster=None):
         found, more, _ = match(roster, results)
         problems += more
         kinds = {found[w]: k for w, k in roster.items() if found[w]}
-    print('记录  类别  地图  结果  核验  按压  无效  弹跳  小车步数  误通行  用时(s)  总分')
+    print('记录  类别  地图  结果  核验  按压  无效  弹跳  小车步数  误通行  用时(s)  计分探测  系统复测  探头格数  探索分')
     for n, r in results.items():
         kind = kinds.get(n, '名单外' if roster else '-')
         if r is None:
@@ -121,7 +121,8 @@ def print_summary(rows, roster=None):
             continue
         print(n, kind, r.get('board', '-'), r.get('outcome'), STATUS[status_of(r)], presses_of(r), r.get('invalid_presses', '-'),
               r.get('bounces', '-'), r.get('car_steps', r.get('moves', '-')), len(r.get('false_pass') or []),
-              _text(seconds(r)), _text(score_of(r)))
+              _text(seconds(r)), r.get('effective_probes', '-'), r.get('system_retests', '-'),
+              r.get('probe_moves', '-'), _text(score_of(r)))
 
     if roster:
         chosen = [results.get(found[w]) if found[w] else None for w, k in roster.items() if k == 'formal']
@@ -138,8 +139,25 @@ def print_summary(rows, roster=None):
     print(f"未到达 {counts.get('failed', 0)}/{total}，没有结果 {counts.get('missing', 0)}/{total}，"
           f"{STATUS['damaged']} {counts.get('damaged', 0)}/{total}")
     good = [r for r in chosen if status_of(r) == 'verified']
-    scores = [score_of(r) for r in good if score_of(r) is not None]
+    print(f'安全完成 {len(good)}/{total}（按真实布局核验）')
     print('以下只统计核验成功的局：')
+    current = [r for r in good if score_of(r) is not None]
+    scores = [r['score'] for r in current]
+    for key, label, unit in [('effective_probes', '计分探测', '次'), ('probe_moves', '格间移动', '格'),
+                             ('system_retests', '系统复测', '次')]:
+        print(f'  {label} {_stats([r[key] for r in current], " " + unit)}')
+    groups = {}
+    for r in current:
+        layout = (r['board'], tuple(r.get('truth_materials') or r['truth']), tuple(r['start']), tuple(r['goal']))
+        groups.setdefault(layout, []).append(r)
+    for (board, _, start, goal), games in groups.items():
+        if len(games) < 2:
+            continue
+        ranked = sorted(games, key=lambda r: (-r['score'], r['probe_moves']))
+        keys = [(r['score'], r['probe_moves']) for r in ranked]
+        order = '、'.join(f"第 {keys.index(k) + 1} 名{'（并列）' if keys.count(k) > 1 else ''} {r['run_id']} "
+                         f"({r['score']:.1f}分/{r['probe_moves']}格)" for k, r in zip(keys, ranked))
+        print(f'  {board} {start}→{goal}（探索分从高到低，同分移动少优先，再相同并列）：{order}')
     print(f'  用时 {_stats([seconds(r) for r in good], " s")}')
     print(f'  按压 {_stats([presses_of(r) for r in good], " 次")}')
     print(f'  得分 {_stats(scores, "")}' + (f'；另有 {len(good) - len(scores)} 局的计分版本不同，未计入'

@@ -13,7 +13,6 @@ from .route_planner import Option, RoutePlanner
 
 LIFT_MESSAGE = '测量完成，请抬起'
 ABORT_MESSAGE = '本次按压已中止，请抬起'
-TIME_SLACK = 1.2   # 时间上限 = 整块板上最慢路线的用时 × 它
 CHECK_LIMIT = 3   # 连续这么多次异常（超力、测量异常、设备故障），就提示停下来检查
 
 
@@ -48,7 +47,7 @@ class Session:
     planner: RoutePlanner
     detector: object            # PressDetector；从端有逐级加力时只用它的参数
     cell_size: float            # mm
-    time_limit: float = None    # s；None = 按最慢路线自动计算
+    time_limit: float = None    # s；None = 不限时，正数为显式实验限时
     hazard: object = None       # 函数 cell -> 是否真的不能通行。只有仿真评估端提供，推荐不使用
     presses: list = field(default_factory=list)
     invalid: int = 0            # 无效按压
@@ -64,8 +63,8 @@ class Session:
     events: list = field(default_factory=list)   # (时刻, 名称, 说明)：开局、小车每一步、停车与恢复、结局。只供记录和核验
 
     def __post_init__(self):
-        if self.time_limit is None:
-            self.time_limit = self.planner.slowest() * TIME_SLACK
+        if self.time_limit is not None and not 0 < self.time_limit < float('inf'):
+            raise ValueError('实验限时必须是有限正数，或使用 None 不限时')
         self.car = self.planner.start
         self.car_trail = [self.car]
         self.probe = self.planner.start  # 推荐以上一次按压的格子为探头位置，移动过程中建议不会来回变
@@ -84,6 +83,26 @@ class Session:
     @property
     def press_count(self):
         return sum(p.counted for p in self.presses)
+
+    def exploration_stats(self):
+        """按格合并系统复测。只计算计分探测间的移动，忽略手抖、无效尝试及复测绕行。"""
+        pending = set()
+        previous = self.planner.start
+        probes = retests = moves = 0
+        for p in self.presses:
+            if not p.counted or p.cell is None or p.result.quality not in (Quality.OK, Quality.UNCERTAIN):
+                continue
+            if p.cell in pending:
+                retests += 1
+            else:
+                probes += 1
+                moves += abs(previous[0] - p.cell[0]) + abs(previous[1] - p.cell[1])
+                previous = p.cell
+            if p.decision in (Cell.UNKNOWN, Cell.PENDING):
+                pending.add(p.cell)
+            else:
+                pending.discard(p.cell)
+        return dict(effective_probes=probes, system_retests=retests, probe_moves=moves)
 
     @property
     def finished(self):
@@ -206,7 +225,8 @@ class Session:
 
     def tick(self, t):
         """只检查时间限制。没有从端数据时由定时器调用，t 必须与 update() 同一个时钟。"""
-        if not self.finished and self.t_start is not None and t - self.t_start >= self.time_limit - 1e-6:
+        if (self.time_limit is not None and not self.finished and self.t_start is not None
+                and t - self.t_start >= self.time_limit - 1e-6):
             self._finish(t, Outcome.TIMEOUT)
 
     def interrupt(self, t):

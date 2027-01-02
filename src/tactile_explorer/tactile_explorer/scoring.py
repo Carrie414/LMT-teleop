@@ -1,16 +1,17 @@
-"""时间效率评分：得分 = 100 × min(1, 理想用时 / 实际用时)。
-
-理想用时：事先知道真实布局，沿最短可通行路线逐格按过去，小车同时跟进，不按错也不重复。每张地图单独计算。
-按压次数、无效次数和路线长度只作统计，代价已经包含在实际用时里。
-
-本模块读取真值地图，只能由记录和核验端调用，不能传给在线推荐（route_planner、session）。
-"""
+"""赛后真值核验与评分。在线规划不读取真值，时间分只供旧局对照。"""
 from dataclasses import dataclass
 
 from .planner import N
 from .route_planner import Times, all_routes
 
-SCORING_VERSION = 'time_efficiency_v1'
+SCORING_VERSION = 'exploration_v2'
+
+
+def exploration_score(probes, minimum):
+    """仅在安全到达、真值核验通过后调用。"""
+    if probes <= 0 or minimum <= 0:
+        raise ValueError('探测次数必须为正')
+    return round(100 * min(1.0, minimum / probes), 1)
 
 
 @dataclass(frozen=True)

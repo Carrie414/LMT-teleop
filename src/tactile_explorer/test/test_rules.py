@@ -389,6 +389,7 @@ def test_conflicting_readings_use_majority():
     assert s.planner.cells[(0, 1)] is Cell.PENDING and s.target == (0, 1)
     do_press(s, fake, (0, 1), 0.4)
     assert s.planner.cells[(0, 1)] is Cell.SOFT
+    assert s.exploration_stats() == dict(effective_probes=2, system_retests=1, probe_moves=1)
 
 
 def test_conflict_under_car_moves_it_away():
@@ -452,7 +453,8 @@ def test_one_failed_press_does_not_end_the_game(tmp_path, stop, quality):
     finish_game(s, fake, b)
     r = Recorder(tmp_path).finish(s, truth=b)
     assert s.t_start == start and r['correct'] and r['actual_presses'] == 11
-    assert r['score'] == time_score(s.seconds, r['optimal_time'])
+    assert r['legacy_time_score'] == time_score(s.seconds, r['optimal_time'])
+    assert r['score'] == 80.0
 
 
 def test_robot_stop_ends_the_game(tmp_path):
@@ -557,6 +559,7 @@ def must_stay(s, fake, outcome):
 def test_time_limit_is_checked_before_arrival(tmp_path, late, outcome):
     """这一帧小车本来会到终点：差 0.01 s 到上限算成功，到了上限就是超时。"""
     s, fake = one_step_from_goal()
+    s.time_limit = 145.0
     s._last_frame = s.t_start + s.time_limit
     s.update(s.t_start + s.time_limit + late, *fake.frame(0, 0, 20, 0, AssistState.FREE, 0)[1:])
     assert s.outcome is outcome
@@ -567,6 +570,7 @@ def test_time_limit_is_checked_before_arrival(tmp_path, late, outcome):
 
 def test_robot_stop_wins_over_timeout_in_the_same_frame():
     s, fake = one_step_from_goal()
+    s.time_limit = 145.0
     s.update(s.t_start + s.time_limit + 1, *fake.frame(0, 0, 5, 0, AssistState.LOAD, 0, Stop.ROBOT_STOP)[1:])
     must_stay(s, fake, Outcome.FAULT)
 
@@ -826,9 +830,10 @@ def test_no_score_without_matching_truth(tmp_path):
     r = Recorder(tmp_path).finish(finished(), truth=load_board(1))             # 小车走过真实软格
     assert r['score'] is None and not r['correct'] and r['extra_time'] is None
     r = Recorder(tmp_path).finish(finished(), truth=load_board(2))
-    assert r['score'] == 100.0 and r['scoring_version'] == SCORING_VERSION
+    # 这里直接改写地图，未测一格，无法按探测次数评分。
+    assert r['score'] is None and r['scoring_version'] == SCORING_VERSION
     for key in ('optimal_path optimal_path_length optimal_presses optimal_time actual_time extra_time actual_presses '
-                'invalid_presses lost_presses operator_mistakes faults car_steps car_trail score outcome time_limit').split():
+                'invalid_presses lost_presses operator_mistakes faults car_steps car_trail outcome').split():
         assert r[key] is not None, key
 
 
@@ -840,13 +845,13 @@ def test_failed_games_have_no_score(tmp_path, outcome):
     r = Recorder(tmp_path).finish(s, truth=load_board(2))
     assert r['score'] is None and r['extra_time'] is None and r['outcome'] == (outcome.value if outcome else 'aborted')
 
-def test_time_limit_covers_every_route():
+def test_no_default_deadline():
     s = new_session(load_board(2))
-    assert s.time_limit == pytest.approx(119.4 * 1.2, abs=0.1)
-    slow = Session(RoutePlanner((0, 0), (4, 4), Times(press=8.0)), PressDetector(PressParams()), 40.0)
-    assert slow.time_limit > s.time_limit + 24 * 4       # 预演后换成实测用时，上限自动跟着变
-    for seed in range(100):
-        assert reference_run(random_board(seed, 8))[1] < s.time_limit
+    assert s.time_limit is None
+    s.t_start = 1.0
+    s.tick(3601.0)
+    assert not s.finished and s.elapsed(3601.0) == 3600.0
+
 
 def test_verify_run_allows_longer():
     b = load_board(2)

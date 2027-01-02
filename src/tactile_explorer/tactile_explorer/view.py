@@ -142,7 +142,7 @@ def snapshot(session, now, press=None, force=None, depth=None, curve=None, silen
         'contact_force': _round(force), 'indentation': _round(depth),
         'stiffness': last.stiffness_text() if last and last.stiffness is not None else '--',
         'press_count': s.press_count, 'invalid_presses': s.invalid, 'elapsed': round(s.elapsed(now), 1),
-        'time_limit': round(s.time_limit, 1),
+        'time_limit': round(s.time_limit, 1) if s.time_limit else None, **s.exploration_stats(),
         'loading_level': f'{len(press.levels) + 1}/5 -> {press.target:.0f} N' if loading else '--',
         'linked': link_text(s),
         'quality': QUALITY_TEXT[last.quality] if last else '--', 'reason': last.reason if last else '',
@@ -166,11 +166,14 @@ def final_view(session, r):
         reason = ''
     elif not done:
         reason = FAILURE[session.outcome]
+    elif r.get('correct'):
+        reason = '缺少计分探测记录，无法复算'
     elif 'correct' in r:
         reason = '核验未通过：小车走过实际不能通行的格子'
     else:
         reason = '没有对应的真值地图，只保存数据，不评分'
-    keys = ('score', 'optimal_time', 'actual_time', 'extra_time', 'optimal_path_length', 'car_steps', 'optimal_presses',
+    keys = ('score', 'effective_probes', 'system_retests', 'probe_moves', 'legacy_time_score',
+            'optimal_time', 'actual_time', 'extra_time', 'optimal_path_length', 'car_steps', 'optimal_presses',
             'actual_presses', 'invalid_presses', 'lost_presses', 'optimal_path', 'path')
     return dict({k: r[k] for k in keys}, linked=r['link_times']['final_linked'], truth=r.get('truth_materials') or r.get('truth'), reason=reason, reached=done)
 
