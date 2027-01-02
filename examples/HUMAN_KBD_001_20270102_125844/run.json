@@ -1,0 +1,144 @@
+{
+  "run_id": "HUMAN_KBD_001_20270102_125844",
+  "scoring_version": "exploration_v2",
+  "units": {
+    "t": "s",
+    "length": "mm",
+    "force": "N",
+    "stiffness": "N/mm"
+  },
+  "clock": {
+    "monotonic": 81529.168889263,
+    "wall": "2027-01-02T12:58:44+0100"
+  },
+  "program": {
+    "git_sha": "42f9786024fd0a668ca9a32d9f47515911a3acb2",
+    "git_dirty": true,
+    "code_sha256": "7ae61d3622e73d25",
+    "command": "/home/group/LMT-teleop_ws/LMT-teleop/install/tactile_explorer/lib/tactile_explorer/explorer --ros-args -r __node:=explorer --params-file /home/group/LMT-teleop_ws/LMT-teleop/install/tactile_explorer/share/tactile_explorer/config/explorer_gazebo.yaml --params-file /tmp/launch_params_hk36sdro",
+    "launch_command": "/usr/bin/python3 /opt/ros/jazzy/bin/ros2 launch tactile_explorer explore_gazebo.launch.py keyboard:=true map:=2 headless:=true rviz:=true dashboard:=true trial_name:=HUMAN_KBD_001",
+    "python": "3.12.3",
+    "system": "Linux-7.0.0-56-generic-x86_64-with-glibc2.39"
+  },
+  "config": {
+    "base_frame": "fr3_link0",
+    "cell_size": 0.04,
+    "use_vision": false,
+    "board_origin": [
+      0.5,
+      0.0,
+      0.3
+    ],
+    "board_yaw_deg": -90.0,
+    "start": [
+      0,
+      0
+    ],
+    "goal": [
+      4,
+      4
+    ],
+    "probe_offset": 0.08,
+    "wrench_timeout_ms": 100.0,
+    "backend": "gazebo",
+    "max_rate_hz": 250.0,
+    "log_dir": "logs/explore",
+    "trial_name": "HUMAN_KBD_001",
+    "truth_map": "2",
+    "map_seed": 0,
+    "n_soft": 0,
+    "n_blocked": 0,
+    "medium_share": 0.4,
+    "quarter_turns": 0,
+    "swap": false,
+    "scene_file": "/tmp/tactile_scene_i9p7mnjg/scene.json",
+    "simulated": true,
+    "press_source": "assist",
+    "time_limit": 0.0,
+    "wait_for_engage": true,
+    "times.press": 4.0,
+    "times.car": 0.5,
+    "times.travel": 0.8,
+    "press.contact_force": 0.5,
+    "press.release_force": 0.25,
+    "press.target_force": 5.0,
+    "press.max_depth": 8.0,
+    "press.k_soft_max": 1.0,
+    "press.k_medium_min": 1.2,
+    "press.k_medium_max": 2.5,
+    "press.k_hard_min": 3.0,
+    "press.min_depth_for_fit": 0.5,
+    "press.min_samples": 10,
+    "press.min_r2": 0.9,
+    "press.max_speed": 60.0,
+    "press.max_slip": 8.0,
+    "press.c0": 0.0,
+    "press.k_max": 15.0,
+    "press.depth_tol": 0.1,
+    "board_record": "",
+    "assist_conf": "/tmp/tactile_scene_i9p7mnjg/assist.conf"
+  },
+  "map": {
+    "name": "map2_r0",
+    "n_hard": 18,
+    "n_medium": 3,
+    "n_soft": 4,
+    "start": [
+      0,
+      0
+    ],
+    "goal": [
+      4,
+      4
+    ]
+  },
+  "scene": {
+    "materials": "sim_v1",
+    "status": "仿真假设，待实测替换",
+    "seeds": {
+      "layout": 0,
+      "property": 0,
+      "noise": 1
+    },
+    "noise": {
+      "depth_std": 0.05,
+      "force_std": 0.1,
+      "bound_sigma": 3
+    },
+    "physics_sha": "aeac6efb2378fd2e"
+  },
+  "start": [
+    0,
+    0
+  ],
+  "goal": [
+    4,
+    4
+  ],
+  "cell_size": 40.0,
+  "time_limit": null,
+  "times": {
+    "press": 4.0,
+    "car": 0.5,
+    "travel": 0.8
+  },
+  "press": {
+    "contact_force": 0.5,
+    "release_force": 0.25,
+    "target_force": 5.0,
+    "max_depth": 8.0,
+    "k_soft_max": 1.0,
+    "k_medium_min": 1.2,
+    "k_medium_max": 2.5,
+    "k_hard_min": 3.0,
+    "min_depth_for_fit": 0.5,
+    "min_samples": 10,
+    "min_r2": 0.9,
+    "max_speed": 60.0,
+    "max_slip": 8.0,
+    "c0": 0.0,
+    "k_max": 15.0,
+    "depth_tol": 0.1
+  },
+  "material_model": "three_class_v1"
+}

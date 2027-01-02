@@ -1,0 +1,216 @@
+{
+  "layout": {
+    "quarter_turns": 0,
+    "swap": false
+  },
+  "press_source": "assist",
+  "run_id": "HUMAN_KBD_001_20270102_125844",
+  "t_start": 81553.721174916,
+  "t_end": 81810.069726505,
+  "start": [
+    0,
+    0
+  ],
+  "goal": [
+    4,
+    4
+  ],
+  "outcome": "done",
+  "scoring_version": "exploration_v2",
+  "score": 80.0,
+  "legacy_time_score": 15.2,
+  "effective_probes": 10,
+  "system_retests": 0,
+  "probe_moves": 12,
+  "optimal_path": [
+    [
+      0,
+      0
+    ],
+    [
+      0,
+      1
+    ],
+    [
+      0,
+      2
+    ],
+    [
+      1,
+      2
+    ],
+    [
+      1,
+      3
+    ],
+    [
+      1,
+      4
+    ],
+    [
+      2,
+      4
+    ],
+    [
+      3,
+      4
+    ],
+    [
+      4,
+      4
+    ]
+  ],
+  "optimal_path_length": 8,
+  "optimal_presses": 8,
+  "optimal_time": 38.9,
+  "actual_time": 256.34855158899154,
+  "extra_time": 217.45,
+  "time_limit": null,
+  "actual_presses": 10,
+  "invalid_presses": 0,
+  "lost_presses": 0,
+  "operator_mistakes": 0,
+  "faults": 0,
+  "bounces": 0,
+  "off_advice_presses": 1,
+  "car_steps": 8,
+  "car_trail": [
+    [
+      0,
+      0
+    ],
+    [
+      0,
+      1
+    ],
+    [
+      0,
+      2
+    ],
+    [
+      1,
+      2
+    ],
+    [
+      1,
+      3
+    ],
+    [
+      1,
+      4
+    ],
+    [
+      2,
+      4
+    ],
+    [
+      3,
+      4
+    ],
+    [
+      4,
+      4
+    ]
+  ],
+  "path": [
+    [
+      0,
+      0
+    ],
+    [
+      0,
+      1
+    ],
+    [
+      0,
+      2
+    ],
+    [
+      1,
+      2
+    ],
+    [
+      1,
+      3
+    ],
+    [
+      1,
+      4
+    ],
+    [
+      2,
+      4
+    ],
+    [
+      3,
+      4
+    ],
+    [
+      4,
+      4
+    ]
+  ],
+  "passed_blocked": [],
+  "link_times": {
+    "first_linked": 256.1982640139904,
+    "changes": [],
+    "final_linked": 256.1982640139904,
+    "car_arrived": 256.34855158899154
+  },
+  "material_model": "three_class_v1",
+  "routes": {
+    "total_routes": 8512,
+    "remaining_routes": 326,
+    "eliminated_routes": 8186,
+    "active_routes": 326,
+    "verified_routes": 1,
+    "newly_eliminated_routes": 0,
+    "restored_routes": 0
+  },
+  "cells": {
+    "0,0": "HARD",
+    "0,1": "HARD",
+    "0,2": "HARD",
+    "0,3": "UNKNOWN",
+    "0,4": "UNKNOWN",
+    "1,0": "UNKNOWN",
+    "1,1": "MEDIUM",
+    "1,2": "HARD",
+    "1,3": "HARD",
+    "1,4": "HARD",
+    "2,0": "UNKNOWN",
+    "2,1": "UNKNOWN",
+    "2,2": "UNKNOWN",
+    "2,3": "MEDIUM",
+    "2,4": "HARD",
+    "3,0": "UNKNOWN",
+    "3,1": "UNKNOWN",
+    "3,2": "UNKNOWN",
+    "3,3": "UNKNOWN",
+    "3,4": "HARD",
+    "4,0": "UNKNOWN",
+    "4,1": "UNKNOWN",
+    "4,2": "UNKNOWN",
+    "4,3": "UNKNOWN",
+    "4,4": "HARD"
+  },
+  "correct": true,
+  "false_pass": [],
+  "false_block": [],
+  "board": "map2_r0",
+  "truth": [
+    "00011",
+    "01000",
+    "00110",
+    "01000",
+    "00010"
+  ],
+  "truth_materials": [
+    "HHHMS",
+    "HMHHH",
+    "HHSMH",
+    "HSHHH",
+    "HHHSH"
+  ],
+  "wrong_material": []
+}
