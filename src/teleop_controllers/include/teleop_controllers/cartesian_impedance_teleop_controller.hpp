@@ -48,12 +48,14 @@ class CartesianImpedanceTeleopController : public controller_interface::Controll
 
  private:
   static constexpr int kNumJoints = 7;
+  static constexpr int kMaxWriteFailures = 10;  // 力矩连续写入失败的周期上限（1 kHz 下 10 ms），只用于仿真
   using Vector7d = Eigen::Matrix<double, 7, 1>;
 
   bool readJointState(Vector7d& q, Vector7d& dq) const;
   void processNewTarget(const geometry_msgs::msg::PoseStamped& msg);
   Eigen::Vector3d assistTarget(const Eigen::Vector3d& position, double dt);
   Vector7d saturateTorqueRate(const Vector7d& tau_d, const Vector7d& tau_prev) const;
+  bool writeTorques(const Vector7d& tau_d);
 
   // 参数
   std::string arm_id_;
@@ -84,7 +86,8 @@ class CartesianImpedanceTeleopController : public controller_interface::Controll
   Eigen::Quaterniond orientation_d_;
   Eigen::Quaterniond initial_orientation_;
   Vector7d q_d_nullspace_;
-  Vector7d tau_prev_;
+  Vector7d tau_prev_;                      // 每个关节实际写入的上一个力矩
+  int write_fail_streak_ = 0;              // 连续有关节写入失败的周期数
 
   // 逐级加力（assist_config 为空时不启用）
   std::string assist_config_;
@@ -110,7 +113,7 @@ class CartesianImpedanceTeleopController : public controller_interface::Controll
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_pub_raw_;
   rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr twist_pub_raw_;
   uint64_t cycle_ = 0;
-  uint64_t clip_count_ = 0, nan_count_ = 0;
+  uint64_t clip_count_ = 0, nan_count_ = 0, write_fail_count_ = 0;
 };
 
 }  // namespace teleop_controllers

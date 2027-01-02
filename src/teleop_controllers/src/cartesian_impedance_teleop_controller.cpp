@@ -182,6 +182,7 @@ CallbackReturn CartesianImpedanceTeleopController::on_activate(const rclcpp_life
   orientation_d_ = goal_orientation_ = initial_orientation_ = Eigen::Quaterniond(T.rotation()).normalized();
   q_d_nullspace_ = q;
   tau_prev_.setZero();
+  write_fail_streak_ = 0;
   // 清掉激活之前收到的旧目标
   target_buffer_.writeFromNonRT(nullptr);
   last_msg_.reset();
@@ -266,6 +267,30 @@ CartesianImpedanceTeleopController::Vector7d CartesianImpedanceTeleopController:
   return out;
 }
 
+// 接口被别的线程占用时 set_value() 返回 false，接口保持旧值。
+// tau_prev_ 只记实际写进去的值：否则恢复时的变化量会超过 delta_tau_max。
+// 连续 kMaxWriteFailures 个周期有关节写不进去就返回 false，由 controller_manager 停用本控制器。
+bool CartesianImpedanceTeleopController::writeTorques(const Vector7d& tau_d) {
+  int failed = 0;  // 第几个关节（多个时取最后一个），0 = 全部成功
+  for (int i = 0; i < kNumJoints; ++i) {
+    if (command_interfaces_[i].set_value(tau_d(i))) {
+      tau_prev_(i) = tau_d(i);
+    } else {
+      failed = i + 1;
+    }
+  }
+  if (failed == 0) {
+    write_fail_streak_ = 0;
+    return true;
+  }
+  ++write_fail_count_;
+  ++write_fail_streak_;
+  RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
+                        "关节 %d 的力矩没有写入，保持旧值（连续 %d 个周期，累计 %llu 个周期）", failed, write_fail_streak_,
+                        static_cast<unsigned long long>(write_fail_count_));
+  return write_fail_streak_ < kMaxWriteFailures;
+}
+
 controller_interface::return_type CartesianImpedanceTeleopController::update(const rclcpp::Time& time,
                                                                              const rclcpp::Duration& period) {
   double dt = period.seconds();
@@ -329,8 +354,7 @@ controller_interface::return_type CartesianImpedanceTeleopController::update(con
                           static_cast<unsigned long long>(nan_count_));
   }
   tau_d = saturateTorqueRate(tau_d, tau_prev_);
-  tau_prev_ = tau_d;
-  for (int i = 0; i < kNumJoints; ++i) command_interfaces_[i].set_value(tau_d(i));
+  const bool write_ok = writeTorques(tau_d);
 
   // ---- 发布末端状态（给桥接节点） ----
   if (++cycle_ % static_cast<uint64_t>(publish_decimation_) == 0) {
@@ -360,7 +384,7 @@ controller_interface::return_type CartesianImpedanceTeleopController::update(con
       twist_pub_->unlockAndPublish();
     }
   }
-  return controller_interface::return_type::OK;
+  return write_ok ? controller_interface::return_type::OK : controller_interface::return_type::ERROR;
 }
 
 }  // namespace teleop_controllers

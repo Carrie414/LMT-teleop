@@ -18,11 +18,11 @@ import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
-                            RegisterEventHandler, TimerAction)
+                            RegisterEventHandler, SetEnvironmentVariable, TimerAction)
 from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.substitutions import EnvironmentVariable, LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
@@ -150,7 +150,14 @@ def generate_launch_description():
         condition=IfCondition(start_bridge),
     )
 
+    # Fast DDS 2.14 的共享内存传输在新节点加入时，可能让正在发布的线程 sleep 333 ms（SharedMemTransport::find_port），
+    # 外力、位姿或命令随之中断，超过 50 / 100 ms 的时限就会停车或作废。只用 UDP 就没有这条路径；已设置该变量时以用户的为准。
+    # ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST 时 rmw 会强制加回共享内存，这里的设置无效，跑 Gazebo 时不要用它。
+    udp_only = SetEnvironmentVariable('FASTDDS_BUILTIN_TRANSPORTS',
+                                      EnvironmentVariable('FASTDDS_BUILTIN_TRANSPORTS', default_value='UDPv4'))
+
     return LaunchDescription(args + [
+        udp_only,                # 必须在所有进程之前
         franka_gazebo,
         gazebo_probe,
         TimerAction(period=switch_delay, actions=[spawn_teleop]),
