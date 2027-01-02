@@ -79,6 +79,7 @@ class ExplorerNode(Node):
         if self.press_source not in ('assist', 'stream'):
             raise ValueError('press_source 只能是 assist（从端逐级加力）或 stream（旧方法）')
         self.time_limit = float(p('time_limit', 0.0).value) or None   # 0 = 无整局限时
+        self.wait_for_engage = bool(p('wait_for_engage', False).value)
         self.times = Times(*(float(p(f'times.{k}', getattr(Times, k)).value) for k in ('press', 'car', 'travel')))
         self.meta = {'layout': {'quarter_turns': turns, 'swap': swap}, 'press_source': self.press_source}
         defaults = PressParams().to_dict()
@@ -126,6 +127,8 @@ class ExplorerNode(Node):
         self.create_subscription(WrenchStamped, '/teleop/ee_wrench', self.on_wrench, qos_profile_sensor_data)
         self.create_subscription(Float64MultiArray, '/teleop/press', self.on_press, qos_profile_sensor_data)
         self.create_subscription(PoseStamped, '/teleop/ee_pose', self.on_pose, qos_profile_sensor_data)
+        if self.wait_for_engage:
+            self.create_subscription(Float64MultiArray, '/teleop/operator', self.on_operator, 1)
         if self.use_vision:
             self.create_subscription(PoseStamped, '/board/pose', self.on_board, LATCHED)
             self.create_subscription(Int32MultiArray, '/board/start_goal', self.on_start_goal, LATCHED)
@@ -141,7 +144,14 @@ class ExplorerNode(Node):
             self.begin()
 
     # ---------------- 流程 ----------------
+    def on_operator(self, msg):
+        # 桥接只对有目标且离合接合的命令置 1。重开后要求新的接合反馈。
+        engaged = len(msg.data) >= 3 and msg.data[1] == 1 and msg.data[2] == 0
+        self.released |= not engaged
+        self.engaged = engaged and self.released
+
     def begin(self):
+        self.engaged = self.released = False     # 重开时可能还接合着：先看到松开，再接合才算
         session = Session(RoutePlanner(self.start, self.goal, self.times), PressDetector(self.press_params),
                           self.cell * 1e3, self.time_limit,
                           self.truth.is_blocked if self.simulated and self.truth else None)
@@ -155,6 +165,8 @@ class ExplorerNode(Node):
         self.clear_markers = True    # 清掉上一局留下的标记
         self.get_logger().info(f'开始探索，记录目录 {self.recorder.dir}')
         self.announce()
+        if self.wait_for_engage:
+            self.set_text('仿真就绪后，在键盘控制窗口按 Enter 开始计时')
 
     def announce(self, messages=()):
         for m in messages:
@@ -354,7 +366,12 @@ class ExplorerNode(Node):
         x, y, h = (float(v) * 1e3 for v in self.frame.to_board(tip))
         press = self.press if self.press_source == 'assist' else None
         fn = press.force if press else self.frame.normal_force(self.force)
+        starting = self.wait_for_engage and self.session.t_start is None
+        if starting and not self.engaged and not (press and press.stop is Stop.ROBOT_STOP):
+            return
         messages = self.session.update(now, x, y, h, fn, press)
+        if starting and not messages and not self.session.finished:
+            self.set_text(self.session.advice_text())
         self.recorder.sync(self.session)
         self.recorder.track(now, x, y, h, fn)
         cell = self.session.cell_at(x, y)

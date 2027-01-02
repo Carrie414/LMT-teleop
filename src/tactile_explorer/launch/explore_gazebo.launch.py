@@ -1,6 +1,8 @@
 """Gazebo fr3（带 10 mm 球形探头）+ 三材料实验板 + 逐级加力 + 外力回传 + 探索推荐 + RViz。Leader 另开终端运行。
 
   ros2 launch tactile_explorer explore_gazebo.launch.py leader_ip:=127.0.0.1
+  ros2 launch tactile_explorer explore_gazebo.launch.py headless:=false   # 另开 Gazebo 窗口（录像用，仿真会变慢）
+  ros2 launch tactile_explorer explore_gazebo.launch.py keyboard:=true rviz:=false   # 键盘主端
   ros2 launch tactile_explorer explore_gazebo.launch.py auto:=true headless:=true rviz:=false dashboard:=false   # 自动操作者
 
 场景快照先生成一份，板（SDF）、从端参数和探索节点用的都是它。从端的判定参数取自 explorer_gazebo.yaml，
@@ -31,6 +33,11 @@ def config_noise(found):
 
 
 def setup(context):
+    keyboard = IfCondition(get(context, 'keyboard')).evaluate(context)
+    if keyboard and (IfCondition(get(context, 'auto')).evaluate(context) or int(get(context, 'collect_reps'))):
+        raise RuntimeError('键盘、自动操作者和批采只能选择一种')
+    if keyboard and get(context, 'leader_ip') != '127.0.0.1':
+        raise RuntimeError('键盘模式只支持本机 Gazebo，leader_ip 必须是 127.0.0.1')
     found, scene_path = scene(context)
     folder = os.path.dirname(scene_path)
     share = get_package_share_directory('tactile_explorer')
@@ -74,7 +81,11 @@ def setup(context):
                          'truth_map': ParameterValue(get(context, 'map'), value_type=str)}],
                      on_exit=[Shutdown()])]
     return [teleop, TimerAction(period=6.0, actions=[spawn]),
-            explorer(context, 'explorer_gazebo.yaml', base_frame='fr3_link0', simulated=True, scene_file=scene_path, assist_conf=conf),
+            explorer(context, 'explorer_gazebo.yaml', base_frame='fr3_link0', simulated=True, scene_file=scene_path,
+                     assist_conf=conf, wait_for_engage=keyboard),
+            Node(package='tactile_explorer', executable='keyboard_operator', output='screen',
+                 parameters=[{'origin': origin, 'yaw': float(config['board_yaw_deg']), 'offset': float(probe),
+                              'cell': float(config['cell_size'])}], on_exit=[Shutdown()]) if keyboard else
             Node(package='tactile_explorer', executable='auto_operator', output='screen',
                  parameters=[{'probe_offset': probe}], condition=IfCondition(get(context, 'auto')))]
 
@@ -82,10 +93,11 @@ def setup(context):
 def generate_launch_description():
     return LaunchDescription(common_arguments(truth_map=2) + [
         DeclareLaunchArgument('leader_ip', default_value='127.0.0.1', description='Leader 所在机器的 IP'),
+        DeclareLaunchArgument('keyboard', default_value='false', description='键盘操纵仿真探头（本机图形窗口）'),
         DeclareLaunchArgument('auto', default_value='false', description='自动操作者（不需要 Falcon）'),
         DeclareLaunchArgument('collect_reps', default_value='0', description='> 0：不玩游戏，每格自动按这么多次（实验 A 用 5）'),
         DeclareLaunchArgument('collect_resume', default_value='', description='接着采这个目录里没有完成的计划位'),
-        DeclareLaunchArgument('headless', default_value='false', description='只运行物理，不开 Gazebo 窗口'),
+        DeclareLaunchArgument('headless', default_value='true', description='只运行物理，不开 Gazebo 窗口；窗口会让仿真低于实时，录 Gazebo 画面时才设 false'),
         OpaqueFunction(function=setup),
         dashboard(),
         rviz('fr3_link0'),

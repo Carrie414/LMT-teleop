@@ -129,6 +129,37 @@ def visible(node):
     return shown
 
 
+def test_keyboard_clock_waits_for_engagement(node_module, tmp_path, monkeypatch):
+    node, fake, clock, feed = make_node(node_module, tmp_path, monkeypatch, wait_for_engage=True)
+    node.on_operator(Msg(data=[1, 0, 0]))
+    feed(fake.idle(0.1))
+    node.draw()
+    assert node.session.t_start is None and node.published['/explore/state']
+    node.on_operator(Msg(data=[2, 1, 0]))
+    feed(fake.idle(0.1))
+    start = node.session.t_start
+    assert start is not None
+    node.on_operator(Msg(data=[3, 0, 0]))
+    feed(fake.idle(0.1))
+    assert node.session.t_start == start
+
+
+def test_reset_while_engaged_needs_a_new_engagement(node_module, tmp_path, monkeypatch):
+    node, fake, clock, feed = make_node(node_module, tmp_path, monkeypatch, wait_for_engage=True)
+    node.on_operator(Msg(data=[1, 0, 0]))
+    node.on_operator(Msg(data=[2, 1, 0]))
+    feed(fake.idle(0.1))
+    assert node.session.t_start is not None
+    assert node.on_reset(None, Msg()).success
+    node.on_operator(Msg(data=[3, 1, 0]))         # 还是重开前的那次接合
+    feed(fake.idle(0.1))
+    assert node.session.t_start is None
+    node.on_operator(Msg(data=[4, 0, 0]))
+    node.on_operator(Msg(data=[5, 1, 0]))
+    feed(fake.idle(0.1))
+    assert node.session.t_start is not None
+
+
 def test_full_game_through_node(node_module, tmp_path, monkeypatch):
     node, fake, _, feed = make_node(node_module, tmp_path, monkeypatch)
     s = node.session
